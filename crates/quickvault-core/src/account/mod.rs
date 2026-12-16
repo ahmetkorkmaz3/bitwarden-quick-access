@@ -2,9 +2,11 @@
 
 #[allow(clippy::module_inception)]
 mod account;
+pub mod manager;
 pub mod policy;
 
 pub use account::{Account, SyncOutcome};
+pub use manager::{AccountInfo, AccountManager};
 pub use policy::max_vault_timeout;
 
 /// Source of the current time. Injected so tests can move time (grant expiry, and the

@@ -635,6 +635,19 @@ impl Account {
         Ok(())
     }
 
+    /// Writes a sealed state that is not on disk yet (a rotated refresh token). Does
+    /// nothing when clean or locked. The manager calls it before it drops the keys.
+    pub fn flush(&mut self, store: &AccountStore) -> Result<()> {
+        let id = self.header.account_id;
+        if let Some(state) = self.unlocked.as_mut() {
+            if state.sealed_dirty {
+                store.save_state(id, &state.sealed, state.keys.user_key())?;
+                state.sealed_dirty = false;
+            }
+        }
+        Ok(())
+    }
+
     /// The longest lock timeout the organization policies allow. `None` when locked or
     /// when no policy applies.
     pub fn policy_max_timeout(&self) -> Option<Duration> {

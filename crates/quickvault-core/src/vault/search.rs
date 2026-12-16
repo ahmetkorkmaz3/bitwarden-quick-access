@@ -127,6 +127,19 @@ impl UsageStats {
         self.map.get(&id).copied()
     }
 
+    /// Adds the counters of `other` to these. `ItemId` carries the account, so merging the
+    /// stats of several accounts never mixes the counters of different items.
+    pub fn merge(&mut self, other: &UsageStats) {
+        for (id, u) in &other.map {
+            let e = self.map.entry(*id).or_insert(Usage {
+                count: 0,
+                last_used_unix: 0,
+            });
+            e.count = e.count.saturating_add(u.count);
+            e.last_used_unix = e.last_used_unix.max(u.last_used_unix);
+        }
+    }
+
     fn bonus(&self, id: ItemId, now: u64) -> u32 {
         let Some(u) = self.map.get(&id) else { return 0 };
         let freq = 4 * (32 - (u.count.saturating_add(1)).leading_zeros() - 1);
