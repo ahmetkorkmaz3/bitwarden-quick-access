@@ -17,11 +17,13 @@
 //!           + 30 / 20 / 10 if last used < 1 day / 7 days / 30 days ago (recency)
 //! score   = match + context + usage
 //! ```
+//! A multi-word query is split on whitespace: every word must match some field (name,
+//! subtitle or a host) and `match` is the sum of the best field score per word; the exact and
+//! prefix name bonuses compare the whole query. Typo tolerance applies per word.
 //! Ties break on folded name, then id, so the order is deterministic.
 //! An empty query lists: context matches, then favorites, then used items (most recent first),
 //! then everything else by name. Within the first two groups, usage orders the items.
 //!
-//! Limitation: a multi-word query must match inside one field (name, subtitle or one host).
 //!
 //! Context matching of `Domain` URIs (the default) uses a domain map built at index time, so
 //! a lookup costs one hash probe. Other match types and the app-name fallback run per
@@ -46,6 +48,20 @@ const CONTEXT_BONUS: u32 = 100;
 const EXACT_NAME_BONUS: u32 = 100;
 const PREFIX_NAME_BONUS: u32 = 40;
 const MAX_TYPO_WORD: usize = 32;
+
+struct QWord {
+    pattern: Pattern,
+    chars: Vec<char>,
+}
+
+fn typo_eligible(c: &[char]) -> bool {
+    (4..=MAX_TYPO_WORD).contains(&c.len())
+}
+
+/// 64-bit set of the characters in a word (hashed), for a cheap edit-distance prefilter.
+fn char_mask(c: impl Iterator<Item = char>) -> u64 {
+    c.fold(0, |m, c| m | 1u64 << (c as u32 % 64))
+}
 
 /// Where the user is: a page URL, or an app.
 #[derive(Debug, Clone, Default)]
@@ -146,6 +162,8 @@ struct Entry {
     name_words: Vec<String>,
     /// Folded host labels (`www`, `github`, `com`), for typo matching.
     host_words: Vec<String>,
+    name_masks: Vec<u64>,
+    host_masks: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -312,31 +330,39 @@ impl SearchIndex {
             return self.browse(&in_ctx, usage, now, limit);
         }
 
-        let pattern = Pattern::new(
-            q,
-            CaseMatching::Ignore,
-            Normalization::Never,
-            AtomKind::Fuzzy,
-        );
+        let qwords: Vec<QWord> = q
+            .split_whitespace()
+            .map(|w| QWord {
+                pattern: Pattern::new(
+                    w,
+                    CaseMatching::Ignore,
+                    Normalization::Never,
+                    AtomKind::Fuzzy,
+                ),
+                chars: w.chars().collect(),
+            })
+            .collect();
+        // Longer words are more selective, so a failing item exits sooner.
+        let mut qwords = qwords;
+        qwords.sort_by_key(|w| Reverse(w.chars.len()));
         let mut matcher = Matcher::new(Config::DEFAULT);
         let mut buf = Vec::new();
         let mut hits: Vec<(u32, usize)> = Vec::new();
         let mut unmatched: Vec<usize> = Vec::new();
 
         for (i, e) in self.entries.iter().enumerate() {
-            match self.match_score(e, q, &pattern, &mut matcher, &mut buf) {
+            match self.match_score(e, q, &qwords, false, &mut matcher, &mut buf) {
                 Some(s) => hits.push((s, i)),
                 None => unmatched.push(i),
             }
         }
-        // Typo fallback only when the fuzzy match does not fill the list.
-        if hits.len() < limit && !q.contains(char::is_whitespace) {
-            let qc: Vec<char> = q.chars().collect();
-            if qc.len() >= 4 && qc.len() <= MAX_TYPO_WORD {
-                for i in unmatched {
-                    if let Some(s) = typo_score(&self.entries[i], &qc) {
-                        hits.push((s, i));
-                    }
+        // Typo fallback (per word) only when the fuzzy match does not fill the list.
+        if hits.len() < limit && qwords.iter().any(|w| typo_eligible(&w.chars)) {
+            for i in unmatched {
+                if let Some(s) =
+                    self.match_score(&self.entries[i], q, &qwords, true, &mut matcher, &mut buf)
+                {
+                    hits.push((s, i));
                 }
             }
         }
@@ -368,35 +394,44 @@ impl SearchIndex {
             .collect()
     }
 
+    /// Every query word must match some field; the score is the sum of the best field
+    /// score per word. With `typo`, a word with no fuzzy match may match by edit distance.
     fn match_score(
         &self,
         e: &Entry,
         q: &str,
-        pattern: &Pattern,
+        qwords: &[QWord],
+        typo: bool,
         matcher: &mut Matcher,
         buf: &mut Vec<char>,
     ) -> Option<u32> {
-        let mut best: Option<u32> = None;
-        let mut take = |s: Option<u32>, num: u32, den: u32| {
-            if let Some(s) = s {
-                let s = s * num / den;
-                best = Some(best.map_or(s, |b| b.max(s)));
+        let mut total = 0u32;
+        for w in qwords {
+            let mut best: Option<u32> = None;
+            let mut take = |s: Option<u32>, num: u32, den: u32| {
+                if let Some(s) = s {
+                    let s = s * num / den;
+                    best = Some(best.map_or(s, |b| b.max(s)));
+                }
+            };
+            take(w.pattern.score(Utf32Str::new(&e.name, buf), matcher), 1, 1);
+            if let Some(sub) = &e.subtitle {
+                take(w.pattern.score(Utf32Str::new(sub, buf), matcher), 1, 2);
             }
-        };
-        take(pattern.score(Utf32Str::new(&e.name, buf), matcher), 1, 1);
-        if let Some(sub) = &e.subtitle {
-            take(pattern.score(Utf32Str::new(sub, buf), matcher), 1, 2);
+            for h in &e.hosts {
+                take(w.pattern.score(Utf32Str::new(h, buf), matcher), 3, 4);
+            }
+            if best.is_none() && typo && typo_eligible(&w.chars) {
+                best = typo_score(e, &w.chars);
+            }
+            total += best?;
         }
-        for h in &e.hosts {
-            take(pattern.score(Utf32Str::new(h, buf), matcher), 3, 4);
-        }
-        let mut s = best?;
         if e.name == q {
-            s += EXACT_NAME_BONUS;
+            total += EXACT_NAME_BONUS;
         } else if e.name.starts_with(q) {
-            s += PREFIX_NAME_BONUS;
+            total += PREFIX_NAME_BONUS;
         }
-        Some(s)
+        Some(total)
     }
 
     fn browse(
@@ -487,6 +522,8 @@ fn make_entry(summary: ItemSummary) -> Entry {
         name,
         subtitle,
         hosts,
+        name_masks: name_words.iter().map(|w| char_mask(w.chars())).collect(),
+        host_masks: host_words.iter().map(|w| char_mask(w.chars())).collect(),
         name_words,
         host_words,
     }
@@ -496,7 +533,12 @@ fn make_entry(summary: ItemSummary) -> Entry {
 fn typo_score(e: &Entry, q: &[char]) -> Option<u32> {
     let mut best: Option<u32> = None;
     let max_dist = if q.len() >= 8 { 2 } else { 1 };
-    let mut try_word = |w: &str, num: u32, den: u32| {
+    let qmask = char_mask(q.iter().copied());
+    let mut try_word = |w: &str, mask: u64, num: u32, den: u32| {
+        // Each edit removes at most one distinct query character from the word.
+        if (qmask & !mask).count_ones() as usize > max_dist {
+            return;
+        }
         let wlen = w.chars().count();
         if wlen.abs_diff(q.len()) > max_dist || wlen > MAX_TYPO_WORD {
             return;
@@ -508,11 +550,11 @@ fn typo_score(e: &Entry, q: &[char]) -> Option<u32> {
             best = Some(best.map_or(s, |b| b.max(s)));
         }
     };
-    for w in &e.name_words {
-        try_word(w, 1, 1);
+    for (w, m) in e.name_words.iter().zip(&e.name_masks) {
+        try_word(w, *m, 1, 1);
     }
-    for w in &e.host_words {
-        try_word(w, 3, 4);
+    for (w, m) in e.host_words.iter().zip(&e.host_masks) {
+        try_word(w, *m, 3, 4);
     }
     best
 }
@@ -716,6 +758,44 @@ mod tests {
     }
 
     #[test]
+    fn multi_word_spans_name_and_username() {
+        let mut a = item(1, "GitHub", &[]);
+        a.subtitle = Some("ali".into());
+        let mut b = item(2, "GitHub", &[]);
+        b.subtitle = Some("veli".into());
+        let ix = SearchIndex::build(vec![a, b, item(3, "Ali Notes", &[])]);
+        let h = ix.search("github ali", None, &UsageStats::new(), 0, 10);
+        assert_eq!(h[0].id, id(1));
+    }
+
+    #[test]
+    fn multi_word_spans_name_and_host() {
+        let ix = SearchIndex::build(vec![
+            item(1, "Work", &["https://mail.example.com"]),
+            item(2, "Work", &["https://files.example.com"]),
+        ]);
+        let h = ix.search("work mail", None, &UsageStats::new(), 0, 10);
+        assert_eq!(ids(&h), vec![id(1)]);
+    }
+
+    #[test]
+    fn multi_word_requires_all_words() {
+        let ix = SearchIndex::build(vec![item(1, "GitHub", &[])]);
+        assert!(ix
+            .search("github zzz", None, &UsageStats::new(), 0, 10)
+            .is_empty());
+    }
+
+    #[test]
+    fn multi_word_typo_per_word() {
+        let mut a = item(1, "GitHub", &[]);
+        a.subtitle = Some("alice".into());
+        let ix = SearchIndex::build(vec![a]);
+        let h = ix.search("gihtub alice", None, &UsageStats::new(), 0, 10);
+        assert_eq!(ids(&h), vec![id(1)]);
+    }
+
+    #[test]
     fn limit_is_respected() {
         let ix = SearchIndex::build(
             (0..20)
@@ -798,6 +878,28 @@ mod tests {
             })
             .collect();
         let ctx = ctx_url("https://www.site42.com/x");
+        let run = |label: &str, qs: &[&str]| {
+            let t = Instant::now();
+            for i in 0..100 {
+                std::hint::black_box(ix.search(qs[i % qs.len()], Some(&ctx), &usage, 100_000, 10));
+            }
+            let m = t.elapsed().as_secs_f64() * 1000.0 / 100.0;
+            println!("PERF {label} mean {m:.3} ms");
+            assert!(m < 5.0, "{label} mean {m} ms");
+        };
+        run("no-hit 6", &["qzxwvk"]);
+        run("no-hit 8", &["qzxwvkpl"]);
+        run("no-hit 8 typo-near", &["servre", "netflxi", "istanbul1"]);
+        run(
+            "multi-word",
+            &[
+                "mail bank",
+                "github user12",
+                "work site7 mail",
+                "gihtub mail",
+            ],
+        );
+        run("multi-word no-hit", &["mail qzxwvk"]);
         let t = Instant::now();
         for q in &queries {
             std::hint::black_box(ix.search(q, Some(&ctx), &usage, 100_000, 10));
