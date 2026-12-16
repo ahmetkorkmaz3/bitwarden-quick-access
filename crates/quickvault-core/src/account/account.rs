@@ -66,6 +66,8 @@ struct Unlocked {
     /// Ciphers that did not parse or did not decrypt.
     skipped: usize,
     sealed: SealedState,
+    /// True when `sealed` holds a refresh token that is not on disk yet.
+    sealed_dirty: bool,
     /// `None` after an offline unlock: the next sync gets one with the refresh token.
     access_token: Option<Zeroizing<String>>,
 }
@@ -111,6 +113,7 @@ impl Unlocked {
             summaries,
             skipped,
             sealed,
+            sealed_dirty: false,
             access_token,
         }
     }
@@ -125,14 +128,32 @@ impl Unlocked {
     }
 }
 
-/// Maps a decryption failure of the user key or of the sealed files to a wrong key.
+const CORRUPT: Error = Error::Storage("corrupt store data");
+
+/// The first decryption with a candidate key: a MAC failure means a wrong key. Any other
+/// decryption or decode failure means corrupt data, not a wrong key.
 fn wrong_key(e: Error) -> Error {
     match e {
-        Error::MacMismatch | Error::Crypto(_) | Error::InvalidEncString(_) => {
-            Error::InvalidCredentials
-        }
+        Error::MacMismatch => Error::InvalidCredentials,
+        Error::Crypto(_) | Error::InvalidEncString(_) | Error::UnsupportedEncType(_) => CORRUPT,
         other => other,
     }
+}
+
+/// A decryption after the key was already proven: every crypto failure is corrupt data.
+fn corrupt(e: Error) -> Error {
+    match e {
+        Error::MacMismatch
+        | Error::Crypto(_)
+        | Error::InvalidEncString(_)
+        | Error::UnsupportedEncType(_) => CORRUPT,
+        other => other,
+    }
+}
+
+/// Normalizes an email the way the KDF salt does (`derive_master_key`).
+fn normalize_email(email: &str) -> String {
+    email.trim().to_lowercase()
 }
 
 /// Compares two byte strings in constant time (for equal lengths).
@@ -301,7 +322,8 @@ impl Account {
     fn open(&mut self, store: &AccountStore, user_key: SymmetricKey) -> Result<()> {
         let id = self.header.account_id;
         let sealed = store.load_state(id, &user_key).map_err(wrong_key)?;
-        let raw = store.load_vault(id, &user_key).map_err(wrong_key)?;
+        // The state file proved the key: a failure here is corruption, not a wrong key.
+        let raw = store.load_vault(id, &user_key).map_err(corrupt)?;
         let vault = SyncResponse::from_json(&raw)?;
         drop(raw);
         if vault.profile.id != self.header.user_id {
@@ -323,24 +345,39 @@ impl Account {
     }
 
     /// Takes the session of a new password login of the same user (after `SessionExpired`,
-    /// for example when a password change on the server ended all sessions). The token's
-    /// protected user key must open, with `master_key`, the user key in memory (compared in
-    /// constant time); then the header takes `kdf` and that key, the refresh token is sealed
-    /// and the access token is kept. The account must be unlocked.
-    pub fn resume_session(
+    /// for example when a password or email change on the server ended all sessions).
+    ///
+    /// `email`, `password` and `kdf` are the ones of the new login. The master key is
+    /// derived here from the normalized `email` (the KDF salt), so the three values and the
+    /// token's protected user key are proven to belong together: the key must unwrap to the
+    /// user key in memory (compared in constant time). Only then the header takes the
+    /// email, the KDF and the key in one `save_header`, the refresh token is sealed and the
+    /// access token is kept. On any error the header is unchanged. The account must be
+    /// unlocked.
+    pub async fn resume_session(
         &mut self,
         store: &AccountStore,
-        master_key: &MasterKey,
+        email: &str,
+        password: Zeroizing<String>,
         kdf: Kdf,
         token: TokenResponse,
     ) -> Result<()> {
-        let state = self.state()?;
+        self.state()?;
+        let email = normalize_email(email);
         let protected = token.key.clone().ok_or(Error::NoMasterPasswordKey)?;
-        let candidate = master_key.decrypt_user_key(&protected).map_err(wrong_key)?;
+        let master_key = derive_master_key_async(password, email.clone(), kdf.clone()).await?;
+        let candidate = master_key
+            .decrypt_user_key(&protected)
+            .map_err(|e| match e {
+                Error::MacMismatch => Error::InvalidCredentials,
+                other => other,
+            })?;
+        let state = self.state()?;
         if !ct_eq(&state.keys.user_key().to_bytes(), &candidate.to_bytes()) {
             return Err(Error::InvalidCredentials);
         }
         let mut header = self.header.clone();
+        header.email = email;
         header.kdf = kdf;
         header.protected_user_key = protected;
         let id = header.account_id;
@@ -349,6 +386,7 @@ impl Account {
         sealed.refresh_token = token.refresh_token.clone();
         store.save_state(id, &sealed, state.keys.user_key())?;
         state.sealed = sealed;
+        state.sealed_dirty = false;
         state.access_token = Some(token.access_token.clone());
         if header != self.header {
             store.save_header(&header)?;
@@ -379,11 +417,18 @@ impl Account {
             .refresh(&state.sealed.refresh_token, &device)
             .await
             .map_err(refresh_err)?;
+        // Keep both new tokens in memory first: the server may already have rotated the old
+        // refresh token, so losing the new one would end the session.
+        state.access_token = Some(t.access_token.clone());
         if !t.refresh_token.is_empty() && t.refresh_token != state.sealed.refresh_token {
             state.sealed.refresh_token = t.refresh_token.clone();
-            store.save_state(id, &state.sealed, state.keys.user_key())?;
+            state.sealed_dirty = true;
         }
-        state.access_token = Some(t.access_token.clone());
+        if state.sealed_dirty {
+            // A failed save is returned; the next sync tries again (see `sync`).
+            store.save_state(id, &state.sealed, state.keys.user_key())?;
+            state.sealed_dirty = false;
+        }
         Ok(t.access_token.clone())
     }
 
@@ -420,7 +465,13 @@ impl Account {
     /// Syncs with the server. The revision date comes first; when it equals the stored one
     /// nothing else is fetched. Any failure keeps the vault open with the old data.
     pub async fn sync(&mut self, store: &AccountStore, client: &ApiClient) -> Result<SyncOutcome> {
-        self.state()?;
+        let id = self.header.account_id;
+        let state = self.state_mut()?;
+        // A refresh token that a previous sync could not write is written first.
+        if state.sealed_dirty {
+            store.save_state(id, &state.sealed, state.keys.user_key())?;
+            state.sealed_dirty = false;
+        }
         let mut refreshed = false;
         let revision = self
             .authorized(store, client, &mut refreshed, |t| async move {
@@ -579,7 +630,9 @@ impl Account {
         let id = self.header.account_id;
         let state = self.state_mut()?;
         state.sealed.usage.record(item, now);
-        store.save_state(id, &state.sealed, state.keys.user_key())
+        store.save_state(id, &state.sealed, state.keys.user_key())?;
+        state.sealed_dirty = false;
+        Ok(())
     }
 
     /// The longest lock timeout the organization policies allow. `None` when locked or
@@ -1348,13 +1401,8 @@ mod tests {
         assert_eq!(a.header().protected_user_key, f.protected);
     }
 
-    #[tokio::test]
-    async fn resume_session_after_new_login() {
-        let f = fixture();
-        let new_pw = "battery staple";
-        let new_mk = derive_master_key(new_pw, EMAIL, &kdf()).unwrap();
-        let new_protected = EncString::encrypt(&f.user_key.to_bytes(), &new_mk.stretch());
-        let token = |key: Option<EncString>| TokenResponse {
+    fn login_token(key: Option<EncString>) -> TokenResponse {
+        TokenResponse {
             access_token: Zeroizing::new("at-new".into()),
             refresh_token: Zeroizing::new("rt-new".into()),
             expires_in: 3600,
@@ -1362,29 +1410,71 @@ mod tests {
             private_key: None,
             kdf: None,
             two_factor_remember_token: None,
-        };
+        }
+    }
+
+    fn pw(s: &str) -> Zeroizing<String> {
+        Zeroizing::new(s.to_string())
+    }
+
+    #[tokio::test]
+    async fn resume_session_after_new_login() {
+        let f = fixture();
+        let new_pw = "battery staple";
+        let new_mk = derive_master_key(new_pw, EMAIL, &kdf()).unwrap();
+        let new_protected = EncString::encrypt(&f.user_key.to_bytes(), &new_mk.stretch());
         let mut a = seeded(&f, Region::Us);
         assert!(matches!(
-            a.resume_session(&f.store, &new_mk, kdf(), token(Some(new_protected.clone()))),
+            a.resume_session(
+                &f.store,
+                EMAIL,
+                pw(new_pw),
+                kdf(),
+                login_token(Some(new_protected.clone()))
+            )
+            .await,
             Err(Error::Locked)
         ));
-        a.unlock_with_password(&f.store, Zeroizing::new(PASSWORD.into()))
+        a.unlock_with_password(&f.store, pw(PASSWORD))
             .await
             .unwrap();
+        let before = a.header().clone();
         // A login of another user (its key wraps another user key) is refused.
         let other = EncString::encrypt(&SymmetricKey::generate().to_bytes(), &new_mk.stretch());
         assert!(matches!(
-            a.resume_session(&f.store, &new_mk, kdf(), token(Some(other))),
+            a.resume_session(&f.store, EMAIL, pw(new_pw), kdf(), login_token(Some(other)))
+                .await,
+            Err(Error::InvalidCredentials)
+        ));
+        // A password that does not match the token key is refused.
+        assert!(matches!(
+            a.resume_session(
+                &f.store,
+                EMAIL,
+                pw("wrong"),
+                kdf(),
+                login_token(Some(new_protected.clone()))
+            )
+            .await,
             Err(Error::InvalidCredentials)
         ));
         assert!(matches!(
-            a.resume_session(&f.store, &new_mk, kdf(), token(None)),
+            a.resume_session(&f.store, EMAIL, pw(new_pw), kdf(), login_token(None))
+                .await,
             Err(Error::NoMasterPasswordKey)
         ));
-        assert_eq!(a.header().protected_user_key, f.protected);
+        assert_eq!(a.header(), &before);
+        assert_eq!(&f.store.list().unwrap()[0], &before);
 
-        a.resume_session(&f.store, &new_mk, kdf(), token(Some(new_protected.clone())))
-            .unwrap();
+        a.resume_session(
+            &f.store,
+            EMAIL,
+            pw(new_pw),
+            kdf(),
+            login_token(Some(new_protected.clone())),
+        )
+        .await
+        .unwrap();
         assert_eq!(a.header().protected_user_key, new_protected);
         assert_eq!(f.store.list().unwrap()[0].protected_user_key, new_protected);
         let state = f.store.load_state(a.id(), &f.user_key).unwrap();
@@ -1396,9 +1486,125 @@ mod tests {
         let seen = handle.await.unwrap();
         assert_eq!(seen[0], (REV.to_string(), "Bearer at-new".to_string()));
         a.lock();
-        a.unlock_with_password(&f.store, Zeroizing::new(new_pw.into()))
+        a.unlock_with_password(&f.store, pw(new_pw)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_session_with_new_email_keeps_offline_unlock() {
+        let f = fixture();
+        // The email changed on the server: the key is re-wrapped with the new salt and KDF.
+        let new_email = "Alice.New@Example.test";
+        let new_kdf = Kdf::Pbkdf2 { iterations: 5000 };
+        let new_mk = derive_master_key(PASSWORD, new_email, &new_kdf).unwrap();
+        let new_protected = EncString::encrypt(&f.user_key.to_bytes(), &new_mk.stretch());
+        let mut a = unlocked(&f, Region::Us).await;
+        let before = a.header().clone();
+
+        // The old email with the new wrap does not prove the triple: refused, no change.
+        for email in [EMAIL, "someone.else@example.test"] {
+            assert!(matches!(
+                a.resume_session(
+                    &f.store,
+                    email,
+                    pw(PASSWORD),
+                    new_kdf.clone(),
+                    login_token(Some(new_protected.clone()))
+                )
+                .await,
+                Err(Error::InvalidCredentials)
+            ));
+            assert_eq!(a.header(), &before);
+            assert_eq!(&f.store.list().unwrap()[0], &before);
+        }
+
+        a.resume_session(
+            &f.store,
+            new_email,
+            pw(PASSWORD),
+            new_kdf.clone(),
+            login_token(Some(new_protected.clone())),
+        )
+        .await
+        .unwrap();
+        let h = f.store.list().unwrap().pop().unwrap();
+        assert_eq!(h.email, "alice.new@example.test");
+        assert_eq!(h.kdf, new_kdf);
+        assert_eq!(h.protected_user_key, new_protected);
+        assert!(a.verify_master_password(pw(PASSWORD)).await.is_ok());
+
+        // Offline, from the stored header alone.
+        let mut b = Account::locked(h);
+        b.unlock_with_password(&f.store, pw(PASSWORD))
             .await
             .unwrap();
+        assert!(b.verify_master_password(pw(PASSWORD)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn corrupt_vault_after_good_state_is_storage_error() {
+        let f = fixture();
+        let mut a = seeded(&f, Region::Us);
+        // The vault file is sealed with another key: the state proves the user key, so the
+        // vault MAC failure is corruption, not a wrong password.
+        f.store
+            .save_vault(a.id(), "{}", &SymmetricKey::generate())
+            .unwrap();
+        let e = a
+            .unlock_with_password(&f.store, pw(PASSWORD))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Storage("corrupt store data")), "{e:?}");
+        let e = a
+            .unlock_with_user_key(&f.store, f.user_key.clone())
+            .unwrap_err();
+        assert!(matches!(e, Error::Storage("corrupt store data")), "{e:?}");
+        // A wrong key still fails on the first file: wrong credentials.
+        let e = a
+            .unlock_with_user_key(&f.store, SymmetricKey::generate())
+            .unwrap_err();
+        assert!(matches!(e, Error::InvalidCredentials), "{e:?}");
+        assert!(!a.is_unlocked());
+        // Not a MAC failure but a bad decode of the state: corrupt, not a wrong key.
+        assert!(matches!(wrong_key(Error::Crypto("x")), Error::Storage(_)));
+        assert!(matches!(
+            wrong_key(Error::InvalidEncString("x")),
+            Error::Storage(_)
+        ));
+        assert!(matches!(
+            wrong_key(Error::MacMismatch),
+            Error::InvalidCredentials
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_state_save_keeps_new_tokens_and_retries() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let (client, base, handle) = serve(vec![("200 OK", token_json("at-2", "rt-2"))]).await;
+        let mut a = unlocked(&f, Region::SelfHosted(base)).await;
+        let dir = f
+            ._dir
+            .path()
+            .join("qv/accounts")
+            .join(a.id().hyphenated().to_string());
+        // Writes into the account folder fail (no write bit; still 0700-tight).
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let e = a.sync(&f.store, &client).await.unwrap_err();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(e, Error::Storage(_)), "{e:?}");
+        assert_eq!(lines(&handle.await.unwrap()), [TOKEN]);
+        assert!(a.is_unlocked());
+        let on_disk = f.store.load_state(a.id(), &f.user_key).unwrap();
+        assert_eq!(&*on_disk.refresh_token, "rt-old");
+
+        // The next sync writes the new refresh token first and uses the new access token
+        // from memory (no second refresh: the old refresh token may be rotated already).
+        let (client, _base, handle) = serve(vec![("200 OK", "100".into())]).await;
+        assert!(!a.sync(&f.store, &client).await.unwrap().changed);
+        let seen = handle.await.unwrap();
+        assert_eq!(seen, [(REV.to_string(), "Bearer at-2".to_string())]);
+        let on_disk = f.store.load_state(a.id(), &f.user_key).unwrap();
+        assert_eq!(&*on_disk.refresh_token, "rt-2");
     }
 
     #[test]

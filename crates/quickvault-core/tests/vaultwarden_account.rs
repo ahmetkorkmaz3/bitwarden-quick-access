@@ -182,7 +182,15 @@ async fn password_change_on_server_updates_header() {
         )
         .await
         .unwrap();
-    a.resume_session(&store, &mk, kdf, token).unwrap();
+    a.resume_session(
+        &store,
+        &header.email,
+        Zeroizing::new(new_password.into()),
+        kdf,
+        token,
+    )
+    .await
+    .unwrap();
 
     // The sync runs and the header carries the new key.
     let out = a.sync(&store, &api).await.unwrap();
