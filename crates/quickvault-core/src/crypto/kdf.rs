@@ -216,19 +216,29 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn kdf_runs_on_blocking_pool() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // On a current_thread runtime the ticker task can only run while the test task
+        // is suspended. If the KDF ran inline, the test task would never suspend before
+        // the KDF returns, so the flag would still be false when we check it.
         let kdf = Kdf::Argon2id {
             iterations: 3,
             memory_mib: 256,
             parallelism: 4,
         };
-        let ticker = tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            1
-        });
-        let mk = derive_master_key_async(Zeroizing::new("pw".into()), "a@b.c".into(), kdf);
-        let (t, k) = tokio::join!(ticker, mk);
-        assert_eq!(t.unwrap(), 1);
-        assert!(k.is_ok());
+        let ticked = Arc::new(AtomicBool::new(false));
+        let flag = ticked.clone();
+        let ticker = tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+
+        let mk = derive_master_key_async(Zeroizing::new("pw".into()), "a@b.c".into(), kdf).await;
+
+        assert!(
+            ticked.load(Ordering::SeqCst),
+            "runtime was blocked while the KDF ran"
+        );
+        ticker.await.unwrap();
+        assert!(mk.is_ok());
     }
 
     #[test]
