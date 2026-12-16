@@ -1,0 +1,96 @@
+mod common;
+
+use quickvault_core::api::{ApiClient, Environment, Region};
+use quickvault_core::crypto::{derive_master_key, Kdf};
+use quickvault_core::device::{ClientId, DeviceIdentity};
+use quickvault_core::Error;
+use url::Url;
+
+fn client(base: &Url) -> ApiClient {
+    ApiClient::new(Environment::from_region(&Region::SelfHosted(base.clone())))
+}
+
+async fn login_with(base: &Url, kdf: Kdf) {
+    let email = common::unique_email();
+    common::register_user(base, &email, "correct horse", kdf.clone())
+        .await
+        .unwrap();
+    let api = client(base);
+    let server_kdf = api.prelogin(&email).await.unwrap();
+    assert_eq!(server_kdf, kdf);
+    let mk = derive_master_key("correct horse", &email, &server_kdf).unwrap();
+    let t = api
+        .login_password(
+            &email,
+            &mk.password_hash("correct horse"),
+            &DeviceIdentity::new_random(ClientId::Cli),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!t.access_token.is_empty());
+    assert!(!t.refresh_token.is_empty());
+    assert!(t.expires_in > 0);
+    mk.decrypt_user_key(t.key.as_ref().unwrap()).unwrap();
+    assert!(t.private_key.is_some());
+}
+
+#[tokio::test]
+async fn password_login_returns_tokens_and_user_key() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    login_with(
+        &base,
+        Kdf::Pbkdf2 {
+            iterations: 600_000,
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn wrong_password_returns_invalid_credentials() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let email = common::unique_email();
+    common::register_user(
+        &base,
+        &email,
+        "correct horse",
+        Kdf::Pbkdf2 {
+            iterations: 600_000,
+        },
+    )
+    .await
+    .unwrap();
+    let api = client(&base);
+    let kdf = api.prelogin(&email).await.unwrap();
+    let mk = derive_master_key("wrong horse", &email, &kdf).unwrap();
+    let r = api
+        .login_password(
+            &email,
+            &mk.password_hash("wrong horse"),
+            &DeviceIdentity::new_random(ClientId::Cli),
+            None,
+        )
+        .await;
+    assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");
+}
+
+#[tokio::test]
+async fn argon2id_account_logs_in() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    login_with(
+        &base,
+        Kdf::Argon2id {
+            iterations: 3,
+            memory_mib: 64,
+            parallelism: 4,
+        },
+    )
+    .await;
+}

@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::environment::Environment;
+use super::identity::TwoFactorChallenge;
 use crate::Error;
 
 /// HTTP client for one Bitwarden server. Talks only to the URLs in `env`.
@@ -17,6 +18,8 @@ impl ApiClient {
         let http = reqwest::Client::builder()
             .user_agent(concat!("QuickVault/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
+            // Credential POSTs must never follow a redirect to another host.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client config is valid");
         ApiClient { http, env }
@@ -44,9 +47,17 @@ pub(crate) fn map_error(status: u16, body: &str) -> Error {
             {
                 return Error::NewDeviceVerificationRequired;
             }
-            // Task 4: insert the `TwoFactorProviders2` -> `TwoFactorRequired(..)` row here,
-            // before the plain invalid_grant row below.
+            if let Some(challenge) = TwoFactorChallenge::from_body(v) {
+                return Error::TwoFactorRequired(challenge);
+            }
             if field(v, "error").as_deref() == Some("invalid_grant") {
+                return Error::InvalidCredentials;
+            }
+            // Vaultwarden sends an empty `error` and only the message below.
+            if server_message(Some(v), body)
+                .to_lowercase()
+                .contains("username or password is incorrect")
+            {
                 return Error::InvalidCredentials;
             }
         }
@@ -115,6 +126,51 @@ mod tests {
             r#"{"error":"invalid_grant","error_description":"invalid_username_or_password"}"#,
         );
         assert!(matches!(e, Error::InvalidCredentials));
+    }
+
+    #[test]
+    fn two_factor_body_maps_to_challenge() {
+        use crate::api::identity::TwoFactorProvider;
+        let body = r#"{"error":"invalid_grant","TwoFactorProviders":["0","1"],"TwoFactorProviders2":{"0":null,"1":{"Email":"a***@b.c"}}}"#;
+        match map_error(400, body) {
+            Error::TwoFactorRequired(c) => {
+                assert_eq!(
+                    c.providers,
+                    vec![TwoFactorProvider::Authenticator, TwoFactorProvider::Email]
+                );
+                assert_eq!(c.raw["1"]["Email"], "a***@b.c");
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn two_factor_unknown_provider_is_other() {
+        use crate::api::identity::TwoFactorProvider;
+        let body = r#"{"error":"invalid_grant","TwoFactorProviders2":{"4":null,"7":{}}}"#;
+        match map_error(400, body) {
+            Error::TwoFactorRequired(c) => assert_eq!(
+                c.providers,
+                vec![TwoFactorProvider::Other(4), TwoFactorProvider::WebAuthn]
+            ),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn vaultwarden_wrong_password_maps_to_invalid_credentials() {
+        let body = r#"{"message":"Username or password is incorrect. Try again","errorModel":{"message":"Username or password is incorrect. Try again","object":"error"},"error":"","error_description":""}"#;
+        assert!(matches!(map_error(400, body), Error::InvalidCredentials));
+    }
+
+    #[test]
+    fn new_device_body_maps_to_new_device() {
+        let body =
+            r#"{"error":"invalid_grant","error_description":"New device verification required."}"#;
+        assert!(matches!(
+            map_error(400, body),
+            Error::NewDeviceVerificationRequired
+        ));
     }
 
     #[test]

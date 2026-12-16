@@ -16,6 +16,8 @@ pub enum Error {
     InvalidCredentials,
     #[error("new device verification required")]
     NewDeviceVerificationRequired,
+    #[error("two-factor authentication required")]
+    TwoFactorRequired(crate::api::identity::TwoFactorChallenge),
     #[error("rate limited")]
     RateLimited,
     #[error("server error {status}: {message}")]

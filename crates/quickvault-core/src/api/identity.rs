@@ -1,8 +1,14 @@
+use std::str::FromStr;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::Deserialize;
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::client::{map_error, ApiClient};
 use crate::crypto::kdf::Kdf;
+use crate::crypto::EncString;
+use crate::device::DeviceIdentity;
 use crate::{Error, Result};
 
 // KDF parameter limits.
@@ -21,11 +27,13 @@ use crate::{Error, Result};
 //   ARGON2_ITERATIONS = (2, 10, 6)
 //   ARGON2_MEMORY     = (15, 1024, 32)   // MiB
 //   ARGON2_PARALLELISM= (1, 16, 4)
-// The server minimums are not used: older accounts may legitimately sit below them, and
-// the SDK floor is what the official clients accept.
+// The Argon2 memory minimum is the server value (15 MiB), which is below the SDK floor of
+// 16 MiB: the server accepts 15 MiB accounts, so the client must be able to log in to them.
+// The other server minimums are not used: older accounts may legitimately sit below them,
+// and the SDK floor is what the official clients accept.
 const PBKDF2_MIN_ITERATIONS: u32 = 5000;
 const PBKDF2_MAX_ITERATIONS: u32 = 2_000_000;
-const ARGON2ID_MIN_MEMORY_MIB: u32 = 16; // SDK: 16 * 1024 KiB
+const ARGON2ID_MIN_MEMORY_MIB: u32 = 15; // server KdfConstants.cs minimum
 const ARGON2ID_MAX_MEMORY_MIB: u32 = 1024;
 const ARGON2ID_MIN_ITERATIONS: u32 = 2;
 const ARGON2ID_MAX_ITERATIONS: u32 = 10;
@@ -92,6 +100,174 @@ impl TryFrom<PreloginResponse> for Kdf {
     }
 }
 
+/// A two-factor provider as the server numbers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TwoFactorProvider {
+    Authenticator,
+    Email,
+    Duo,
+    YubiKey,
+    OrganizationDuo,
+    WebAuthn,
+    Other(u8),
+}
+
+impl TwoFactorProvider {
+    pub fn from_id(id: u8) -> TwoFactorProvider {
+        match id {
+            0 => TwoFactorProvider::Authenticator,
+            1 => TwoFactorProvider::Email,
+            2 => TwoFactorProvider::Duo,
+            3 => TwoFactorProvider::YubiKey,
+            6 => TwoFactorProvider::OrganizationDuo,
+            7 => TwoFactorProvider::WebAuthn,
+            other => TwoFactorProvider::Other(other),
+        }
+    }
+
+    pub fn id(&self) -> u8 {
+        match self {
+            TwoFactorProvider::Authenticator => 0,
+            TwoFactorProvider::Email => 1,
+            TwoFactorProvider::Duo => 2,
+            TwoFactorProvider::YubiKey => 3,
+            TwoFactorProvider::OrganizationDuo => 6,
+            TwoFactorProvider::WebAuthn => 7,
+            TwoFactorProvider::Other(n) => *n,
+        }
+    }
+}
+
+/// The server asked for a second factor. `raw` is the `TwoFactorProviders2` object
+/// (Duo and WebAuthn data is read from it later).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TwoFactorChallenge {
+    pub providers: Vec<TwoFactorProvider>,
+    pub raw: serde_json::Value,
+}
+
+impl TwoFactorChallenge {
+    /// Reads the challenge from an error body. `None` when the body has no `TwoFactorProviders2`.
+    pub(crate) fn from_body(body: &serde_json::Value) -> Option<TwoFactorChallenge> {
+        let raw = body.get("TwoFactorProviders2")?;
+        let map = raw.as_object()?;
+        let mut providers: Vec<TwoFactorProvider> = map
+            .keys()
+            .filter_map(|k| k.parse::<u8>().ok())
+            .map(TwoFactorProvider::from_id)
+            .collect();
+        providers.sort_by_key(TwoFactorProvider::id);
+        Some(TwoFactorChallenge {
+            providers,
+            raw: raw.clone(),
+        })
+    }
+}
+
+/// The extra proof sent with a repeated login request.
+#[derive(Clone)]
+pub enum SecondFactor {
+    TwoFactor {
+        provider: TwoFactorProvider,
+        token: String,
+        remember: bool,
+    },
+    NewDeviceOtp(String),
+}
+
+impl std::fmt::Debug for SecondFactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SecondFactor::TwoFactor {
+                provider, remember, ..
+            } => f
+                .debug_struct("TwoFactor")
+                .field("provider", provider)
+                .field("remember", remember)
+                .finish_non_exhaustive(),
+            SecondFactor::NewDeviceOtp(_) => f.write_str("NewDeviceOtp(..)"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    expires_in: u64,
+    #[serde(rename = "Key", alias = "key")]
+    key: Option<String>,
+    #[serde(rename = "PrivateKey", alias = "privateKey")]
+    private_key: Option<String>,
+    #[serde(rename = "TwoFactorToken", alias = "twoFactorToken")]
+    two_factor_token: Option<String>,
+    #[serde(rename = "Kdf", alias = "kdf")]
+    kdf: Option<u8>,
+    #[serde(rename = "KdfIterations", alias = "kdfIterations")]
+    kdf_iterations: Option<u32>,
+    #[serde(rename = "KdfMemory", alias = "kdfMemory")]
+    kdf_memory: Option<u32>,
+    #[serde(rename = "KdfParallelism", alias = "kdfParallelism")]
+    kdf_parallelism: Option<u32>,
+}
+
+/// Successful `connect/token` answer. Tokens are zeroed on drop and hidden from `Debug`.
+pub struct TokenResponse {
+    pub access_token: Zeroizing<String>,
+    pub refresh_token: Zeroizing<String>,
+    pub expires_in: u64,
+    pub key: Option<EncString>,
+    pub private_key: Option<EncString>,
+    pub kdf: Option<Kdf>,
+    pub two_factor_remember_token: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenResponse(..)")
+    }
+}
+
+impl TryFrom<RawTokenResponse> for TokenResponse {
+    type Error = Error;
+
+    fn try_from(r: RawTokenResponse) -> Result<TokenResponse> {
+        let bad = |_| Error::Crypto("invalid token response");
+        let key = r
+            .key
+            .as_deref()
+            .map(EncString::from_str)
+            .transpose()
+            .map_err(bad)?;
+        let private_key = r
+            .private_key
+            .as_deref()
+            .map(EncString::from_str)
+            .transpose()
+            .map_err(bad)?;
+        let kdf = match r.kdf {
+            Some(kdf) => Some(Kdf::try_from(PreloginResponse {
+                kdf,
+                iterations: r.kdf_iterations,
+                memory: r.kdf_memory,
+                parallelism: r.kdf_parallelism,
+            })?),
+            None => None,
+        };
+        Ok(TokenResponse {
+            access_token: Zeroizing::new(r.access_token),
+            refresh_token: Zeroizing::new(r.refresh_token),
+            expires_in: r.expires_in,
+            key,
+            private_key,
+            kdf,
+            two_factor_remember_token: r.two_factor_token.map(Zeroizing::new),
+        })
+    }
+}
+
 impl ApiClient {
     /// Fetches the account KDF settings. Tries the identity server first and falls back
     /// to the API server on 404 (older Vaultwarden).
@@ -117,6 +293,91 @@ impl ApiClient {
         Kdf::try_from(parsed)
     }
 
+    /// Password grant against `identity/connect/token`. Pass `second` on the repeat request
+    /// after `Error::TwoFactorRequired` or `Error::NewDeviceVerificationRequired`.
+    pub async fn login_password(
+        &self,
+        email: &str,
+        password_hash: &str,
+        device: &DeviceIdentity,
+        second: Option<&SecondFactor>,
+    ) -> Result<TokenResponse> {
+        let url = self.env.identity.join("connect/token").map_err(url_err)?;
+        let device_type = device.device_type.to_string();
+        let device_id = device.id.to_string();
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("grant_type", "password")
+            .append_pair("username", email)
+            .append_pair("password", password_hash)
+            .append_pair("scope", "api offline_access")
+            .append_pair("client_id", device.client_id.as_str())
+            .append_pair("deviceType", &device_type)
+            .append_pair("deviceIdentifier", &device_id)
+            .append_pair("deviceName", &device.name);
+        match second {
+            Some(SecondFactor::TwoFactor {
+                provider,
+                token,
+                remember,
+            }) => {
+                form.append_pair("twoFactorToken", token)
+                    .append_pair("twoFactorProvider", &provider.id().to_string())
+                    .append_pair("twoFactorRemember", if *remember { "1" } else { "0" });
+            }
+            Some(SecondFactor::NewDeviceOtp(otp)) => {
+                form.append_pair("newDeviceOtp", otp);
+            }
+            None => {}
+        }
+        // The body holds the password hash: keep it in zeroing memory.
+        let body = Zeroizing::new(form.finish());
+        let resp = self
+            .http
+            .post(url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json")
+            .header("Auth-Email", URL_SAFE_NO_PAD.encode(email.as_bytes()))
+            .header("Device-Type", &device_type)
+            .body((*body).clone())
+            .send()
+            .await
+            .map_err(net_err)?;
+        let status = resp.status().as_u16();
+        let text = Zeroizing::new(resp.text().await.map_err(net_err)?);
+        if !(200..300).contains(&status) {
+            return Err(map_error(status, &text));
+        }
+        let raw: RawTokenResponse =
+            serde_json::from_str(&text).map_err(|_| Error::Crypto("invalid token response"))?;
+        TokenResponse::try_from(raw)
+    }
+
+    /// Asks the server to mail a login code for email two-factor.
+    pub async fn send_email_login_code(
+        &self,
+        email: &str,
+        password_hash: &str,
+        device: &DeviceIdentity,
+    ) -> Result<()> {
+        let url = self
+            .env
+            .api
+            .join("two-factor/send-email-login")
+            .map_err(url_err)?;
+        let body = serde_json::json!({
+            "email": email,
+            "masterPasswordHash": password_hash,
+            "deviceIdentifier": device.id.to_string(),
+        });
+        let resp = self.post_json(url, &body).await?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let text = resp.text().await.map_err(net_err)?;
+        Err(map_error(status, &text))
+    }
+
     async fn post_json(&self, url: Url, body: &serde_json::Value) -> Result<reqwest::Response> {
         self.http.post(url).json(body).send().await.map_err(net_err)
     }
@@ -134,6 +395,7 @@ fn url_err(_: url::ParseError) -> Error {
 mod tests {
     use super::*;
     use crate::api::{ApiClient, Environment, Region};
+    use crate::device::DeviceIdentity;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -185,11 +447,11 @@ mod tests {
             ))
         };
         assert!(ok(3, 64, 4).is_ok());
-        assert!(ok(2, 16, 1).is_ok());
+        assert!(ok(2, 15, 1).is_ok());
         assert!(ok(10, 1024, 16).is_ok());
         // below minimum
         assert!(matches!(ok(1, 64, 4), Err(Error::Crypto(_))));
-        assert!(matches!(ok(3, 15, 4), Err(Error::Crypto(_))));
+        assert!(matches!(ok(3, 14, 4), Err(Error::Crypto(_))));
         assert!(matches!(ok(3, 64, 0), Err(Error::Crypto(_))));
         // above maximum
         assert!(matches!(ok(11, 64, 4), Err(Error::Crypto(_))));
@@ -280,5 +542,51 @@ mod tests {
             client.prelogin("a@b.c").await,
             Err(Error::RateLimited)
         ));
+    }
+
+    #[tokio::test]
+    async fn credential_post_does_not_follow_redirect() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base: Url = format!("http://{}", origin.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/identity/connect/token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+        let r = client.login_password("a@b.c", "hash", &device, None).await;
+        assert!(r.is_err(), "redirect must not turn into success");
+        let hit =
+            tokio::time::timeout(std::time::Duration::from_millis(500), target.accept()).await;
+        assert!(hit.is_err(), "redirect target must never be contacted");
+    }
+
+    #[test]
+    fn token_response_parses_vaultwarden_shape() {
+        let raw: RawTokenResponse = serde_json::from_str(
+            r#"{"access_token":"a","refresh_token":"r","expires_in":3600,"token_type":"Bearer",
+                "Key":"2.AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "PrivateKey":null,"TwoFactorToken":"t",
+                "Kdf":0,"KdfIterations":600000,"KdfMemory":null,"KdfParallelism":null}"#,
+        )
+        .unwrap();
+        let t = TokenResponse::try_from(raw).unwrap();
+        assert_eq!(t.expires_in, 3600);
+        assert!(t.key.is_some() && t.private_key.is_none());
+        assert_eq!(t.kdf, Some(Kdf::Pbkdf2 { iterations: 600000 }));
+        assert_eq!(
+            t.two_factor_remember_token.as_deref().map(String::as_str),
+            Some("t")
+        );
+        assert_eq!(format!("{t:?}"), "TokenResponse(..)");
     }
 }
