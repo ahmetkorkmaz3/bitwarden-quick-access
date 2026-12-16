@@ -8,10 +8,11 @@ use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use clap::{Parser, Subcommand, ValueEnum};
+use quickvault_core::account::{Account, AccountManager, SystemClock};
 use quickvault_core::api::identity::{
     SecondFactor, TokenResponse, TwoFactorChallenge, TwoFactorProvider,
 };
@@ -21,6 +22,8 @@ use quickvault_core::api::{ApiClient, Environment, Region};
 use quickvault_core::crypto::{derive_master_key_async, Kdf, MasterKey};
 use quickvault_core::device::{ClientId, DeviceIdentity};
 use quickvault_core::session::KeyChain;
+use quickvault_core::store::AccountStore;
+use quickvault_core::vault::Context;
 use quickvault_core::Error;
 use url::Url;
 use uuid::Uuid;
@@ -35,8 +38,12 @@ const MAX_SECOND_FACTOR_ROUNDS: usize = 4;
 #[command(name = "qv-probe", about = "Try Bitwarden logins; prints no secrets")]
 struct Cli {
     /// `us`, `eu`, or the URL of a self-hosted server
+    /// (not needed for `search`)
     #[arg(long, value_parser = parse_server)]
-    server: Region,
+    server: Option<Region>,
+    /// Folder of the saved accounts (default: Application Support/QuickVault/probe-store)
+    #[arg(long)]
+    store: Option<PathBuf>,
     /// Official client id to present to the server
     #[arg(long, value_enum, default_value = "cli")]
     client: ClientArg,
@@ -58,9 +65,16 @@ enum Command {
     LoginPassword {
         #[arg(long)]
         email: String,
+        /// Save the account (encrypted) into the store after a successful login
+        #[arg(long)]
+        save: bool,
     },
     /// Personal API key (client id and secret read from the terminal)
-    LoginApikey,
+    LoginApikey {
+        /// Save the account (encrypted) into the store after a successful login
+        #[arg(long)]
+        save: bool,
+    },
     /// SSO through the web vault; the browser returns to http://localhost:8065-8070
     LoginSso {
         /// Organization SSO identifier
@@ -69,6 +83,16 @@ enum Command {
         /// Email to fill in on the web vault page (optional, never printed)
         #[arg(long)]
         email: Option<String>,
+        /// Save the account (encrypted) into the store after a successful login
+        #[arg(long)]
+        save: bool,
+    },
+    /// Unlock the saved accounts offline (master password asked per account) and search them
+    Search {
+        query: String,
+        /// Page URL to rank matching items first
+        #[arg(long)]
+        url: Option<Url>,
     },
 }
 
@@ -772,14 +796,146 @@ async fn finish(
     Ok(())
 }
 
+// ---- saved accounts and search ----
+
+fn store_root(arg: Option<&Path>) -> Result<PathBuf, Fail> {
+    if let Some(p) = arg {
+        return Ok(p.to_path_buf());
+    }
+    dirs::home_dir()
+        .map(|h| h.join("Library/Application Support/QuickVault/probe-store"))
+        .ok_or_else(|| fail("error: no home directory for the store"))
+}
+
+/// Writes the account into the store after a successful login.
+#[allow(clippy::too_many_arguments)]
+async fn save_account(
+    root: PathBuf,
+    api: &ApiClient,
+    region: &Region,
+    device: &DeviceIdentity,
+    email: &str,
+    kdf: Kdf,
+    mk: &MasterKey,
+    token: TokenResponse,
+) -> Result<(), Fail> {
+    // The manager is loaded first: `add` rejects a duplicate of a listed account and
+    // cleans up the files of the rejected one.
+    let store = AccountStore::open(root.clone())?;
+    let mut manager = AccountManager::load(AccountStore::open(root)?, Box::new(SystemClock))?;
+    let account =
+        Account::create_from_login(&store, api, region.clone(), device, email, kdf, mk, token)
+            .await?;
+    manager.add(account).await?;
+    println!("saved: ok");
+    Ok(())
+}
+
+/// Never the email: only the position and the region.
+fn region_label(r: &Region) -> &'static str {
+    match r {
+        Region::Us => "us",
+        Region::Eu => "eu",
+        Region::SelfHosted(_) => "self-hosted",
+    }
+}
+
+const SEARCH_LIMIT: usize = 10;
+const SEARCH_RUNS: u32 = 100;
+
+async fn search_saved(
+    root: PathBuf,
+    input: &Input,
+    query: &str,
+    url: Option<Url>,
+) -> Result<(), Fail> {
+    let store = AccountStore::open(root.clone())?;
+    let mut manager = AccountManager::load(AccountStore::open(root)?, Box::new(SystemClock))?;
+    let infos = manager.accounts();
+    if infos.is_empty() {
+        return Err(fail("error: no saved accounts"));
+    }
+    // Passwords first, so the unlock timing does not include typing.
+    let mut passwords = Vec::new();
+    for (i, info) in infos.iter().enumerate() {
+        passwords.push(input.secret(&format!(
+            "Master password for account {} ({}): ",
+            i + 1,
+            region_label(&info.region)
+        ))?);
+    }
+    let started = Instant::now();
+    let mut items = 0;
+    for (info, password) in infos.iter().zip(passwords) {
+        manager
+            .account_mut(info.id)?
+            .unlock_with_password(&store, password)
+            .await?;
+        manager.refresh_index(info.id)?;
+        items += manager.account_mut(info.id)?.summaries()?.len();
+    }
+    let unlock_ms = started.elapsed().as_millis();
+
+    let ctx = url.map(|u| Context {
+        url: Some(u),
+        ..Context::default()
+    });
+    let hits = manager.search(query, ctx.as_ref(), SEARCH_LIMIT);
+    let started = Instant::now();
+    for _ in 0..SEARCH_RUNS {
+        std::hint::black_box(manager.search(
+            std::hint::black_box(query),
+            ctx.as_ref(),
+            SEARCH_LIMIT,
+        ));
+    }
+    let search_us = started.elapsed().as_micros() / u128::from(SEARCH_RUNS);
+
+    // Names, subtitles and the first URI host are printed on purpose: seeing the hits is
+    // the point of this command. Nothing secret is ever part of a summary.
+    for hit in &hits {
+        let account = manager.account_mut(hit.id.account)?;
+        if let Some(item) = account.summaries()?.iter().find(|s| s.id == hit.id) {
+            let host = item
+                .uris
+                .first()
+                .and_then(|u| Url::parse(u).ok())
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            println!(
+                "{}  |  {}  |  {}",
+                item.name,
+                item.subtitle.as_deref().unwrap_or(""),
+                host
+            );
+        }
+    }
+    println!("unlock ms: {unlock_ms}");
+    println!("index items: {items}");
+    println!("search us: {search_us}");
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<(), Fail> {
-    let env = Environment::from_region(&cli.server)?;
+    let input = Input::new();
+    if let Command::Search { query, url } = cli.command {
+        return search_saved(store_root(cli.store.as_deref())?, &input, &query, url).await;
+    }
+    let region = cli
+        .server
+        .clone()
+        .ok_or_else(|| fail("error: --server is required for login commands"))?;
+    let env = Environment::from_region(&region)?;
     let api = ApiClient::new(env.clone());
     let device = load_device_at(device_file_path().as_deref(), client_id_of(cli.client));
-    let input = Input::new();
+    let save_root = |save: bool| -> Result<Option<PathBuf>, Fail> {
+        save.then(|| store_root(cli.store.as_deref())).transpose()
+    };
 
     match cli.command {
-        Command::LoginPassword { email } => {
+        Command::Search { .. } => unreachable!("handled above"),
+        Command::LoginPassword { email, save } => {
+            let root = save_root(save)?;
             let password = input.secret("Master password: ")?;
             let kdf = api.prelogin(&email).await?;
             let mk = derive_master_key_async(password.clone(), email.clone(), kdf.clone()).await?;
@@ -790,9 +946,16 @@ async fn run(cli: Cli) -> Result<(), Fail> {
             };
             let token = login_with_second_factor(&api, &env, &input, &grant, &device).await?;
             let kdf = token.kdf.clone().unwrap_or(kdf);
-            finish(&api, &token, &mk, &kdf).await
+            finish(&api, &token, &mk, &kdf).await?;
+            match root {
+                Some(root) => {
+                    save_account(root, &api, &region, &device, &email, kdf, &mk, token).await
+                }
+                None => Ok(()),
+            }
         }
-        Command::LoginApikey => {
+        Command::LoginApikey { save } => {
+            let root = save_root(save)?;
             let client_id = input.line("API key client_id (user.<uuid>): ")?;
             let secret = input.secret("API key client_secret: ")?;
             let password = input.secret("Master password (to decrypt): ")?;
@@ -800,10 +963,17 @@ async fn run(cli: Cli) -> Result<(), Fail> {
             let sync = api.sync(&token.access_token).await?;
             let email = sync.profile.email.clone();
             let kdf = api.prelogin(&email).await?;
-            let mk = derive_master_key_async(password, email, kdf.clone()).await?;
-            finish(&api, &token, &mk, &kdf).await
+            let mk = derive_master_key_async(password, email.clone(), kdf.clone()).await?;
+            finish(&api, &token, &mk, &kdf).await?;
+            match root {
+                Some(root) => {
+                    save_account(root, &api, &region, &device, &email, kdf, &mk, token).await
+                }
+                None => Ok(()),
+            }
         }
-        Command::LoginSso { org, email } => {
+        Command::LoginSso { org, email, save } => {
+            let root = save_root(save)?;
             let pkce = Pkce::new();
             let state = new_state();
             let listener = SsoListener::bind(SSO_PORTS).await?;
@@ -842,8 +1012,14 @@ async fn run(cli: Cli) -> Result<(), Fail> {
                 None => api.prelogin(&email).await?,
             };
             let password = input.secret("Master password (to decrypt): ")?;
-            let mk = derive_master_key_async(password, email, kdf.clone()).await?;
-            finish(&api, &token, &mk, &kdf).await
+            let mk = derive_master_key_async(password, email.clone(), kdf.clone()).await?;
+            finish(&api, &token, &mk, &kdf).await?;
+            match root {
+                Some(root) => {
+                    save_account(root, &api, &region, &device, &email, kdf, &mk, token).await
+                }
+                None => Ok(()),
+            }
         }
     }
 }

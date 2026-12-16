@@ -290,3 +290,67 @@ exit 0
     }
     assert!(page.contains("QuickVault: giriş tamamlandı, bu sekmeyi kapatabilirsiniz."));
 }
+
+/// `login-password --save` into a temp store, then `search` offline from that store.
+#[tokio::test]
+async fn save_then_search_prints_names_and_timings_without_secrets() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let user = common::register_test_user(&base).await;
+    common::create_cipher(
+        &base,
+        &user.access_token,
+        &user.user_key,
+        "github probe",
+        None,
+    )
+    .await;
+    let dir = tempdir();
+    let device_file = dir.path().join("device.json");
+    let store = dir.path().join("store");
+    let (email, password) = (user.email.clone(), user.password.clone());
+    let out = tokio::task::spawn_blocking(move || {
+        probe(base.as_str(), &device_file)
+            .args(["--store", store.to_str().unwrap()])
+            .args(["login-password", "--email", &email, "--save"])
+            .write_stdin(format!("{password}\n"))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("login: ok"))
+            .stdout(predicate::str::contains("saved: ok"));
+        // `search` needs no server: it reads the saved account only.
+        let mut search = Command::cargo_bin("qv-probe").unwrap();
+        search
+            .env("QV_PROBE_STDIN", "1")
+            .args(["--store", store.to_str().unwrap(), "search", "github"])
+            .write_stdin(format!("{password}\n"))
+            .assert()
+            .success()
+            .get_output()
+            .clone()
+    })
+    .await
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(stdout.contains("github probe  |  "), "{stdout}");
+    assert!(stdout.contains("unlock ms: "), "{stdout}");
+    assert!(stdout.contains("index items: 1"), "{stdout}");
+    assert!(stdout.contains("search us: "), "{stdout}");
+    let all = format!("{stdout}{stderr}");
+    assert!(!all.contains(&user.password));
+    assert!(!all.contains(&user.email));
+}
+
+#[test]
+fn search_with_empty_store_says_no_saved_accounts() {
+    let dir = tempdir();
+    Command::cargo_bin("qv-probe")
+        .unwrap()
+        .env("QV_PROBE_STDIN", "1")
+        .args(["--store", dir.path().to_str().unwrap(), "search", "x"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("error: no saved accounts"));
+}
