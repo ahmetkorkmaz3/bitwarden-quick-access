@@ -44,7 +44,7 @@ use zeroize::Zeroize;
 
 use super::decrypt::{ItemId, ItemSummary};
 use super::model::UriMatchType;
-use super::uri_match::{base_domain, uri_matches};
+use super::uri_match::{base_domain, compile_uri_regex, uri_matches_compiled};
 
 const CONTEXT_BONUS: u32 = 100;
 const EXACT_NAME_BONUS: u32 = 100;
@@ -179,6 +179,10 @@ struct Entry {
     host_words: Vec<String>,
     name_masks: Vec<u64>,
     host_masks: Vec<u64>,
+    /// Parallel to `summary.uris`: the compiled pattern of a `RegularExpression` URI (`None`
+    /// for other match types and invalid patterns). Compiled once when the entry is made, and
+    /// dropped with the entry (at lock or when the account leaves the index).
+    uri_regexes: Vec<Option<regex::Regex>>,
 }
 
 /// Wipes every decrypted string of the entry when it is dropped: the summary and the
@@ -208,7 +212,8 @@ pub struct SearchIndex {
     by_id: HashMap<ItemId, usize>,
     /// Base domain of web URIs with the Domain match type -> entry indexes.
     domain_map: HashMap<String, Vec<u32>>,
-    /// (entry, uri index) of URIs with another match type (checked with `uri_matches`).
+    /// (entry, position in `summary.uris`) of URIs with another match type (checked with
+    /// `uri_matches_compiled` and the entry's compiled regex).
     complex_uris: Vec<(u32, u32)>,
     /// First word of a name -> entry indexes (app-name context).
     name_word_map: HashMap<String, Vec<u32>>,
@@ -314,6 +319,16 @@ impl SearchIndex {
         self.entries.is_empty()
     }
 
+    /// Compiled `RegularExpression` URI patterns held by the index.
+    #[cfg(test)]
+    fn compiled_regexes(&self) -> usize {
+        self.entries
+            .iter()
+            .flat_map(|e| &e.uri_regexes)
+            .filter(|r| r.is_some())
+            .count()
+    }
+
     /// Indexes of the items that match the context.
     fn context_set(&self, ctx: Option<&Context>) -> HashSet<u32> {
         let mut out = HashSet::new();
@@ -331,8 +346,10 @@ impl SearchIndex {
                 if out.contains(&i) {
                     continue;
                 }
-                let su = &self.entries[i as usize].summary.uris[u as usize];
-                if uri_matches(&su.uri, su.match_type, UriMatchType::Domain, page) {
+                let e = &self.entries[i as usize];
+                let su = &e.summary.uris[u as usize];
+                let re = e.uri_regexes.get(u as usize).and_then(Option::as_ref);
+                if uri_matches_compiled(&su.uri, su.match_type, UriMatchType::Domain, page, re) {
                     out.insert(i);
                 }
             }
@@ -565,7 +582,16 @@ fn make_entry(summary: ItemSummary) -> Entry {
         }
     }
     let name_words = words(&name);
+    let uri_regexes = summary
+        .uris
+        .iter()
+        .map(|u| match u.match_type {
+            Some(UriMatchType::RegularExpression) => compile_uri_regex(&u.uri),
+            _ => None,
+        })
+        .collect();
     Entry {
+        uri_regexes,
         summary,
         name,
         subtitle,
@@ -873,6 +899,32 @@ mod tests {
         let no = ctx_url("https://a.example.com/other");
         assert!(ix.search("", Some(&yes), &u, 0, 5)[0].context_match);
         assert!(!ix.search("", Some(&no), &u, 0, 5)[0].context_match);
+    }
+
+    #[test]
+    fn regex_uris_compile_at_index_time_and_drop_with_the_account() {
+        let other = Uuid::from_u128(2);
+        let mut a = item(1, "Corp", &[r"^https://[a-z]+\.corp\.com/"]);
+        a.uris[0].match_type = Some(UriMatchType::RegularExpression);
+        let mut bad = item(2, "Bad", &["("]);
+        bad.uris[0].match_type = Some(UriMatchType::RegularExpression);
+        let mut b = item_in(other, 3, "Other", &[r"other\.com"]);
+        b.uris[0].match_type = Some(UriMatchType::RegularExpression);
+        let mut ix = SearchIndex::build(vec![a, bad, b]);
+        // One compiled regex per valid pattern; an invalid one never matches.
+        assert_eq!(ix.compiled_regexes(), 2);
+        let u = UsageStats::new();
+        let hits = ix.search("", Some(&ctx_url("https://x.corp.com/")), &u, 0, 5);
+        assert_eq!(hits[0].id, id(1));
+        assert!(hits[0].context_match);
+        assert_eq!(hits.iter().filter(|h| h.context_match).count(), 1);
+        // A page with userinfo never matches, regex or not.
+        let evil = ctx_url("https://x.corp.com@evil.com/");
+        assert!(ix.search("", Some(&evil), &u, 0, 5).iter().all(|h| !h.context_match));
+        ix.remove_account(ACC);
+        assert_eq!(ix.compiled_regexes(), 1);
+        ix.remove_account(other);
+        assert_eq!(ix.compiled_regexes(), 0);
     }
 
     #[test]

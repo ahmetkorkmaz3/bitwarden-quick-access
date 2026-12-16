@@ -15,12 +15,30 @@ use super::model::UriMatchType;
 
 /// Does `item_uri` (a login URI from the vault) match the page URL?
 ///
-/// `match_type` is the per-URI setting, `default` the account-wide one.
+/// `match_type` is the per-URI setting, `default` the account-wide one. A
+/// `RegularExpression` pattern is compiled for this call only and dropped after it (no
+/// cache keeps decrypted patterns). The search index compiles its patterns once instead.
 pub fn uri_matches(
     item_uri: &str,
     match_type: Option<UriMatchType>,
     default: UriMatchType,
     page: &Url,
+) -> bool {
+    let regex = match match_type.unwrap_or(default) {
+        UriMatchType::RegularExpression if !has_userinfo(page) => compile_uri_regex(item_uri),
+        _ => None,
+    };
+    uri_matches_compiled(item_uri, match_type, default, page, regex.as_ref())
+}
+
+/// Like `uri_matches`, with the pattern of a `RegularExpression` URI already compiled
+/// (`compile_uri_regex`). `None` for that match type never matches.
+pub(crate) fn uri_matches_compiled(
+    item_uri: &str,
+    match_type: Option<UriMatchType>,
+    default: UriMatchType,
+    page: &Url,
+    regex: Option<&Regex>,
 ) -> bool {
     let item_uri = item_uri.trim();
     if item_uri.is_empty() {
@@ -37,7 +55,7 @@ pub fn uri_matches(
     }
     if match_type == UriMatchType::RegularExpression {
         // Like the official client the pattern runs on the page URL text.
-        return regex_matches(item_uri, page.as_str());
+        return regex.is_some_and(|r| r.is_match(page.as_str()));
     }
 
     // An item URI without a scheme ("github.com") is read as https.
@@ -124,35 +142,19 @@ pub fn base_domain(host: &str) -> Option<String> {
 }
 
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
-const REGEX_CACHE_MAX: usize = 64;
 
-thread_local! {
-    // Compiled patterns, `None` for invalid ones. Cleared when full.
-    static REGEX_CACHE: std::cell::RefCell<std::collections::HashMap<String, Option<Regex>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-fn regex_matches(pattern: &str, text: &str) -> bool {
-    REGEX_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if !c.contains_key(pattern) {
-            if c.len() >= REGEX_CACHE_MAX {
-                // Evict one entry, keep the rest warm.
-                if let Some(k) = c.keys().next().cloned() {
-                    c.remove(&k);
-                }
-            }
-            let re = RegexBuilder::new(pattern)
-                .case_insensitive(true)
-                .size_limit(REGEX_SIZE_LIMIT)
-                .build()
-                .ok();
-            c.insert(pattern.to_string(), re);
-        }
-        c.get(pattern)
-            .and_then(|r| r.as_ref())
-            .is_some_and(|r| r.is_match(text))
-    })
+/// Compiles the pattern of a `RegularExpression` URI: case-insensitive, at most 1 MiB of
+/// compiled program. `None` for an empty or invalid pattern (it never matches).
+pub(crate) fn compile_uri_regex(pattern: &str) -> Option<Regex> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return None;
+    }
+    RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok()
 }
 
 #[cfg(test)]
@@ -330,17 +332,34 @@ mod tests {
     }
 
     #[test]
-    fn regex_case_insensitive_and_cache_eviction() {
+    fn regex_case_insensitive_without_cache() {
         assert!(m("^HTTPS://X\\.COM/", RegularExpression, "https://x.com/"));
-        for i in 0..(REGEX_CACHE_MAX + 20) {
+        for i in 0..100 {
             assert!(m(
                 &format!("x{i}\\.com"),
                 RegularExpression,
                 &format!("https://x{i}.com/")
             ));
         }
-        REGEX_CACHE.with(|c| assert!(c.borrow().len() <= REGEX_CACHE_MAX));
-        assert!(m("x0\\.com", RegularExpression, "https://x0.com/"));
+        assert!(!m("", RegularExpression, "https://x.com/"));
+    }
+
+    #[test]
+    fn compiled_regex_gives_the_same_answer() {
+        let page = Url::parse("https://x.corp.com/").unwrap();
+        let re = compile_uri_regex(r"^https://.*\.corp\.com/");
+        assert!(re.is_some());
+        assert!(uri_matches_compiled(
+            r"^https://.*\.corp\.com/",
+            Some(RegularExpression),
+            Domain,
+            &page,
+            re.as_ref()
+        ));
+        // No compiled regex: no match, whatever the text says.
+        assert!(!uri_matches_compiled(".*", Some(RegularExpression), Domain, &page, None));
+        assert!(compile_uri_regex("(").is_none());
+        assert!(compile_uri_regex("(a{1000}){1000}").is_none());
     }
 
     #[test]
