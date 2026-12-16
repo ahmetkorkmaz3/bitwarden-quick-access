@@ -376,6 +376,11 @@ impl AccountManager {
     /// otherwise), and its key must open to the user key in memory (`KeyRotated` when it
     /// holds another one). The account must be unlocked (`Locked`). On success a pending
     /// log out of the account is over: the new refresh token replaced the old one on disk.
+    ///
+    /// The login must have used the account's own device id and server: else it is
+    /// `Protocol("login does not match the account")` and nothing is written. (The token
+    /// belongs to the device that logged in; the account would send it with its own
+    /// device id, to its own server.)
     pub fn resume_session_with(&mut self, account: Uuid, done: LoginDone) -> Result<()> {
         let pos = self.position(account)?;
         let LoginDone {
@@ -383,7 +388,13 @@ impl AccountManager {
             kdf,
             master_key,
             token,
+            device_id,
+            region,
         } = done;
+        let h = self.accounts[pos].header();
+        if h.device_id != device_id || h.region != region {
+            return Err(Error::Protocol("login does not match the account"));
+        }
         self.accounts[pos].resume_session_with_master_key(
             &self.store,
             &email,
@@ -1201,6 +1212,8 @@ mod tests {
             email: s.header.email.clone(),
             kdf: kdf(),
             master_key: s.master_key(PASSWORD),
+            device_id: s.header.device_id,
+            region: s.header.region.clone(),
             token: crate::api::identity::TokenResponse {
                 access_token: Zeroizing::new(format!("h.{claims}.s")),
                 refresh_token: Zeroizing::new("rt-new".into()),
@@ -1262,6 +1275,36 @@ mod tests {
         assert!(!m.pending_log_out.contains(&a.id()));
         assert_eq!(disk_token(&f, &a), "rt-new");
         assert!(m.sync_begin(a.id()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn resume_session_with_refuses_another_device_or_server() {
+        let f = Fixture::new();
+        let store = f.store();
+        let a = seed(
+            &store,
+            "a@example.test",
+            1,
+            Region::Us,
+            &[(0xa1, "Github")],
+            None,
+        );
+        let mut m = f.manager();
+        unlock(&mut m, &store, &a);
+        let mismatch = Error::Protocol("login does not match the account");
+        let mut other_device = login_done(&a, a.header.user_id);
+        other_device.device_id = Uuid::new_v4();
+        let r = m.resume_session_with(a.id(), other_device);
+        assert_eq!(r.unwrap_err().to_string(), mismatch.to_string());
+        let mut other_server = login_done(&a, a.header.user_id);
+        other_server.region = Region::Eu;
+        let r = m.resume_session_with(a.id(), other_server);
+        assert_eq!(r.unwrap_err().to_string(), mismatch.to_string());
+        // Nothing was written: the old refresh token is still on disk.
+        assert_ne!(disk_token(&f, &a), "rt-new");
+        m.resume_session_with(a.id(), login_done(&a, a.header.user_id))
+            .unwrap();
+        assert_eq!(disk_token(&f, &a), "rt-new");
     }
 
     #[tokio::test]

@@ -56,12 +56,16 @@ pub enum LoginStep {
 }
 
 /// The result of a finished login: what a new account or a resumed session needs.
+/// `device_id` and `region` name the device and the server the login used: a resumed
+/// session must use the account's own ones (`AccountManager::resume_session_with`).
 /// `Debug` shows no field.
 pub struct LoginDone {
     pub email: String,
     pub kdf: Kdf,
     pub master_key: MasterKey,
     pub token: TokenResponse,
+    pub device_id: uuid::Uuid,
+    pub region: Region,
 }
 
 impl std::fmt::Debug for LoginDone {
@@ -148,7 +152,10 @@ impl LoginFlow {
         })
     }
 
-    /// The step the last call returned (`None` before a start).
+    /// The step the last call returned. `None` before a start and after the round cap
+    /// error ("too many second-factor rounds"): that error ends the login, so there is no
+    /// step to answer and only a new start call goes on. (`finish` and `into_done` take
+    /// the flow, so a finished flow has no step either.)
     pub fn step(&self) -> Option<&LoginStep> {
         self.step.as_ref()
     }
@@ -162,6 +169,15 @@ impl LoginFlow {
     /// it failed (the caller can tell a callback problem from a server one).
     pub fn sso_callback_received(&self) -> bool {
         matches!(self.grant, Some(Grant::Sso { .. }))
+    }
+
+    /// Ends the login after the round cap: no step, and the secrets of the login (the
+    /// password hash, the codes, the master key) are dropped. `rounds` stays at the cap,
+    /// so no request is sent until a new start call.
+    fn end(&mut self) {
+        let rounds = self.rounds;
+        self.reset();
+        self.rounds = rounds;
     }
 
     fn reset(&mut self) {
@@ -397,6 +413,8 @@ impl LoginFlow {
                 kdf,
                 master_key,
                 token,
+                device_id: self.device.id,
+                region: self.region,
             }),
             _ => Err(WRONG_STEP),
         }
@@ -428,6 +446,7 @@ impl LoginFlow {
         const TOO_MANY: Error = Error::Protocol("too many second-factor rounds");
         // Also after the limit error: a later submit call sends nothing.
         if self.rounds >= MAX_SECOND_FACTOR_ROUNDS {
+            self.end();
             return Err(TOO_MANY);
         }
         let second = build_second(&self.two_factor, &self.new_device_otp);
@@ -467,6 +486,7 @@ impl LoginFlow {
         };
         // No more requests are allowed: do not ask the user for a code that is never sent.
         if self.rounds >= MAX_SECOND_FACTOR_ROUNDS {
+            self.end();
             return Err(TOO_MANY);
         }
         self.step = Some(step.clone());
@@ -898,7 +918,8 @@ mod tests {
             ("200 OK", TOKEN.into()),
         ])
         .await;
-        let mut flow = flow_at(base);
+        let mut flow = flow_at(base.clone());
+        let device_id = flow.device.id;
         let step = flow.start_password("a@b.c", z("pw")).await.unwrap();
         assert_eq!(
             step,
@@ -931,6 +952,9 @@ mod tests {
         assert_eq!(done.email, "a@b.c");
         assert_eq!(done.kdf, kdf());
         assert_eq!(&*done.token.access_token, "a");
+        // The result names the device and the server it logged in with.
+        assert_eq!(done.device_id, device_id);
+        assert_eq!(done.region, Region::SelfHosted(base));
     }
 
     #[tokio::test]
@@ -1134,11 +1158,13 @@ mod tests {
             step,
             Err(Error::Protocol("too many second-factor rounds"))
         ));
-        // A later submit sends nothing.
+        // The flow is over: no step to answer, and a later submit sends nothing.
+        assert_eq!(flow.step(), None);
         assert!(matches!(
             flow.submit_new_device_code(z("1")).await,
-            Err(Error::Protocol("too many second-factor rounds"))
+            Err(Error::Protocol(_))
         ));
+        assert!(matches!(flow.into_done(), Err(Error::Protocol(_))));
         assert_eq!(h.await.unwrap().len(), 1 + MAX_SECOND_FACTOR_ROUNDS);
     }
 
