@@ -10,6 +10,8 @@ docker run -d --name "$NAME" \
   -p "127.0.0.1:${PORT}:80" \
   -e SIGNUPS_ALLOWED=true \
   -e I_REALLY_WANT_VOLATILE_STORAGE=true \
+  -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+  -e LOGIN_RATELIMIT_SECONDS=1 \
   vaultwarden/server:latest >/dev/null
 
 for _ in $(seq 1 30); do

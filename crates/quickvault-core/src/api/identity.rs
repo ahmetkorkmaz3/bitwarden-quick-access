@@ -589,4 +589,188 @@ mod tests {
         );
         assert_eq!(format!("{t:?}"), "TokenResponse(..)");
     }
+
+    /// One-shot listener. Returns the raw request (head and body) it received.
+    async fn capture(
+        status: &'static str,
+        body: &'static str,
+    ) -> (Url, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base: Url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let len = text[..h]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= h + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        (base, handle)
+    }
+
+    fn header_of(req: &str, name: &str) -> Option<String> {
+        req.split("\r\n\r\n").next().unwrap().lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    }
+
+    fn form_of(req: &str) -> Vec<(String, String)> {
+        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+        url::form_urlencoded::parse(body.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    fn get<'a>(form: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        form.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    const TOKEN_OK: &str = r#"{"access_token":"a","refresh_token":"r","expires_in":60}"#;
+
+    #[tokio::test]
+    async fn login_password_sends_base_fields_and_headers() {
+        let (base, h) = capture("200 OK", TOKEN_OK).await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Desktop);
+        client
+            .login_password("User+x@Example.test", "fake/hash+=", &device, None)
+            .await
+            .unwrap();
+        let req = h.await.unwrap();
+        assert!(req.starts_with("POST /identity/connect/token "));
+        assert_eq!(
+            header_of(&req, "content-type").as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(
+            header_of(&req, "auth-email").as_deref(),
+            Some(URL_SAFE_NO_PAD.encode("User+x@Example.test").as_str())
+        );
+        assert!(!header_of(&req, "auth-email").unwrap().contains('='));
+        assert_eq!(header_of(&req, "device-type").as_deref(), Some("7"));
+        let f = form_of(&req);
+        assert_eq!(get(&f, "grant_type"), Some("password"));
+        assert_eq!(get(&f, "username"), Some("User+x@Example.test"));
+        assert_eq!(get(&f, "password"), Some("fake/hash+="));
+        assert_eq!(get(&f, "scope"), Some("api offline_access"));
+        assert_eq!(get(&f, "client_id"), Some("desktop"));
+        assert_eq!(get(&f, "deviceType"), Some("7"));
+        assert_eq!(
+            get(&f, "deviceIdentifier"),
+            Some(device.id.to_string().as_str())
+        );
+        assert_eq!(get(&f, "deviceName"), Some("QuickVault"));
+        for absent in [
+            "twoFactorToken",
+            "twoFactorProvider",
+            "twoFactorRemember",
+            "newDeviceOtp",
+        ] {
+            assert!(get(&f, absent).is_none(), "{absent} must be absent");
+        }
+    }
+
+    #[tokio::test]
+    async fn login_password_sends_two_factor_fields() {
+        for (remember, expected) in [(true, "1"), (false, "0")] {
+            let (base, h) = capture("200 OK", TOKEN_OK).await;
+            let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+            let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+            let second = SecondFactor::TwoFactor {
+                provider: TwoFactorProvider::Email,
+                token: "123 456".to_string(),
+                remember,
+            };
+            client
+                .login_password("a@b.c", "fake-hash", &device, Some(&second))
+                .await
+                .unwrap();
+            let f = form_of(&h.await.unwrap());
+            assert_eq!(get(&f, "twoFactorToken"), Some("123 456"));
+            assert_eq!(get(&f, "twoFactorProvider"), Some("1"));
+            assert_eq!(get(&f, "twoFactorRemember"), Some(expected));
+            assert!(get(&f, "newDeviceOtp").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn login_password_sends_new_device_otp() {
+        let (base, h) = capture("200 OK", TOKEN_OK).await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+        let second = SecondFactor::NewDeviceOtp("654321".to_string());
+        client
+            .login_password("a@b.c", "fake-hash", &device, Some(&second))
+            .await
+            .unwrap();
+        let f = form_of(&h.await.unwrap());
+        assert_eq!(get(&f, "newDeviceOtp"), Some("654321"));
+        assert_eq!(get(&f, "grant_type"), Some("password"));
+        assert!(get(&f, "twoFactorToken").is_none());
+        assert!(get(&f, "twoFactorProvider").is_none());
+    }
+
+    #[tokio::test]
+    async fn send_email_login_code_posts_json_to_api() {
+        let (base, h) = capture("200 OK", "").await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+        client
+            .send_email_login_code("a@b.c", "fake-hash", &device)
+            .await
+            .unwrap();
+        let req = h.await.unwrap();
+        assert!(req.starts_with("POST /api/two-factor/send-email-login "));
+        assert!(header_of(&req, "content-type")
+            .unwrap()
+            .starts_with("application/json"));
+        let body: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "email": "a@b.c",
+                "masterPasswordHash": "fake-hash",
+                "deviceIdentifier": device.id.to_string(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn send_email_login_code_maps_errors() {
+        let (base, _h) = capture("429 Too Many Requests", "").await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+        assert!(matches!(
+            client.send_email_login_code("a@b.c", "h", &device).await,
+            Err(Error::RateLimited)
+        ));
+    }
 }

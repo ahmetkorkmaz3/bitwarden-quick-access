@@ -94,3 +94,56 @@ async fn argon2id_account_logs_in() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn totp_two_factor_login() {
+    use quickvault_core::api::identity::{SecondFactor, TwoFactorProvider};
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let email = common::unique_email();
+    common::register_user(
+        &base,
+        &email,
+        "correct horse",
+        Kdf::Pbkdf2 {
+            iterations: 600_000,
+        },
+    )
+    .await
+    .unwrap();
+    let api = client(&base);
+    let kdf = api.prelogin(&email).await.unwrap();
+    let mk = derive_master_key("correct horse", &email, &kdf).unwrap();
+    let hash = mk.password_hash("correct horse");
+    let device = DeviceIdentity::new_random(ClientId::Cli);
+
+    // Enable TOTP through the server API (needs one plain login first).
+    let plain = api
+        .login_password(&email, &hash, &device, None)
+        .await
+        .unwrap();
+    let secret = common::enable_totp(&base, &plain.access_token, &hash).await;
+
+    // Without a code the server must ask for the second factor.
+    match api.login_password(&email, &hash, &device, None).await {
+        Err(Error::TwoFactorRequired(c)) => {
+            assert!(c.providers.contains(&TwoFactorProvider::Authenticator));
+        }
+        other => panic!("expected TwoFactorRequired, got {other:?}"),
+    }
+
+    // The server rejects the code step used at activation (replay guard), so use the next step.
+    let code = common::totp_code(&secret, common::unix_now() + 30);
+    let second = SecondFactor::TwoFactor {
+        provider: TwoFactorProvider::Authenticator,
+        token: code,
+        remember: false,
+    };
+    let t = api
+        .login_password(&email, &hash, &device, Some(&second))
+        .await
+        .unwrap();
+    assert!(!t.access_token.is_empty());
+    mk.decrypt_user_key(t.key.as_ref().unwrap()).unwrap();
+}

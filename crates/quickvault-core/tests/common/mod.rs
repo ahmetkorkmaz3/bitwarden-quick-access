@@ -135,3 +135,79 @@ pub async fn register_user(base: &Url, email: &str, password: &str, kdf: Kdf) ->
         Err(failed(status, &text))
     }
 }
+
+// ---- TOTP helpers (RFC 6238, SHA-1, 6 digits, 30 s) ----
+
+const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+pub fn base32_decode(s: &str) -> Vec<u8> {
+    let (mut acc, mut bits, mut out) = (0u32, 0u32, Vec::new());
+    for c in s.trim_end_matches('=').bytes() {
+        let v = B32
+            .iter()
+            .position(|b| *b == c.to_ascii_uppercase())
+            .expect("base32") as u32;
+        acc = (acc << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+pub fn totp_code(secret: &[u8], unix_time: u64) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(secret).unwrap();
+    mac.update(&(unix_time / 30).to_be_bytes());
+    let h = mac.finalize().into_bytes();
+    let off = (h[19] & 0x0f) as usize;
+    let bin = u32::from_be_bytes([h[off] & 0x7f, h[off + 1], h[off + 2], h[off + 3]]);
+    format!("{:06}", bin % 1_000_000)
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Enables TOTP for the user (access token from a prior login). Returns the raw secret.
+pub async fn enable_totp(base: &Url, access_token: &str, password_hash: &str) -> Vec<u8> {
+    let http = reqwest::Client::new();
+    let call = |path: &'static str, body: serde_json::Value| {
+        let req = http
+            .post(base.join(path).unwrap())
+            .bearer_auth(access_token)
+            .json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status();
+            let text = r.text().await.unwrap();
+            assert!(status.is_success(), "{path} failed with {status}");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        }
+    };
+    let got = call(
+        "api/two-factor/get-authenticator",
+        serde_json::json!({ "masterPasswordHash": password_hash }),
+    )
+    .await;
+    let key = got["authenticator"]["key"].as_str().unwrap().to_string();
+    let uvt = got["userVerificationToken"].as_str().unwrap().to_string();
+    let secret = base32_decode(&key);
+    call(
+        "api/two-factor/authenticator",
+        serde_json::json!({
+            "key": key,
+            "token": totp_code(&secret, unix_now()),
+            "userVerificationToken": uvt,
+            "masterPasswordHash": password_hash,
+        }),
+    )
+    .await;
+    secret
+}
