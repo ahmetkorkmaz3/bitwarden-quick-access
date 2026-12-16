@@ -50,9 +50,9 @@ pub struct ItemSummary {
     /// Login: username. Card: `"<brand> •••• <last 4>"`. Identity: first and last name.
     /// SSH key: fingerprint. Others: `None`.
     pub subtitle: Option<String>,
-    pub uris: Vec<String>,
-    /// Per-URI match type, parallel to `uris` (`None` = the account default).
-    pub uri_match_types: Vec<Option<UriMatchType>>,
+    /// The URIs that decrypted. A URI that is absent or does not decrypt is left out; the
+    /// others keep their index in the item (for `FieldRef::Uri`).
+    pub uris: Vec<SummaryUri>,
     pub favorite: bool,
     pub reprompt: bool,
     pub view_password: bool,
@@ -62,12 +62,35 @@ pub struct ItemSummary {
     pub field_names: Vec<(usize, String, FieldKind)>,
 }
 
+/// One login URI of a summary.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SummaryUri {
+    /// The index in the item's URI list: `FieldRef::Uri(index)` reveals this URI.
+    pub index: usize,
+    pub uri: String,
+    /// The per-URI match type (`None` = the account default).
+    pub match_type: Option<UriMatchType>,
+}
+
+/// Debug shows the index and match type only, not the URI.
+impl fmt::Debug for SummaryUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SummaryUri")
+            .field("index", &self.index)
+            .field("match_type", &self.match_type)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Wipes the decrypted text (name, subtitle, URIs, custom field names).
 impl zeroize::Zeroize for ItemSummary {
     fn zeroize(&mut self) {
         self.name.zeroize();
         self.subtitle.zeroize();
-        self.uris.zeroize();
+        for u in &mut self.uris {
+            u.uri.zeroize();
+        }
+        self.uris.clear();
         for (_, name, _) in &mut self.field_names {
             name.zeroize();
         }
@@ -213,17 +236,19 @@ pub fn summarize(raw: &CipherRaw, keys: &KeyChain, account: Uuid) -> Result<Item
     let kind = parse_kind(raw).ok();
 
     let mut uris = Vec::new();
-    let mut uri_match_types = Vec::new();
     let mut has_totp = false;
     let mut has_password = false;
     let (summary_kind, subtitle) = match &kind {
         Some(CipherKind::Login(l)) => {
             has_totp = l.totp.is_some();
             has_password = l.password.is_some();
-            for u in &l.uris {
-                if let Some(text) = plain(&u.uri, &key) {
-                    uris.push(text);
-                    uri_match_types.push(u.match_type);
+            for (index, u) in l.uris.iter().enumerate() {
+                if let Some(uri) = plain(&u.uri, &key) {
+                    uris.push(SummaryUri {
+                        index,
+                        uri,
+                        match_type: u.match_type,
+                    });
                 }
             }
             (SummaryKind::Login, non_empty(plain(&l.username, &key)))
@@ -265,7 +290,6 @@ pub fn summarize(raw: &CipherRaw, keys: &KeyChain, account: Uuid) -> Result<Item
         name,
         subtitle,
         uris,
-        uri_match_types,
         favorite: raw.favorite,
         reprompt: raw.reprompt != 0,
         view_password: raw.view_password,
@@ -471,7 +495,11 @@ mod tests {
     }
 
     fn all_text(s: &ItemSummary) -> String {
-        let mut t = format!("{s:?}|{}|{:?}|{:?}", s.name, s.subtitle, s.uris);
+        let mut t = format!("{s:?}|{}|{:?}", s.name, s.subtitle);
+        for u in &s.uris {
+            t.push('|');
+            t.push_str(&u.uri);
+        }
         for (_, n, _) in &s.field_names {
             t.push('|');
             t.push_str(n);
@@ -546,7 +574,18 @@ mod tests {
         assert_eq!(s.kind, SummaryKind::Login);
         assert_eq!(s.name, "My Item");
         assert_eq!(s.subtitle.as_deref(), Some("alice"));
-        assert_eq!(s.uris, vec!["https://a.example", "https://b.example"]);
+        let uris: Vec<_> = s
+            .uris
+            .iter()
+            .map(|u| (u.index, u.uri.as_str(), u.match_type))
+            .collect();
+        assert_eq!(
+            uris,
+            vec![
+                (0, "https://a.example", Some(UriMatchType::Domain)),
+                (1, "https://b.example", None)
+            ]
+        );
         assert!(s.favorite && !s.reprompt && s.view_password && s.has_totp && s.has_password);
         assert_eq!(
             s.field_names,
@@ -627,10 +666,35 @@ mod tests {
         let s = summarize(&c, &chain(&k), ACC).unwrap();
         assert_eq!(s.name, "My Item");
         assert_eq!(s.subtitle, None);
-        assert_eq!(s.uris, vec!["https://ok"]);
+        let uris: Vec<_> = s.uris.iter().map(|u| (u.index, u.uri.as_str())).collect();
+        assert_eq!(uris, vec![(1, "https://ok")]);
         // A name that does not decrypt is left out; an absent name is empty. Indexes stay.
         assert_eq!(s.field_names, vec![(1, String::new(), FieldKind::Text)]);
         assert!(s.has_password);
+    }
+
+    #[test]
+    fn summary_uri_index_reveals_the_same_uri() {
+        let k = SymmetricKey::generate();
+        let other = SymmetricKey::generate();
+        let c = cipher(
+            &k,
+            1,
+            json!({ "login": { "uris": [
+                { "uri": e(&other, "https://bad") },
+                { "match": 3 },
+                { "uri": e(&k, "https://ok"), "match": 1 },
+            ] } }),
+        );
+        let keys = chain(&k);
+        let s = summarize(&c, &keys, ACC).unwrap();
+        assert_eq!(s.uris.len(), 1);
+        assert_eq!(s.uris[0].index, 2);
+        assert_eq!(s.uris[0].match_type, Some(UriMatchType::Host));
+        for u in &s.uris {
+            let got = rev(&c, &keys, FieldRef::Uri(u.index), RevealPurpose::Copy, None);
+            assert_eq!(got.ok().as_deref(), Some(u.uri.as_str()));
+        }
     }
 
     #[test]

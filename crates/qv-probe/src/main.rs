@@ -899,7 +899,7 @@ async fn search_saved(
             let host = item
                 .uris
                 .first()
-                .and_then(|u| Url::parse(u).ok())
+                .and_then(|u| Url::parse(&u.uri).ok())
                 .and_then(|u| u.host_str().map(str::to_string))
                 .unwrap_or_default();
             println!(

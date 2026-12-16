@@ -267,9 +267,9 @@ impl SearchIndex {
             if let Some(w) = e.name_words.first() {
                 self.name_word_map.entry(w.clone()).or_default().push(i);
             }
-            for (u, uri) in e.summary.uris.iter().enumerate() {
-                let mt = e.summary.uri_match_types.get(u).copied().flatten();
-                match mt.unwrap_or(UriMatchType::Domain) {
+            for (u, su) in e.summary.uris.iter().enumerate() {
+                let uri = &su.uri;
+                match su.match_type.unwrap_or(UriMatchType::Domain) {
                     UriMatchType::Never => {}
                     UriMatchType::Domain => {
                         let Some(url) = parse_item_uri(uri) else {
@@ -331,9 +331,8 @@ impl SearchIndex {
                 if out.contains(&i) {
                     continue;
                 }
-                let s = &self.entries[i as usize].summary;
-                let mt = s.uri_match_types.get(u as usize).copied().flatten();
-                if uri_matches(&s.uris[u as usize], mt, UriMatchType::Domain, page) {
+                let su = &self.entries[i as usize].summary.uris[u as usize];
+                if uri_matches(&su.uri, su.match_type, UriMatchType::Domain, page) {
                     out.insert(i);
                 }
             }
@@ -560,7 +559,7 @@ fn make_entry(summary: ItemSummary) -> Entry {
     let mut hosts = Vec::new();
     let mut host_words = Vec::new();
     for u in &summary.uris {
-        if let Some(h) = parse_item_uri(u).and_then(|u| u.host_str().map(fold)) {
+        if let Some(h) = parse_item_uri(&u.uri).and_then(|u| u.host_str().map(fold)) {
             host_words.extend(h.split('.').filter(|l| !l.is_empty()).map(str::to_owned));
             hosts.push(h);
         }
@@ -637,7 +636,7 @@ fn osa_distance(a: &[char], b: &[char]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vault::decrypt::SummaryKind;
+    use crate::vault::decrypt::{SummaryKind, SummaryUri};
     use std::time::Instant;
 
     const ACC: Uuid = Uuid::from_u128(1);
@@ -652,8 +651,15 @@ mod tests {
             kind: SummaryKind::Login,
             name: name.to_owned(),
             subtitle: None,
-            uris: uris.iter().map(|s| (*s).to_owned()).collect(),
-            uri_match_types: vec![None; uris.len()],
+            uris: uris
+                .iter()
+                .enumerate()
+                .map(|(index, s)| SummaryUri {
+                    index,
+                    uri: (*s).to_owned(),
+                    match_type: None,
+                })
+                .collect(),
             favorite: false,
             reprompt: false,
             view_password: true,
@@ -860,7 +866,7 @@ mod tests {
     #[test]
     fn non_domain_match_types_use_uri_matches() {
         let mut i = item(1, "Exact", &["https://a.example.com/login"]);
-        i.uri_match_types = vec![Some(UriMatchType::Exact)];
+        i.uris[0].match_type = Some(UriMatchType::Exact);
         let ix = SearchIndex::build(vec![i]);
         let u = UsageStats::new();
         let yes = ctx_url("https://a.example.com/login");
