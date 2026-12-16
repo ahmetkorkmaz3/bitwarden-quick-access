@@ -33,6 +33,14 @@ fn lenient_enc_string<'de, D: serde::Deserializer<'de>>(
     Ok(v.and_then(|v| v.as_str().and_then(|s| s.parse().ok())))
 }
 
+/// Reads an optional UUID; a value that does not parse becomes `None`.
+fn lenient_uuid<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Uuid>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| v.as_str().and_then(|s| s.parse().ok())))
+}
+
 /// The account profile of a sync. `Debug` hides the email.
 #[derive(Clone, Deserialize)]
 #[serde(try_from = "RawProfile")]
@@ -124,6 +132,24 @@ pub struct CipherRaw {
     /// Item key (type 2), encrypted with the user or organization key.
     #[serde(rename = "key", alias = "Key", default)]
     pub key: Option<EncString>,
+    /// Encrypted notes. `None` when absent or not parseable.
+    #[serde(
+        rename = "notes",
+        alias = "Notes",
+        default,
+        deserialize_with = "lenient_enc_string"
+    )]
+    pub notes: Option<EncString>,
+    #[serde(rename = "favorite", alias = "Favorite", default)]
+    pub favorite: bool,
+    /// `None` when absent or not a valid UUID.
+    #[serde(
+        rename = "folderId",
+        alias = "FolderId",
+        default,
+        deserialize_with = "lenient_uuid"
+    )]
+    pub folder_id: Option<Uuid>,
     #[serde(rename = "login", alias = "Login", default)]
     pub login: Option<serde_json::Value>,
     #[serde(rename = "card", alias = "Card", default)]
