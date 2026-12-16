@@ -1,0 +1,133 @@
+# XcodeGen project for the QuickVault macOS app.
+#   scripts/build-core.sh debug     (once, so QuickVaultCore/Generated exists)
+#   cd app && xcodegen generate
+# QuickVault.xcodeproj and QuickVaultCore/Generated/ are not in git.
+name: QuickVault
+
+options:
+  bundleIdPrefix: org.quickvault
+  deploymentTarget:
+    macOS: "14.0"
+  developmentLanguage: en
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    # Ad-hoc signing: no Apple Developer account, no team, no entitlements.
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+    # module.modulemap of the C module quickvault_ffiFFI (written by build-core.sh). The
+    # generated Swift imports it, and so does every module that imports QuickVaultCore.
+    SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../build/include"
+  configs:
+    Release:
+      # Universal: Apple Silicon and Intel.
+      ARCHS: "arm64 x86_64"
+      ONLY_ACTIVE_ARCH: NO
+
+aggregateTargets:
+  # The pre-build step of QuickVaultCore: builds the Rust core, the xcframework and the
+  # Swift bindings. It is its own aggregate target and not a script phase of
+  # QuickVaultCore: Xcode copies a linked xcframework (ProcessXCFramework) before the
+  # target's own script phases run, so a script phase there would link the previous
+  # library and race with the script's `rm -rf` of the xcframework.
+  RustCore:
+    buildScripts:
+      - name: Build Rust core
+        # The script accepts Xcode's Debug | Release.
+        script: |
+          "${SRCROOT}/../scripts/build-core.sh" "${CONFIGURATION}"
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(SRCROOT)/QuickVaultCore/Generated/quickvault_ffi.swift
+    settings:
+      base:
+        # The script writes to target/, build/ and QuickVaultCore/Generated/.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  # The uniffi bindings. Swift 5 language mode: the generated code is not written for
+  # Swift 6 strict concurrency.
+  QuickVaultCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: QuickVaultCore/Generated
+    dependencies:
+      - target: RustCore
+    settings:
+      base:
+        PRODUCT_NAME: QuickVaultCore
+        PRODUCT_BUNDLE_IDENTIFIER: org.quickvault.QuickVaultCore
+        INFOPLIST_FILE: QuickVaultCore/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @loader_path/Frameworks"
+        # The universal static library that build-core.sh puts in build/QuickVaultFFI.xcframework
+        # is also at build/libquickvault_ffi.a. The framework links that file directly: a
+        # linked xcframework is copied (ProcessXCFramework) before any script of the build
+        # runs, also before the RustCore target, so the link would use the previous library.
+        OTHER_LDFLAGS: "$(inherited) $(SRCROOT)/../build/libquickvault_ffi.a"
+
+  QuickVault:
+    type: application
+    platform: macOS
+    sources:
+      - path: QuickVault
+    dependencies:
+      - target: QuickVaultCore
+        embed: true
+    settings:
+      base:
+        PRODUCT_NAME: QuickVault
+        PRODUCT_BUNDLE_IDENTIFIER: org.quickvault.QuickVault
+        INFOPLIST_FILE: QuickVault/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "6.0"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+        SWIFT_EMIT_LOC_STRINGS: YES
+
+  # Unit tests, hosted by the app (they need `@testable import QuickVault`). The app
+  # skips its real start-up (store, status item) when XCTest launches it.
+  QuickVaultTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: QuickVaultTests
+    dependencies:
+      - target: QuickVault
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.quickvault.QuickVaultTests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/QuickVault.app/Contents/MacOS/QuickVault"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  QuickVault:
+    build:
+      targets:
+        QuickVault: all
+        QuickVaultTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - QuickVaultTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

@@ -1,0 +1,177 @@
+import AppKit
+import Combine
+import QuickVaultCore
+
+/// The menu bar item: a lock icon and a menu with the accounts and the app commands.
+///
+/// The icon is `lock.fill` while every account is locked and `lock.open.fill` while any
+/// account is unlocked. The menu is built again each time it opens, from a fresh account
+/// list.
+@MainActor
+final class StatusItemController: NSObject, NSMenuDelegate {
+    static let lockedSymbol = "lock.fill"
+    static let unlockedSymbol = "lock.open.fill"
+
+    private let appState: AppState
+    private var statusItem: NSStatusItem?
+    private var cancellables = Set<AnyCancellable>()
+
+    /// The SF Symbol the icon shows now.
+    private(set) var iconSymbolName = StatusItemController.lockedSymbol
+
+    init(appState: AppState) {
+        self.appState = appState
+        super.init()
+        updateIcon(anyUnlocked: appState.anyUnlocked)
+        // `@Published` sends the new value before it is stored: use the value, not the state.
+        appState.$accounts
+            .map { $0.contains(where: \.unlocked) }
+            .removeDuplicates()
+            .sink { [weak self] anyUnlocked in self?.updateIcon(anyUnlocked: anyUnlocked) }
+            .store(in: &cancellables)
+    }
+
+    /// Puts the item in the menu bar. (The tests do not call it: they test `makeMenu()`
+    /// and `iconSymbolName` without a status item.)
+    func install() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+        item.button?.toolTip = "QuickVault"
+        statusItem = item
+        updateIcon(anyUnlocked: appState.anyUnlocked)
+    }
+
+    /// A new menu with the current state.
+    func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        populate(menu)
+        return menu
+    }
+
+    // MARK: NSMenuDelegate
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        appState.refreshAccounts()
+        populate(menu)
+    }
+
+    // MARK: Building
+
+    private func populate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+
+        if appState.accounts.isEmpty {
+            let row = NSMenuItem(title: String(localized: "No accounts"), action: nil, keyEquivalent: "")
+            row.identifier = NSUserInterfaceItemIdentifier("noAccounts")
+            row.isEnabled = false
+            row.setAccessibilityLabel(row.title)
+            menu.addItem(row)
+        }
+        for account in appState.accounts {
+            menu.addItem(accountItem(account))
+        }
+        menu.addItem(.separator())
+
+        if case .failed = appState.hotkeyStatus {
+            let row = NSMenuItem(
+                title: String(localized: "Shortcut could not be registered"), action: nil, keyEquivalent: "")
+            row.identifier = NSUserInterfaceItemIdentifier("hotkeyFailed")
+            row.isEnabled = false
+            row.setAccessibilityLabel(row.title)
+            menu.addItem(row)
+        }
+
+        let open = command("openPanel", String(localized: "Open QuickVault"), #selector(openPanel(_:)))
+        let hotkey = appState.settings.hotkey
+        if let key = hotkey.menuKeyEquivalent {
+            open.keyEquivalent = key
+            open.keyEquivalentModifierMask = hotkey.modifiers
+        }
+        menu.addItem(open)
+        menu.addItem(.separator())
+
+        let lockAll = command("lockAll", String(localized: "Lock All"), #selector(lockAll(_:)))
+        lockAll.isEnabled = appState.anyUnlocked
+        menu.addItem(lockAll)
+        let sync = command("syncNow", String(localized: "Sync Now"), #selector(syncNow(_:)))
+        sync.isEnabled = appState.anyUnlocked && appState.syncStatus != .syncing
+        menu.addItem(sync)
+        menu.addItem(.separator())
+
+        menu.addItem(command("addAccount", String(localized: "Add Account…"), #selector(addAccount(_:))))
+        let settings = command("settings", String(localized: "Settings…"), #selector(openSettings(_:)))
+        settings.keyEquivalent = ","
+        menu.addItem(settings)
+        menu.addItem(.separator())
+
+        let quit = command("quit", String(localized: "Quit"), #selector(quit(_:)))
+        quit.keyEquivalent = "q"
+        menu.addItem(quit)
+    }
+
+    private func command(_ id: String, _ title: String, _ action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.identifier = NSUserInterfaceItemIdentifier(id)
+        item.setAccessibilityLabel(title)
+        return item
+    }
+
+    /// One row per account: e-mail, server label and the lock state (icon and VoiceOver).
+    private func accountItem(_ account: AccountView) -> NSMenuItem {
+        let state = account.unlocked ? String(localized: "Unlocked") : String(localized: "Locked")
+        let item = NSMenuItem(
+            title: "\(account.email) — \(account.serverLabel)",
+            action: #selector(accountSelected(_:)),
+            keyEquivalent: "")
+        item.target = self
+        item.identifier = NSUserInterfaceItemIdentifier("account.\(account.id)")
+        item.representedObject = account.id
+        item.image = NSImage(
+            systemSymbolName: account.unlocked ? Self.unlockedSymbol : Self.lockedSymbol,
+            accessibilityDescription: state)
+        item.toolTip = state
+        item.setAccessibilityLabel("\(account.email), \(account.serverLabel), \(state)")
+        return item
+    }
+
+    private func updateIcon(anyUnlocked: Bool) {
+        iconSymbolName = anyUnlocked ? Self.unlockedSymbol : Self.lockedSymbol
+        guard let button = statusItem?.button else { return }
+        let description = anyUnlocked
+            ? String(localized: "QuickVault, an account is unlocked")
+            : String(localized: "QuickVault, all accounts are locked")
+        let image = NSImage(systemSymbolName: iconSymbolName, accessibilityDescription: description)
+        image?.isTemplate = true
+        button.image = image
+        button.setAccessibilityLabel(description)
+    }
+
+    // MARK: Actions
+
+    @objc private func accountSelected(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let account = appState.accounts.first(where: { $0.id == id }),
+              !account.unlocked
+        else { return }
+        appState.onUnlockRequested(account)
+    }
+
+    @objc private func openPanel(_ sender: NSMenuItem) { appState.onOpenPanel() }
+
+    @objc private func lockAll(_ sender: NSMenuItem) { appState.lockAll() }
+
+    @objc private func syncNow(_ sender: NSMenuItem) {
+        let state = appState
+        Task { await state.syncNow() }
+    }
+
+    @objc private func addAccount(_ sender: NSMenuItem) { appState.onAddAccount() }
+
+    @objc private func openSettings(_ sender: NSMenuItem) { appState.onOpenSettings() }
+
+    @objc private func quit(_ sender: NSMenuItem) { NSApp.terminate(nil) }
+}

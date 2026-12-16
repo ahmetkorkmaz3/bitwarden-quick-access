@@ -1,0 +1,84 @@
+import Combine
+import Foundation
+import QuickVaultCore
+
+/// The state of the global shortcut. Task 6 writes it.
+enum HotkeyStatus: Equatable, Sendable {
+    case notRegistered
+    case registered
+    /// Carbon `RegisterEventHotKey` failed with this `OSStatus` (for example the combo
+    /// belongs to another app). The menu and the settings show it.
+    case failed(Int32)
+}
+
+/// The state of the last sync of the unlocked accounts.
+enum SyncStatus: Equatable, Sendable {
+    case idle
+    case syncing
+    case synced(Date)
+    case failed(UserFacingError)
+}
+
+/// The shared app state. The menu, the panel and the windows read it; the parts that
+/// belong to later tasks hook in through the `on...` closures.
+@MainActor
+final class AppState: ObservableObject {
+    let vault: any VaultAPI
+    @Published var settings: Settings
+
+    @Published private(set) var accounts: [AccountView] = []
+    @Published var hotkeyStatus: HotkeyStatus = .notRegistered
+    @Published var syncStatus: SyncStatus = .idle
+    @Published var lastError: UserFacingError?
+
+    /// Opens the search panel (Task 6).
+    var onOpenPanel: () -> Void = {}
+    /// Opens the login window to add an account (Task 10).
+    var onAddAccount: () -> Void = {}
+    /// Opens the settings window (Task 11).
+    var onOpenSettings: () -> Void = {}
+    /// Opens the unlock window for a locked account (Task 10).
+    var onUnlockRequested: (AccountView) -> Void = { _ in }
+
+    init(vault: any VaultAPI, settings: Settings) {
+        self.vault = vault
+        self.settings = settings
+    }
+
+    var anyUnlocked: Bool { accounts.contains(where: \.unlocked) }
+
+    /// Reads the account list again (after a lock, an unlock, a timeout or a sync).
+    func refreshAccounts() {
+        let fresh = vault.accounts()
+        if fresh != accounts { accounts = fresh }
+    }
+
+    func lockAll() {
+        vault.lockAll()
+        refreshAccounts()
+    }
+
+    /// Syncs every unlocked account, one after the other. A failure leaves the vault open
+    /// and is reported in `syncStatus` and `lastError`. (Task 10's scheduler adds the timer,
+    /// the one-sync-per-account rule and the lock on an unexpected error.)
+    func syncNow() async {
+        let open = accounts.filter(\.unlocked)
+        guard !open.isEmpty, syncStatus != .syncing else { return }
+        syncStatus = .syncing
+        var failure: UserFacingError?
+        for account in open {
+            do {
+                _ = try await vault.sync(accountId: account.id)
+            } catch {
+                failure = failure ?? error
+            }
+        }
+        refreshAccounts()
+        if let failure {
+            syncStatus = .failed(failure)
+            lastError = failure
+        } else {
+            syncStatus = .synced(Date())
+        }
+    }
+}

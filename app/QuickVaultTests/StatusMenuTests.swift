@@ -1,0 +1,146 @@
+import AppKit
+import QuickVaultCore
+import XCTest
+@testable import QuickVault
+
+final class StatusMenuTests: XCTestCase {
+    @MainActor
+    private func makeController(_ vault: FakeVault) -> (AppState, StatusItemController) {
+        let state = AppState(vault: vault, settings: Settings())
+        state.refreshAccounts()
+        return (state, StatusItemController(appState: state))
+    }
+
+    @MainActor
+    private func item(_ menu: NSMenu, _ id: String) -> NSMenuItem? {
+        menu.items.first { $0.identifier?.rawValue == id }
+    }
+
+    @MainActor
+    func testMenuListsAccountsWithLockState() throws {
+        let vault = FakeVault(accounts: [
+            FakeVault.account("a1", email: "alice@example.com", unlocked: true),
+            FakeVault.account("a2", email: "bob@example.com", server: "vault.example.org", unlocked: false),
+        ])
+        let (_, controller) = makeController(vault)
+
+        let menu = controller.makeMenu()
+        let rows = menu.items.filter { $0.representedObject is String }
+        XCTAssertEqual(rows.count, 2)
+
+        let alice = try XCTUnwrap(item(menu, "account.a1"))
+        XCTAssertTrue(alice.title.contains("alice@example.com"))
+        XCTAssertTrue(alice.title.contains("bitwarden.com"))
+        XCTAssertEqual(alice.image?.accessibilityDescription, String(localized: "Unlocked"))
+        XCTAssertEqual(alice.accessibilityLabel(), "alice@example.com, bitwarden.com, \(String(localized: "Unlocked"))")
+
+        let bob = try XCTUnwrap(item(menu, "account.a2"))
+        XCTAssertTrue(bob.title.contains("bob@example.com"))
+        XCTAssertTrue(bob.title.contains("vault.example.org"))
+        XCTAssertEqual(bob.image?.accessibilityDescription, String(localized: "Locked"))
+        XCTAssertEqual(bob.accessibilityLabel(), "bob@example.com, vault.example.org, \(String(localized: "Locked"))")
+
+        // The fixed items, in the order of the brief.
+        let fixed = menu.items.compactMap { $0.identifier?.rawValue }.filter { !$0.hasPrefix("account.") }
+        XCTAssertEqual(fixed, ["openPanel", "lockAll", "syncNow", "addAccount", "settings", "quit"])
+        for menuItem in menu.items where !menuItem.isSeparatorItem {
+            XCTAssertFalse(menuItem.accessibilityLabel()?.isEmpty ?? true, "no label: \(menuItem.title)")
+        }
+    }
+
+    @MainActor
+    func testNoAccountsShowsPlaceholderRow() throws {
+        let (_, controller) = makeController(FakeVault())
+        let menu = controller.makeMenu()
+        let row = try XCTUnwrap(item(menu, "noAccounts"))
+        XCTAssertFalse(row.isEnabled)
+    }
+
+    @MainActor
+    func testLockAllCallsVault() throws {
+        let vault = FakeVault(accounts: [
+            FakeVault.account("a1", email: "alice@example.com", unlocked: true),
+        ])
+        let (state, controller) = makeController(vault)
+        XCTAssertEqual(controller.iconSymbolName, "lock.open.fill")
+
+        let menu = controller.makeMenu()
+        let lockAll = try XCTUnwrap(item(menu, "lockAll"))
+        XCTAssertTrue(lockAll.isEnabled)
+        menu.performActionForItem(at: menu.index(of: lockAll))
+
+        XCTAssertEqual(vault.lockAllCalls, 1)
+        XCTAssertEqual(state.accounts.map(\.unlocked), [false])
+        XCTAssertEqual(controller.iconSymbolName, "lock.fill")
+    }
+
+    @MainActor
+    func testIconShowsUnlockedWhenAnyAccountOpen() {
+        let vault = FakeVault(accounts: [
+            FakeVault.account("a1", email: "alice@example.com", unlocked: false),
+            FakeVault.account("a2", email: "bob@example.com", unlocked: false),
+        ])
+        let (state, controller) = makeController(vault)
+        XCTAssertEqual(controller.iconSymbolName, "lock.fill")
+
+        vault.accountList[1].unlocked = true
+        state.refreshAccounts()
+        XCTAssertEqual(controller.iconSymbolName, "lock.open.fill")
+
+        vault.accountList[1].unlocked = false
+        state.refreshAccounts()
+        XCTAssertEqual(controller.iconSymbolName, "lock.fill")
+    }
+
+    @MainActor
+    func testSyncNowSyncsEveryUnlockedAccount() async {
+        let vault = FakeVault(accounts: [
+            FakeVault.account("a1", email: "alice@example.com", unlocked: true),
+            FakeVault.account("a2", email: "bob@example.com", unlocked: false),
+            FakeVault.account("a3", email: "carol@example.com", unlocked: true),
+        ])
+        let (state, _) = makeController(vault)
+
+        await state.syncNow()
+
+        XCTAssertEqual(vault.syncedAccountIds, ["a1", "a3"])
+        guard case .synced = state.syncStatus else {
+            return XCTFail("status: \(state.syncStatus)")
+        }
+        XCTAssertNil(state.lastError)
+    }
+
+    @MainActor
+    func testSyncFailureIsReported() async {
+        let vault = FakeVault(accounts: [
+            FakeVault.account("a1", email: "alice@example.com", unlocked: true),
+        ])
+        vault.syncError = .network
+        let (state, _) = makeController(vault)
+
+        await state.syncNow()
+
+        XCTAssertEqual(state.syncStatus, .failed(.network))
+        XCTAssertEqual(state.lastError, .network)
+    }
+
+    @MainActor
+    func testMenuActionsCallAppStateHooks() throws {
+        let vault = FakeVault(accounts: [
+            FakeVault.account("a1", email: "alice@example.com", unlocked: false),
+        ])
+        let (state, controller) = makeController(vault)
+        var calls: [String] = []
+        state.onOpenPanel = { calls.append("open") }
+        state.onAddAccount = { calls.append("add") }
+        state.onOpenSettings = { calls.append("settings") }
+        state.onUnlockRequested = { calls.append("unlock \($0.id)") }
+
+        let menu = controller.makeMenu()
+        for id in ["openPanel", "addAccount", "settings", "account.a1"] {
+            let menuItem = try XCTUnwrap(item(menu, id))
+            menu.performActionForItem(at: menu.index(of: menuItem))
+        }
+        XCTAssertEqual(calls, ["open", "add", "settings", "unlock a1"])
+    }
+}
