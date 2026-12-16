@@ -160,6 +160,14 @@ Diğer kurallar:
 5. WebAuthn ile giriş.
 
 1 veya 2 çalışmazsa proje durur ve yeniden değerlendirilir. 3, 4 veya 5 çalışmazsa o yol ilk sürümden çıkarılır ve README'de belirtilir.
+
+**Deneme sonucu (2026-12-16): DEVAM.** Ayrıntılar `docs/trials/2026-12-login-trial.md` dosyasında.
+
+- bitwarden.com, `client_id=cli`: 1 ve 2 çalıştı. Kasa tamamen çözüldü.
+- Karar: uygulama `client_id=cli` kullanır.
+- Yeni kural: her istek `Bitwarden-Client-Version` header'ını gönderir. Sunucu bu header olmadan girişi reddeder. Değer, resmi CLI'ın güncel sürümüdür ve sunucunun v2 şifreleme alt sınırının üstünde kalır.
+- `Bitwarden-Client-Name` header'ı gönderilmez (Duo yönlendirmesi için).
+- 3, 4, 5 ve bitwarden.eu henüz denenmedi. Bu yollar uygun hesap bulununca denenir.
 - Kilitleme olayları: zaman aşımı (ayarlanabilir, varsayılan 15 dakika), uyku, ekran kilidi, kullanıcı değiştirme, menüden "Kilitle".
 - Kilitlenince çözülmüş veri bellekten silinir (`zeroize`).
 
