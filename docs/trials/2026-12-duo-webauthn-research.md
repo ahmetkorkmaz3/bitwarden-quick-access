@@ -175,6 +175,11 @@ Organization Duo uses key `"6"` with the same fields.
 QuickVault sends no `Bitwarden-Client-Name` header. The server therefore uses
 `client=web`, for both `cli` and `desktop` client ids.
 
+Do not add a `Bitwarden-Client-Name` header to any request. The Duo path below needs
+`client=web`. With `desktop` (or `mobile`) the server switches the Duo redirect to
+`bitwarden://`. The token request code in `crates/quickvault-core/src/api/identity.rs`
+(`post_token_form`) carries the same warning.
+
 ### 2.3 What the connector page does
 
 `clients:apps/web/src/connectors/duo-redirect.ts`:
@@ -239,10 +244,12 @@ The assertion must run on a page whose origin matches the relying party. The ser
   navigates to `bitwarden://webauthn-callback?data=..`. **Not allowed.**
 - `deeplinkScheme` query parameter set (v2): `resolveWebauthnCallbackUri` calls
   `buildMobileDeeplinkUriFromParam("webauthn")`. With `deeplinkScheme=https` it returns
-  `https://<appLinkHost>/webauthn-callback`. `appLinkHost` is `bitwarden.com`,
-  `bitwarden.eu`, `bitwarden.pw` or `bitwarden-gov.com`, from the vault host. On success
-  the page navigates to `https://bitwarden.com/webauthn-callback?data=<url-encoded
-  assertion JSON>`. On error it navigates to `...?error=<message>`.
+  `https://<appLinkHost>/webauthn-callback`. `appLinkHost` follows the vault host:
+  `bitwarden.com`, `bitwarden.eu`, `bitwarden.pw` or `bitwarden-gov.com`. Any other vault
+  host (for example a self-hosted server) falls back to `bitwarden.com`. On success the
+  page navigates to `https://<appLinkHost>/webauthn-callback?data=<url-encoded assertion
+  JSON>`, for example `https://bitwarden.com/webauthn-callback?data=..` for the US cloud.
+  On error it navigates to `...?error=<message>`.
 
 `clients:apps/web/src/connectors/webauthn-fallback.ts` (Firefox fallback) posts to its
 own window for the browser extension. **Not usable.**
@@ -267,7 +274,8 @@ own window for the browser extension. **Not usable.**
 2. Encode `+` as `%2B` in the query: `getQsParam` turns a literal `+` into a space.
 3. Open it in the browser. The user clicks the button. The page waits for a click in
    this mode (`mobileResponse`).
-4. The browser lands on `https://bitwarden.com/webauthn-callback/?data=..`. The user copies
+4. The browser lands on `https://<appLinkHost>/webauthn-callback/?data=..` (`bitwarden.com`
+   for the US cloud and as the fallback). The user copies
    the address and pastes it into the probe (read without echo).
 5. The probe sends the `data` JSON as `twoFactorToken` with `twoFactorProvider=7`. The
    server deserializes it as `AuthenticatorAssertionRawResponse`
@@ -278,7 +286,8 @@ Implemented in `qv-probe` (`webauthn_connector_url`, `parse_webauthn_result`).
 
 Costs and open points:
 
-- The assertion goes to `bitwarden.com` in a URL, so it can land in that site's logs.
+- The assertion goes to `<appLinkHost>` (a Bitwarden site) in a URL, so it can land in
+  that site's logs.
   It is bound to a one-time server challenge, so a replay later fails. For a self-hosted
   vault, the assertion still goes to `bitwarden.com`, because `appLinkHost` falls back to
   `bitwarden.com`. The product must tell the user this, or must not offer this path for
