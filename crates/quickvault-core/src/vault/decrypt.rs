@@ -17,12 +17,12 @@ use crate::api::sync::CipherRaw;
 use crate::crypto::{EncString, SymmetricKey};
 use crate::session::KeyChain;
 use crate::vault::model::{
-    parse_fields, parse_kind, CardEnc, CipherKind, FieldKind, IdentityFieldName,
+    parse_fields, parse_kind, CardEnc, CipherKind, FieldKind, IdentityFieldName, UriMatchType,
 };
 use crate::{Error, Result};
 
 /// One item of one account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ItemId {
     pub account: Uuid,
     pub cipher: Uuid,
@@ -51,6 +51,8 @@ pub struct ItemSummary {
     /// SSH key: fingerprint. Others: `None`.
     pub subtitle: Option<String>,
     pub uris: Vec<String>,
+    /// Per-URI match type, parallel to `uris` (`None` = the account default).
+    pub uri_match_types: Vec<Option<UriMatchType>>,
     pub favorite: bool,
     pub reprompt: bool,
     pub view_password: bool,
@@ -178,13 +180,19 @@ pub fn summarize(raw: &CipherRaw, keys: &KeyChain, account: Uuid) -> Result<Item
     let kind = parse_kind(raw).ok();
 
     let mut uris = Vec::new();
+    let mut uri_match_types = Vec::new();
     let mut has_totp = false;
     let mut has_password = false;
     let (summary_kind, subtitle) = match &kind {
         Some(CipherKind::Login(l)) => {
             has_totp = l.totp.is_some();
             has_password = l.password.is_some();
-            uris = l.uris.iter().filter_map(|u| plain(&u.uri, &key)).collect();
+            for u in &l.uris {
+                if let Some(text) = plain(&u.uri, &key) {
+                    uris.push(text);
+                    uri_match_types.push(u.match_type);
+                }
+            }
             (SummaryKind::Login, non_empty(plain(&l.username, &key)))
         }
         Some(CipherKind::SecureNote) => (SummaryKind::SecureNote, None),
@@ -224,6 +232,7 @@ pub fn summarize(raw: &CipherRaw, keys: &KeyChain, account: Uuid) -> Result<Item
         name,
         subtitle,
         uris,
+        uri_match_types,
         favorite: raw.favorite,
         reprompt: raw.reprompt != 0,
         view_password: raw.view_password,
