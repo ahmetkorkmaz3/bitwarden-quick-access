@@ -867,6 +867,7 @@ async fn search_saved(
     }
     let started = Instant::now();
     let mut items = 0;
+    let mut counts = Vec::new();
     for (info, password) in infos.iter().zip(passwords) {
         manager
             .account_mut(info.id)?
@@ -874,6 +875,7 @@ async fn search_saved(
             .await?;
         manager.refresh_index(info.id)?;
         items += manager.account_mut(info.id)?.summaries()?.len();
+        counts.push(manager.account_mut(info.id)?.item_counts()?);
     }
     let unlock_ms = started.elapsed().as_millis();
 
@@ -913,6 +915,17 @@ async fn search_saved(
     }
     println!("unlock ms: {unlock_ms}");
     println!("index items: {items}");
+    for (i, c) in counts.iter().enumerate() {
+        println!(
+            "account {}: stored {}, trashed {}, usable {}, skipped {}, failed orgs {}",
+            i + 1,
+            c.stored,
+            c.trashed,
+            c.usable,
+            c.skipped,
+            c.failed_orgs
+        );
+    }
     println!("search us: {search_us}");
     Ok(())
 }

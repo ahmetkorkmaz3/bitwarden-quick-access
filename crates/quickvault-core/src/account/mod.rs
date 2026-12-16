@@ -5,7 +5,7 @@ mod account;
 pub mod manager;
 pub mod policy;
 
-pub use account::{Account, SyncOutcome};
+pub use account::{Account, ItemCounts, SyncOutcome};
 pub use manager::{AccountInfo, AccountManager};
 pub use policy::max_vault_timeout;
 

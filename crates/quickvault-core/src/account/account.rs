@@ -35,6 +35,21 @@ pub struct SyncOutcome {
     pub failed_orgs: usize,
 }
 
+/// How the stored items of an unlocked account split up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemCounts {
+    /// All items in the stored vault, trash included.
+    pub stored: usize,
+    /// Items in the trash. They have no summary.
+    pub trashed: usize,
+    /// Items that are usable (have a summary).
+    pub usable: usize,
+    /// Items left out: they did not parse or did not decrypt.
+    pub skipped: usize,
+    /// Organizations whose key could not be decrypted.
+    pub failed_orgs: usize,
+}
+
 /// One account. Locked, it holds only the plaintext header. Unlocked, it also holds the
 /// key chain, the encrypted vault, the item summaries, the sealed state and the access
 /// token, all in memory only.
@@ -537,6 +552,18 @@ impl Account {
     /// The summaries of all usable items. `Locked` when locked.
     pub fn summaries(&self) -> Result<&[ItemSummary]> {
         Ok(&self.state()?.summaries)
+    }
+
+    /// How the stored items split up. `Locked` when locked.
+    pub fn item_counts(&self) -> Result<ItemCounts> {
+        let s = self.state()?;
+        Ok(ItemCounts {
+            stored: s.vault.ciphers.len() + s.vault.skipped_ciphers,
+            trashed: s.vault.ciphers.iter().filter(|c| c.deleted).count(),
+            usable: s.summaries.len(),
+            skipped: s.skipped,
+            failed_orgs: s.keys.failed_orgs().len(),
+        })
     }
 
     /// The usage stats kept in the sealed state. `Locked` when locked.
