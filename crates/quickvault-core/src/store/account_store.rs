@@ -438,6 +438,13 @@ mod tests {
         let d = s.account_dir(id);
         let stale = d.join(".vault.bin.tmp-deadbeef");
         fs::write(&stale, b"half writ").unwrap();
+        // A crash leftover: older than the stale-temp age.
+        fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
         assert_eq!(&*s.load_vault(id, &key).unwrap(), "old");
         s.save_vault(id, "new", &key).unwrap();
         assert!(!stale.exists());

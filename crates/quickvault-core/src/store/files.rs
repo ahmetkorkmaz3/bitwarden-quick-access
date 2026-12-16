@@ -32,6 +32,10 @@ pub(crate) fn tighten(path: &Path, meta: &fs::Metadata, mode: u32) -> Result<()>
     Ok(())
 }
 
+/// A temp file older than this (by mtime) is a leftover of a crashed write. A younger one
+/// may belong to a write that is still running in another process, so it is kept.
+const STALE_TEMP_AGE_SECS: u64 = 60;
+
 fn tmp_prefix(path: &Path) -> Result<String> {
     let name = path
         .file_name()
@@ -41,7 +45,8 @@ fn tmp_prefix(path: &Path) -> Result<String> {
 }
 
 /// Writes `bytes` to `path` atomically: temp file (0600) in the same directory, `fsync`,
-/// `rename`, then `fsync` of the directory. Stale temp files of this target are removed first.
+/// `rename`, then `fsync` of the directory. Stale temp files of this target (older than
+/// `STALE_TEMP_AGE_SECS`) are removed first.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().ok_or(Error::Storage("invalid file path"))?;
     let prefix = tmp_prefix(path)?;
@@ -68,11 +73,57 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+/// Removes temp files of this target whose mtime is older than `STALE_TEMP_AGE_SECS`.
+/// A temp with an unreadable or future mtime is kept.
 fn remove_stale_temps(dir: &Path, prefix: &str) {
     let Ok(rd) = fs::read_dir(dir) else { return };
+    let max_age = std::time::Duration::from_secs(STALE_TEMP_AGE_SECS);
     for e in rd.flatten() {
-        if e.file_name().to_string_lossy().starts_with(prefix) {
+        if !e.file_name().to_string_lossy().starts_with(prefix) {
+            continue;
+        }
+        let stale = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if stale {
             let _ = fs::remove_file(e.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn write_keeps_fresh_foreign_temp_and_removes_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("vault.bin");
+        // A temp of a write that may still run in another process.
+        let fresh = dir.path().join(".vault.bin.tmp-fresh");
+        fs::write(&fresh, b"x").unwrap();
+        // A temp left by a crash long ago.
+        let old = dir.path().join(".vault.bin.tmp-old");
+        fs::write(&old, b"x").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(STALE_TEMP_AGE_SECS + 60);
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        write_atomic(&target, b"data").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"data");
+        assert!(
+            fresh.exists(),
+            "a fresh temp of another writer must survive"
+        );
+        assert!(!old.exists(), "an old temp must be removed");
     }
 }
