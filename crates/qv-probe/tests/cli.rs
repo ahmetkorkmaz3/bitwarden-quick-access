@@ -53,7 +53,11 @@ async fn password_login_succeeds_and_decrypts() {
             .stdout(predicate::str::contains("login: ok"))
             .stdout(predicate::str::contains("user key: decrypted"))
             .stdout(predicate::str::contains("ciphers: 1"))
-            .stdout(predicate::str::contains("first cipher name decrypted: yes"))
+            .stdout(predicate::str::contains("cipher names decrypted: 1/1"))
+            .stdout(predicate::str::contains("personal: 1/1"))
+            .stdout(predicate::str::contains("org: 0/0"))
+            .stdout(predicate::str::contains("ciphers with item key: 0"))
+            .stdout(predicate::str::contains("first cipher").not())
             .stdout(predicate::str::contains("skipped ciphers: 0"))
             .stdout(predicate::str::contains("failed orgs: 0"))
             .get_output()
@@ -106,7 +110,7 @@ async fn api_key_login_succeeds() {
             .assert()
             .success()
             .stdout(predicate::str::contains("login: ok"))
-            .stdout(predicate::str::contains("first cipher name decrypted: yes"))
+            .stdout(predicate::str::contains("cipher names decrypted: 1/1"))
             .get_output()
             .clone()
     })
@@ -119,14 +123,19 @@ async fn api_key_login_succeeds() {
 
 #[test]
 fn http_non_loopback_server_warns() {
-    // No network needed: the warning is printed before any request; the request then fails.
+    // No network needed: the warning is printed before any request. The `.invalid` name
+    // never resolves (RFC 6761), so the request fails at once instead of timing out.
     let dir = tempdir();
-    probe("http://192.0.2.1:1", &dir.join("device.json"))
+    let started = std::time::Instant::now();
+    probe("http://qv-probe.invalid:1/", &dir.join("device.json"))
         .args(["login-password", "--email", "x@y.z"])
         .write_stdin("pw\n")
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(20))
         .assert()
+        .code(1)
+        .stdout(predicate::str::contains("error: Network"))
         .stderr(predicate::str::contains("warning: http"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
 #[test]

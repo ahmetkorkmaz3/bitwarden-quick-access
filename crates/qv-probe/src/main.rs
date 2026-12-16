@@ -16,6 +16,7 @@ use quickvault_core::api::identity::{
     SecondFactor, TokenResponse, TwoFactorChallenge, TwoFactorProvider,
 };
 use quickvault_core::api::sso::{new_state, sso_url, Pkce, SsoListener, SSO_PORTS};
+use quickvault_core::api::sync::CipherRaw;
 use quickvault_core::api::{ApiClient, Environment, Region};
 use quickvault_core::crypto::{derive_master_key_async, Kdf, MasterKey};
 use quickvault_core::device::{ClientId, DeviceIdentity};
@@ -101,15 +102,20 @@ fn is_insecure_remote(url: &Url) -> bool {
     }
 }
 
-/// The variant name only: error text could hold server messages. `Sso` messages are
-/// fixed strings from the core crate.
+/// The stdout error line. Details are shown only where they are compile-time strings of the
+/// core crate (`Crypto`, `InvalidEncString`, `Sso`) or numbers. The server message is
+/// untrusted text: it goes to stderr through [`server_message_line`], never to stdout.
 fn error_line(e: &Error) -> String {
     match e {
         Error::Server { status, .. } => format!("error: Server({status})"),
-        Error::Crypto(_) => "error: Crypto".into(),
-        Error::InvalidEncString(_) => "error: InvalidEncString".into(),
+        Error::Crypto(m) => format!("error: Crypto({m})"),
+        Error::InvalidEncString(m) => format!("error: InvalidEncString({m})"),
         Error::MacMismatch => "error: MacMismatch".into(),
-        Error::UnsupportedEncType(_) => "error: UnsupportedEncType".into(),
+        Error::UnsupportedEncType(7) => {
+            "error: UnsupportedEncType(7: COSE / v2 account encryption is not supported)".into()
+        }
+        Error::UnsupportedEncType(n) => format!("error: UnsupportedEncType({n})"),
+        Error::NoMasterPasswordKey => format!("error: NoMasterPasswordKey({e})"),
         Error::InvalidCredentials => "error: InvalidCredentials".into(),
         Error::NewDeviceVerificationRequired => "error: NewDeviceVerificationRequired".into(),
         Error::TwoFactorRequired(_) => "error: TwoFactorRequired".into(),
@@ -117,6 +123,25 @@ fn error_line(e: &Error) -> String {
         Error::Network(_) => "error: Network".into(),
         Error::Sso(m) => format!("error: Sso({m})"),
     }
+}
+
+/// Longest server message the probe shows, in characters.
+const SERVER_MESSAGE_MAX: usize = 200;
+
+/// For `Error::Server`: `server message: <text>` for stderr. A self-hosted server is not
+/// trusted, so control characters (terminal escapes, C0 and C1) are removed and the text
+/// is cut to 200 characters. `None` for other errors or an empty message.
+fn server_message_line(e: &Error) -> Option<String> {
+    let Error::Server { message, .. } = e else {
+        return None;
+    };
+    let clean: String = message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SERVER_MESSAGE_MAX)
+        .collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| format!("server message: {clean}"))
 }
 
 #[derive(Debug)]
@@ -421,9 +446,11 @@ fn parse_duo_result(pasted: &str) -> Result<Zeroizing<String>, Fail> {
 }
 
 /// The web vault WebAuthn connector in its v2 form with `deeplinkScheme=https`: after the
-/// key is read it navigates to `https://bitwarden.com/webauthn-callback?data=<assertion>`
+/// key is read it navigates to `https://<appLinkHost>/webauthn-callback?data=<assertion>`
 /// (bitwarden/clients apps/web/src/connectors/webauthn.ts and common.ts,
-/// `buildMobileDeeplinkUriFromParam`). No `bitwarden://` link is involved.
+/// `buildMobileDeeplinkUriFromParam`). `appLinkHost` follows the vault host
+/// (bitwarden.com, bitwarden.eu, ...), with bitwarden.com as the fallback for any other
+/// host. No `bitwarden://` link is involved.
 fn webauthn_connector_url(env: &Environment, raw: &serde_json::Value) -> Result<Url, Fail> {
     let provider = raw
         .get(TwoFactorProvider::WebAuthn.id().to_string())
@@ -451,8 +478,10 @@ fn is_self_hosted(env: &Environment) -> bool {
     *env != Environment::from_region(&Region::Us) && *env != Environment::from_region(&Region::Eu)
 }
 
-/// On a self-hosted server the WebAuthn result passes through bitwarden.com (the
-/// connector's `https` callback host). Ask before that; only a typed `yes` goes on.
+/// On a self-hosted server the WebAuthn result passes through bitwarden.com: the
+/// connector's `https` callback host (`appLinkHost`) follows the vault host, and a host
+/// that is not a Bitwarden cloud host falls back to bitwarden.com. Ask before that; only
+/// a typed `yes` goes on.
 fn webauthn_consent(input: &Input, env: &Environment) -> Result<(), Fail> {
     if !is_self_hosted(env) {
         return Ok(());
@@ -544,8 +573,29 @@ fn build_second(
     }
 }
 
+/// Asks the server to mail an email two-factor code.
+async fn request_email_code(
+    api: &ApiClient,
+    grant: &Grant<'_>,
+    device: &DeviceIdentity,
+    challenge: &TwoFactorChallenge,
+) -> Result<(), Fail> {
+    match grant {
+        Grant::Password { email, hash } => api.send_email_login_code(email, hash, device).await?,
+        Grant::Sso { .. } => match (&challenge.email, &challenge.sso_email_session_token) {
+            (Some(email), Some(token)) => {
+                api.send_email_login_code_sso(email, token, device).await?
+            }
+            _ => return Err(fail("error: no SSO email session token")),
+        },
+    }
+    Ok(())
+}
+
 /// Gets the token for the chosen provider: a typed code, or for Duo and WebAuthn the
 /// address the browser ends on, pasted back (read without echo: it holds the code).
+/// `email_prompts` counts earlier email-code prompts of this login.
+#[allow(clippy::too_many_arguments)]
 async fn second_factor_token(
     api: &ApiClient,
     env: &Environment,
@@ -554,19 +604,22 @@ async fn second_factor_token(
     device: &DeviceIdentity,
     provider: TwoFactorProvider,
     challenge: &TwoFactorChallenge,
+    email_prompts: usize,
 ) -> Result<Zeroizing<String>, Fail> {
     match provider {
         TwoFactorProvider::Email => {
-            match grant {
-                Grant::Password { email, hash } => {
-                    api.send_email_login_code(email, hash, device).await?
-                }
-                Grant::Sso { .. } => match (&challenge.email, &challenge.sso_email_session_token) {
-                    (Some(email), Some(token)) => {
-                        api.send_email_login_code_sso(email, token, device).await?
-                    }
-                    _ => return Err(fail("error: no SSO email session token")),
-                },
+            // When Email is the only provider, the server mails a code together with the
+            // challenge (Bitwarden and Vaultwarden). Asking again would send a second
+            // code, so the first prompt only waits for it. Later rounds offer a resend.
+            let server_sent = challenge.providers == [TwoFactorProvider::Email];
+            if email_prompts == 0 && server_sent {
+                eprintln!("two-factor: the server sent a code to your email.");
+            } else if email_prompts == 0 {
+                request_email_code(api, grant, device, challenge).await?;
+                eprintln!("two-factor: a code was sent to your email.");
+            } else if input.line("Send a new email code? (yes/no): ")? == "yes" {
+                request_email_code(api, grant, device, challenge).await?;
+                eprintln!("two-factor: a new code was sent to your email.");
             }
             input.secret("Two-factor code: ")
         }
@@ -601,15 +654,27 @@ async fn login_with_second_factor(
 ) -> Result<TokenResponse, Fail> {
     let mut two_factor: Option<(TwoFactorProvider, Zeroizing<String>)> = None;
     let mut otp: Option<Zeroizing<String>> = None;
+    let mut email_prompts = 0;
     for _ in 0..MAX_SECOND_FACTOR_ROUNDS {
         let second = build_second(&two_factor, &otp);
         match attempt(api, grant, device, second.as_ref()).await {
             Ok(t) => return Ok(t),
             Err(Error::TwoFactorRequired(challenge)) => {
                 let provider = pick_provider(input, &challenge.providers)?;
-                let token =
-                    second_factor_token(api, env, input, grant, device, provider, &challenge)
-                        .await?;
+                let token = second_factor_token(
+                    api,
+                    env,
+                    input,
+                    grant,
+                    device,
+                    provider,
+                    &challenge,
+                    email_prompts,
+                )
+                .await?;
+                if provider == TwoFactorProvider::Email {
+                    email_prompts += 1;
+                }
                 two_factor = Some((provider, token));
             }
             Err(Error::NewDeviceVerificationRequired) => {
@@ -634,6 +699,52 @@ fn describe_kdf(kdf: &Kdf) -> String {
     }
 }
 
+/// How many cipher names decrypt, in total and split into personal and org ciphers.
+/// Counts only: no name is kept or printed.
+#[derive(Debug, Default, PartialEq)]
+struct CipherCounts {
+    ok: usize,
+    total: usize,
+    personal_ok: usize,
+    personal_total: usize,
+    org_ok: usize,
+    org_total: usize,
+    with_item_key: usize,
+}
+
+impl CipherCounts {
+    fn lines(&self) -> Vec<String> {
+        vec![
+            format!("cipher names decrypted: {}/{}", self.ok, self.total),
+            format!("personal: {}/{}", self.personal_ok, self.personal_total),
+            format!("org: {}/{}", self.org_ok, self.org_total),
+            format!("ciphers with item key: {}", self.with_item_key),
+        ]
+    }
+}
+
+fn count_ciphers(chain: &KeyChain, ciphers: &[CipherRaw]) -> CipherCounts {
+    let mut c = CipherCounts::default();
+    for cipher in ciphers {
+        // The decrypted name is dropped (and zeroed) at once.
+        let ok = chain
+            .key_for(cipher)
+            .and_then(|k| cipher.name.decrypt_to_string(&k))
+            .is_ok();
+        c.total += 1;
+        c.ok += usize::from(ok);
+        if cipher.organization_id.is_some() {
+            c.org_total += 1;
+            c.org_ok += usize::from(ok);
+        } else {
+            c.personal_total += 1;
+            c.personal_ok += usize::from(ok);
+        }
+        c.with_item_key += usize::from(cipher.key.is_some());
+    }
+    c
+}
+
 /// Syncs, decrypts the user key and prints the success lines.
 async fn finish(
     api: &ApiClient,
@@ -642,27 +753,25 @@ async fn finish(
     kdf: &Kdf,
 ) -> Result<(), Fail> {
     let sync = api.sync(&token.access_token).await?;
-    let protected = token.key.as_ref().unwrap_or(&sync.profile.key);
+    let protected = match token.key.as_ref() {
+        Some(k) => k,
+        None => sync.profile.protected_user_key()?,
+    };
     let user_key = master_key.decrypt_user_key(protected)?;
     let chain = KeyChain::build(user_key, &sync.profile)?;
-    let first = sync.ciphers.first().map(|c| {
-        chain
-            .key_for(c)
-            .and_then(|k| c.name.decrypt_to_string(&k))
-            .is_ok()
-    });
     println!("login: ok");
     println!("kdf: {}", describe_kdf(kdf));
     println!("user key: decrypted");
     println!("orgs: {}", sync.profile.organizations.len());
     println!("ciphers: {}", sync.ciphers.len());
-    match first {
-        Some(true) => println!("first cipher name decrypted: yes"),
-        Some(false) => println!("first cipher name decrypted: no"),
-        None => println!("first cipher name decrypted: n/a (no ciphers)"),
+    for line in count_ciphers(&chain, &sync.ciphers).lines() {
+        println!("{line}");
     }
     println!("skipped ciphers: {}", sync.skipped_ciphers);
-    println!("failed orgs: {}", chain.failed_orgs().len());
+    println!(
+        "failed orgs: {}",
+        chain.failed_orgs().len() + sync.profile.skipped_orgs
+    );
     Ok(())
 }
 
@@ -728,6 +837,11 @@ async fn run(cli: Cli) -> Result<(), Fail> {
             };
             let token = login_with_second_factor(&api, &env, &input, &grant, &device).await?;
             let sync = api.sync(&token.access_token).await?;
+            // TDE / Key Connector accounts have no master-password key: say so before
+            // asking for a password that does not exist.
+            if token.key.is_none() {
+                sync.profile.protected_user_key()?;
+            }
             let email = sync.profile.email.clone();
             let kdf = match token.kdf.clone() {
                 Some(kdf) => kdf,
@@ -746,7 +860,12 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(fail) => {
             match fail {
-                Fail::Core(e) => println!("{}", error_line(&e)),
+                Fail::Core(e) => {
+                    println!("{}", error_line(&e));
+                    if let Some(line) = server_message_line(&e) {
+                        eprintln!("{line}");
+                    }
+                }
                 Fail::Message(m) => println!("{m}"),
             }
             ExitCode::from(1)
@@ -790,6 +909,104 @@ mod tests {
                 message: "secret-ish".into()
             }),
             "error: Server(502)"
+        );
+        // Fixed core strings are safe to show.
+        assert_eq!(
+            error_line(&Error::Crypto("unknown KDF type")),
+            "error: Crypto(unknown KDF type)"
+        );
+        assert_eq!(
+            error_line(&Error::InvalidEncString("missing type prefix")),
+            "error: InvalidEncString(missing type prefix)"
+        );
+        assert_eq!(
+            error_line(&Error::UnsupportedEncType(7)),
+            "error: UnsupportedEncType(7: COSE / v2 account encryption is not supported)"
+        );
+        assert_eq!(
+            error_line(&Error::UnsupportedEncType(0)),
+            "error: UnsupportedEncType(0)"
+        );
+        assert_eq!(
+            error_line(&Error::NoMasterPasswordKey),
+            "error: NoMasterPasswordKey(account has no master-password key (TDE / Key Connector not supported))"
+        );
+    }
+
+    #[test]
+    fn server_message_goes_to_stderr_cleaned_and_cut() {
+        let e = Error::Server {
+            status: 400,
+            message: "bad\u{1b}[31m red\u{7}\r\nline".into(),
+        };
+        assert_eq!(
+            server_message_line(&e).as_deref(),
+            Some("server message: bad[31m redline")
+        );
+        let long = Error::Server {
+            status: 500,
+            message: "x".repeat(500),
+        };
+        let line = server_message_line(&long).unwrap();
+        assert_eq!(line.len(), "server message: ".len() + 200);
+        let empty = Error::Server {
+            status: 500,
+            message: "\u{1b}\u{1b}".into(),
+        };
+        assert!(server_message_line(&empty).is_none());
+        assert!(server_message_line(&Error::RateLimited).is_none());
+        // C1 controls (for example CSI, U+009B) are stripped too.
+        let c1 = Error::Server {
+            status: 500,
+            message: "a\u{9b}31mb".into(),
+        };
+        assert_eq!(
+            server_message_line(&c1).as_deref(),
+            Some("server message: a31mb")
+        );
+    }
+
+    #[test]
+    fn cipher_counts_cover_every_cipher() {
+        use quickvault_core::api::sync::{CipherRaw, Profile};
+        use quickvault_core::crypto::{EncString, SymmetricKey};
+        let user = SymmetricKey::generate();
+        let other = SymmetricKey::generate();
+        let profile: Profile = serde_json::from_value(serde_json::json!({
+            "id": "11111111-2222-3333-4444-555555555555",
+            "email": "a@b.c",
+            "key": EncString::encrypt(b"x", &user).to_string(),
+        }))
+        .unwrap();
+        let chain = KeyChain::build(user.clone(), &profile).unwrap();
+        let cipher = |name_key: &SymmetricKey, org: Option<&str>, item_key: Option<String>| {
+            serde_json::from_value::<CipherRaw>(serde_json::json!({
+                "id": "11111111-2222-3333-4444-555555555555",
+                "organizationId": org,
+                "type": 1,
+                "name": EncString::encrypt(b"n", name_key).to_string(),
+                "key": item_key,
+            }))
+            .unwrap()
+        };
+        let item = SymmetricKey::generate();
+        let wrapped = EncString::encrypt(&item.to_bytes(), &user).to_string();
+        let ciphers = vec![
+            cipher(&user, None, None),
+            cipher(&other, None, None),
+            cipher(&item, None, Some(wrapped)),
+            // The org is not in the key chain: counted as an org cipher that fails.
+            cipher(&other, Some("aaaaaaaa-0000-0000-0000-000000000001"), None),
+        ];
+        let c = count_ciphers(&chain, &ciphers);
+        assert_eq!(
+            c.lines(),
+            vec![
+                "cipher names decrypted: 2/4".to_string(),
+                "personal: 2/3".to_string(),
+                "org: 0/1".to_string(),
+                "ciphers with item key: 1".to_string(),
+            ]
         );
     }
 
@@ -1103,6 +1320,91 @@ mod tests {
     const NEW_DEVICE: &str =
         r#"{"error":"invalid_grant","error_description":"New device verification required."}"#;
     const TOKEN: &str = r#"{"access_token":"a","refresh_token":"r","expires_in":60}"#;
+    const EMAIL_ONLY: &str =
+        r#"{"error":"invalid_grant","TwoFactorProviders2":{"1":{"Email":"a***@b.c"}}}"#;
+    const EMAIL_OR_TOTP: &str =
+        r#"{"error":"invalid_grant","TwoFactorProviders2":{"0":null,"1":{"Email":"a***@b.c"}}}"#;
+
+    fn password_grant() -> Grant<'static> {
+        Grant::Password {
+            email: "a@b.c",
+            hash: "h",
+        }
+    }
+
+    #[tokio::test]
+    async fn email_only_challenge_does_not_request_a_second_code() {
+        let (base, h) = fake_identity(vec![
+            ("400 Bad Request", EMAIL_ONLY.into()),
+            ("200 OK", TOKEN.into()),
+        ])
+        .await;
+        let env = Environment::from_region(&Region::SelfHosted(base));
+        let api = ApiClient::new(env.clone());
+        let device = DeviceIdentity::new_random(ClientId::Cli);
+        let input = Input::scripted(&["123456"]);
+        let r = login_with_second_factor(&api, &env, &input, &password_grant(), &device).await;
+        assert!(r.is_ok(), "{}", msg(r));
+        let bodies = h.await.unwrap();
+        assert_eq!(bodies.len(), 2);
+        let last = form(&bodies[1]);
+        assert_eq!(
+            last.get("twoFactorToken").map(String::as_str),
+            Some("123456")
+        );
+        assert_eq!(last.get("twoFactorProvider").map(String::as_str), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn email_resend_is_offered_on_a_later_round() {
+        let (base, h) = fake_identity(vec![
+            ("400 Bad Request", EMAIL_ONLY.into()),
+            ("400 Bad Request", EMAIL_ONLY.into()),
+            ("200 OK", String::new()),
+            ("200 OK", TOKEN.into()),
+        ])
+        .await;
+        let env = Environment::from_region(&Region::SelfHosted(base));
+        let api = ApiClient::new(env.clone());
+        let device = DeviceIdentity::new_random(ClientId::Cli);
+        let input = Input::scripted(&["111111", "yes", "222222"]);
+        let r = login_with_second_factor(&api, &env, &input, &password_grant(), &device).await;
+        assert!(r.is_ok(), "{}", msg(r));
+        let bodies = h.await.unwrap();
+        assert!(
+            bodies[2].contains("masterPasswordHash"),
+            "resend request expected"
+        );
+        assert_eq!(
+            form(&bodies[3]).get("twoFactorToken").map(String::as_str),
+            Some("222222")
+        );
+    }
+
+    #[tokio::test]
+    async fn email_picked_among_several_requests_the_code() {
+        let (base, h) = fake_identity(vec![
+            ("400 Bad Request", EMAIL_OR_TOTP.into()),
+            ("200 OK", String::new()),
+            ("200 OK", TOKEN.into()),
+        ])
+        .await;
+        let env = Environment::from_region(&Region::SelfHosted(base));
+        let api = ApiClient::new(env.clone());
+        let device = DeviceIdentity::new_random(ClientId::Cli);
+        let input = Input::scripted(&["2", "123456"]);
+        let r = login_with_second_factor(&api, &env, &input, &password_grant(), &device).await;
+        assert!(r.is_ok(), "{}", msg(r));
+        let bodies = h.await.unwrap();
+        assert!(
+            bodies[1].contains("masterPasswordHash"),
+            "send request expected"
+        );
+        assert_eq!(
+            form(&bodies[2]).get("twoFactorToken").map(String::as_str),
+            Some("123456")
+        );
+    }
 
     #[tokio::test]
     async fn two_factor_token_is_kept_for_new_device_round() {
