@@ -30,6 +30,11 @@ pub fn uri_matches(
     if match_type == UriMatchType::Never {
         return false;
     }
+    // A page URL with userinfo (`https://github.com@evil.com/`) is never trusted, for any
+    // match type (a regular expression on the URL text is fooled by it too).
+    if has_userinfo(page) {
+        return false;
+    }
     if match_type == UriMatchType::RegularExpression {
         // Like the official client the pattern runs on the page URL text.
         return regex_matches(item_uri, page.as_str());
@@ -44,11 +49,6 @@ pub fn uri_matches(
         prefixed.as_str()
     };
     let item = Url::parse(raw).ok();
-
-    // A page URL with userinfo (`https://github.com@evil.com/`) is never trusted.
-    if has_userinfo(page) {
-        return false;
-    }
 
     match match_type {
         UriMatchType::Domain => {
@@ -307,6 +307,11 @@ mod tests {
             Domain,
             "https://github.com@evil.com/"
         ));
+        for page in [p, "https://github.com@evil.com/", "https://u@github.com/"] {
+            for pattern in [r"^https://github\.com", r"github\.com", ".*"] {
+                assert!(!m(pattern, RegularExpression, page), "{pattern} {page}");
+            }
+        }
     }
 
     #[test]
