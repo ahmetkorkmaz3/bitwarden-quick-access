@@ -39,6 +39,11 @@ pub enum Error {
     /// The refresh token is invalid too: a new login is needed.
     #[error("session expired")]
     SessionExpired,
+    /// The user key was rotated on the server: the key in memory no longer opens the
+    /// account's keys. The vault stays open with the old data. The account must be
+    /// removed and added again (a new login). A wrong password is `InvalidCredentials`.
+    #[error("account key was rotated on the server")]
+    KeyRotated,
     #[error("unknown account")]
     UnknownAccount,
     #[error("unknown item")]

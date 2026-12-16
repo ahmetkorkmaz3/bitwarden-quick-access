@@ -353,6 +353,10 @@ impl Account {
     /// email, the KDF and the key in one `save_header`, the refresh token is sealed and the
     /// access token is kept. On any error the header is unchanged. The account must be
     /// unlocked.
+    ///
+    /// A password that does not open the token's key is `InvalidCredentials`. A key that
+    /// opens but holds another user key is `KeyRotated`: the user key was rotated on the
+    /// server, and only a new account (remove, then add) can follow it.
     pub async fn resume_session(
         &mut self,
         store: &AccountStore,
@@ -373,7 +377,9 @@ impl Account {
             })?;
         let state = self.state()?;
         if !ct_eq(&state.keys.user_key().to_bytes(), &candidate.to_bytes()) {
-            return Err(Error::InvalidCredentials);
+            // The password opened the token's key, so it is right; the key inside is not the
+            // one in memory. The user key was rotated on the server.
+            return Err(Error::KeyRotated);
         }
         let mut header = self.header.clone();
         header.email = email;
@@ -495,10 +501,10 @@ impl Account {
         let user_key = state.keys.user_key().clone();
         // A private key that the user key cannot open means the user key was rotated on
         // the server. The cache would then be sealed with a dead key: keep the old data and
-        // ask for a new login instead.
+        // report `KeyRotated` (the account must be added again).
         if let Some(p) = &vault.profile.private_key {
             if decrypt_private_key(p, &user_key).is_err() {
-                return Err(Error::SessionExpired);
+                return Err(Error::KeyRotated);
             }
         }
         store.save_vault(id, &raw, &user_key)?;
@@ -1372,7 +1378,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rotated_user_key_is_session_expired_and_keeps_cache() {
+    async fn rotated_user_key_is_key_rotated_and_keeps_cache() {
         let f = fixture();
         let other = SymmetricKey::generate();
         let mut v: Value =
@@ -1386,11 +1392,13 @@ mod tests {
         ])
         .await;
         let mut a = unlocked(&f, Region::SelfHosted(base)).await;
+        let before = a.header().clone();
         assert!(matches!(
             a.sync(&f.store, &client).await,
-            Err(Error::SessionExpired)
+            Err(Error::KeyRotated)
         ));
         handle.await.unwrap();
+        assert_eq!(a.header(), &before);
         assert_eq!(a.summaries().unwrap().len(), 3);
         a.lock();
         a.unlock_with_user_key(&f.store, f.user_key.clone())
@@ -1488,12 +1496,14 @@ mod tests {
             .await
             .unwrap();
         let before = a.header().clone();
-        // A login of another user (its key wraps another user key) is refused.
+        // The password opens the token's key, but it holds another user key: the user key
+        // was rotated on the server (or the login is of another user). Refused, and told
+        // apart from a wrong password.
         let other = EncString::encrypt(&SymmetricKey::generate().to_bytes(), &new_mk.stretch());
         assert!(matches!(
             a.resume_session(&f.store, EMAIL, pw(new_pw), kdf(), login_token(Some(other)))
                 .await,
-            Err(Error::InvalidCredentials)
+            Err(Error::KeyRotated)
         ));
         // A password that does not match the token key is refused.
         assert!(matches!(

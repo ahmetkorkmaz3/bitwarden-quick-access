@@ -136,6 +136,7 @@ fn error_line(e: &Error) -> String {
         Error::Storage(m) => format!("error: Storage({m})"),
         Error::Locked => "error: Locked".into(),
         Error::SessionExpired => "error: SessionExpired".into(),
+        Error::KeyRotated => "error: KeyRotated (remove the account and add it again)".into(),
         Error::UnknownAccount => "error: UnknownAccount".into(),
         Error::UnknownItem => "error: UnknownItem".into(),
         Error::AccountExists => "error: AccountExists".into(),
@@ -1062,6 +1063,10 @@ mod tests {
     #[test]
     fn error_lines() {
         assert_eq!(error_line(&Error::RateLimited), "error: RateLimited");
+        assert_eq!(
+            error_line(&Error::KeyRotated),
+            "error: KeyRotated (remove the account and add it again)"
+        );
         assert_eq!(
             error_line(&Error::Server {
                 status: 502,
