@@ -48,6 +48,14 @@ impl ApiClient {
     }
 }
 
+pub(crate) fn net_err(e: reqwest::Error) -> Error {
+    Error::Network(e.without_url().to_string())
+}
+
+pub(crate) fn url_err(_: url::ParseError) -> Error {
+    Error::Network("invalid server URL".to_string())
+}
+
 /// The `connect/token` grant a failed response belongs to. The same OAuth error means
 /// different things per grant: `invalid_grant` on the password grant is a wrong password,
 /// on the SSO code grant a bad code, PKCE verifier or `redirect_uri`, and on the refresh
@@ -79,6 +87,9 @@ pub(crate) fn map_error(status: u16, body: &str, grant: Option<Grant>) -> Error 
                 return Error::NewDeviceVerificationRequired;
             }
             if let Some(challenge) = TwoFactorChallenge::from_body(v) {
+                if challenge.providers.is_empty() {
+                    return Error::Protocol("empty two-factor provider list");
+                }
                 return Error::TwoFactorRequired(challenge);
             }
             let error = field("error");
@@ -148,6 +159,21 @@ fn server_message(json: Option<&Value>, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_two_factor_list_is_protocol_error() {
+        let body = r#"{"error":"invalid_grant","TwoFactorProviders2":{}}"#;
+        assert!(matches!(
+            map_error(400, body, Some(Grant::Password)),
+            Error::Protocol(_)
+        ));
+        // A list whose keys are all non-numeric is just as unusable.
+        let body = r#"{"error":"invalid_grant","TwoFactorProviders2":{"x":null}}"#;
+        assert!(matches!(
+            map_error(400, body, Some(Grant::Password)),
+            Error::Protocol(_)
+        ));
+    }
 
     #[test]
     fn rate_limit_maps_to_rate_limited() {

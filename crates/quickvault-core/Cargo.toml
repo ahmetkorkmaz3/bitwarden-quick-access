@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-aes = "0.9.4"
+aes = { version = "0.9.4", features = ["zeroize"] }
 base64 = "0.23.1"
-cbc = { version = "0.2.1", features = ["alloc"] }
+cbc = { version = "0.2.1", features = ["alloc", "zeroize"] }
 hmac = "0.13.0"
 rand = "0.10.5"
 sha2 = "0.11.3"

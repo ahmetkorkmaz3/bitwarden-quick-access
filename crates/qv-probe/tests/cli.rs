@@ -19,7 +19,7 @@ fn wrong_password_prints_invalid_credentials() {
         return;
     };
     let dir = tempdir();
-    probe(base.as_str(), &dir.join("device.json"))
+    probe(base.as_str(), &dir.path().join("device.json"))
         .args(["login-password", "--email", "x@y.z"])
         .write_stdin("definitely wrong\n")
         .assert()
@@ -42,7 +42,7 @@ async fn password_login_succeeds_and_decrypts() {
     )
     .await;
     let dir = tempdir();
-    let device_file = dir.join("device.json");
+    let device_file = dir.path().join("device.json");
     let (email, password) = (user.email.clone(), user.password.clone());
     let out = tokio::task::spawn_blocking(move || {
         probe(base.as_str(), &device_file)
@@ -75,7 +75,8 @@ async fn password_login_succeeds_and_decrypts() {
     assert!(!all.contains("probe item"));
     // The device file keeps only `id` and `client_id`.
     let saved: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("device.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("device.json")).unwrap())
+            .unwrap();
     assert_eq!(saved.as_object().unwrap().len(), 2);
     assert_eq!(saved["client_id"], "cli");
 }
@@ -101,7 +102,7 @@ async fn api_key_login_succeeds() {
     let (client_id, secret) =
         common::fetch_api_key(&base, &user.access_token, &mk.password_hash(&user.password)).await;
     let dir = tempdir();
-    let device_file = dir.join("device.json");
+    let device_file = dir.path().join("device.json");
     let password = user.password.clone();
     let out = tokio::task::spawn_blocking(move || {
         probe(base.as_str(), &device_file)
@@ -122,20 +123,32 @@ async fn api_key_login_succeeds() {
 }
 
 #[test]
-fn http_non_loopback_server_warns() {
-    // No network needed: the warning is printed before any request. The `.invalid` name
-    // never resolves (RFC 6761), so the request fails at once instead of timing out.
+fn http_non_loopback_server_is_rejected() {
+    // No network needed: the server URL is refused before any request.
     let dir = tempdir();
-    let started = std::time::Instant::now();
-    probe("http://qv-probe.invalid:1/", &dir.join("device.json"))
+    probe("http://vault.example.com/", &dir.path().join("device.json"))
         .args(["login-password", "--email", "x@y.z"])
         .write_stdin("pw\n")
         .timeout(std::time::Duration::from_secs(20))
         .assert()
         .code(1)
-        .stdout(predicate::str::contains("error: Network"))
-        .stderr(predicate::str::contains("warning: http"));
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        .stdout(predicate::str::diff("error: InsecureServerUrl\n"));
+}
+
+#[test]
+fn userinfo_in_server_url_is_rejected() {
+    let dir = tempdir();
+    probe(
+        "https://user:secret@vault.example.com/",
+        &dir.path().join("device.json"),
+    )
+    .args(["login-password", "--email", "x@y.z"])
+    .write_stdin("pw\n")
+    .timeout(std::time::Duration::from_secs(20))
+    .assert()
+    .code(1)
+    .stdout(predicate::str::diff("error: InsecureServerUrl\n"))
+    .stderr(predicate::str::contains("secret").not());
 }
 
 /// A password-grant refusal that is not a wrong password prints `error: Server(400)` and
@@ -184,7 +197,7 @@ fn password_refusal_prints_server_message() {
         }
     });
     let dir = tempdir();
-    let out = probe(&base, &dir.join("device.json"))
+    let out = probe(&base, &dir.path().join("device.json"))
         .args(["login-password", "--email", "x@y.z"])
         .write_stdin("pw\n")
         .timeout(std::time::Duration::from_secs(30))
@@ -210,10 +223,8 @@ fn bad_server_value_is_rejected() {
         .failure();
 }
 
-fn tempdir() -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("qv-probe-test-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn tempdir() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
 }
 
 /// `login-sso` end to end up to the token request, with a fake browser: a script that
@@ -224,7 +235,7 @@ fn tempdir() -> std::path::PathBuf {
 fn login_sso_accepts_callback_then_requests_token() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempdir();
-    let browser = dir.join("browser.sh");
+    let browser = dir.path().join("browser.sh");
     std::fs::write(
         &browser,
         r#"#!/bin/sh
@@ -238,7 +249,7 @@ exit 0
     )
     .unwrap();
     std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let out = probe("http://127.0.0.1:1", &dir.join("device.json"))
+    let out = probe("http://127.0.0.1:1", &dir.path().join("device.json"))
         .env("QV_PROBE_BROWSER", &browser)
         .args([
             "login-sso",
@@ -254,7 +265,7 @@ exit 0
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert_eq!(stdout.trim(), "error: Network", "stderr: {stderr}");
     assert!(stderr.contains("sso: callback received"));
-    let url = std::fs::read_to_string(dir.join("url.txt")).unwrap();
+    let url = std::fs::read_to_string(dir.path().join("url.txt")).unwrap();
     assert!(url.starts_with(
         "http://127.0.0.1:1/#/sso?clientId=cli&redirectUri=http%3A%2F%2Flocalhost%3A80"
     ));
@@ -271,7 +282,7 @@ exit 0
     assert!(!all.contains(state) && !all.contains("sso-user") && !all.contains("fake-code"));
     let mut page = String::new();
     for _ in 0..50 {
-        if let Ok(p) = std::fs::read_to_string(dir.join("page.html")) {
+        if let Ok(p) = std::fs::read_to_string(dir.path().join("page.html")) {
             page = p;
             break;
         }

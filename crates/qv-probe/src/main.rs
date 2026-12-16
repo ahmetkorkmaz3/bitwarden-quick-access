@@ -88,22 +88,8 @@ fn parse_server(s: &str) -> Result<Region, String> {
     }
 }
 
-/// True for `http://` URLs whose host is not a loopback address.
-fn is_insecure_remote(url: &Url) -> bool {
-    use url::Host;
-    if url.scheme() != "http" {
-        return false;
-    }
-    match url.host() {
-        Some(Host::Domain(d)) => !(d == "localhost" || d.ends_with(".localhost")),
-        Some(Host::Ipv4(ip)) => !ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => !ip.is_loopback(),
-        None => false,
-    }
-}
-
 /// The stdout error line. Details are shown only where they are compile-time strings of the
-/// core crate (`Crypto`, `InvalidEncString`, `Sso`) or numbers. The server message is
+/// core crate (`Crypto`, `InvalidEncString`, `Sso`, `Protocol`, `Storage`) or numbers. The server message is
 /// untrusted text: it goes to stderr through [`server_message_line`], never to stdout.
 fn error_line(e: &Error) -> String {
     match e {
@@ -122,6 +108,16 @@ fn error_line(e: &Error) -> String {
         Error::RateLimited => "error: RateLimited".into(),
         Error::Network(_) => "error: Network".into(),
         Error::Sso(m) => format!("error: Sso({m})"),
+        Error::Protocol(m) => format!("error: Protocol({m})"),
+        Error::Storage(m) => format!("error: Storage({m})"),
+        Error::Locked => "error: Locked".into(),
+        Error::SessionExpired => "error: SessionExpired".into(),
+        Error::UnknownAccount => "error: UnknownAccount".into(),
+        Error::UnknownItem => "error: UnknownItem".into(),
+        Error::AccountExists => "error: AccountExists".into(),
+        Error::RepromptRequired => "error: RepromptRequired".into(),
+        Error::PasswordHidden => "error: PasswordHidden".into(),
+        Error::InsecureServerUrl => "error: InsecureServerUrl".into(),
     }
 }
 
@@ -475,7 +471,8 @@ fn webauthn_connector_url(env: &Environment, raw: &serde_json::Value) -> Result<
 
 /// True unless `env` is the US or EU cloud (`--server us|eu`).
 fn is_self_hosted(env: &Environment) -> bool {
-    *env != Environment::from_region(&Region::Us) && *env != Environment::from_region(&Region::Eu)
+    *env != Environment::from_region(&Region::Us).unwrap()
+        && *env != Environment::from_region(&Region::Eu).unwrap()
 }
 
 /// On a self-hosted server the WebAuthn result passes through bitwarden.com: the
@@ -559,16 +556,16 @@ fn build_second(
     match (two_factor, otp) {
         (Some((provider, token)), Some(otp)) => Some(SecondFactor::Combined {
             provider: *provider,
-            token: token.to_string(),
+            token: token.clone(),
             remember: false,
-            new_device_otp: otp.to_string(),
+            new_device_otp: otp.clone(),
         }),
         (Some((provider, token)), None) => Some(SecondFactor::TwoFactor {
             provider: *provider,
-            token: token.to_string(),
+            token: token.clone(),
             remember: false,
         }),
-        (None, Some(otp)) => Some(SecondFactor::NewDeviceOtp(otp.to_string())),
+        (None, Some(otp)) => Some(SecondFactor::NewDeviceOtp(otp.clone())),
         (None, None) => None,
     }
 }
@@ -776,10 +773,7 @@ async fn finish(
 }
 
 async fn run(cli: Cli) -> Result<(), Fail> {
-    let env = Environment::from_region(&cli.server);
-    if is_insecure_remote(&env.identity) {
-        eprintln!("warning: http:// server is not local; credentials travel unencrypted");
-    }
+    let env = Environment::from_region(&cli.server)?;
     let api = ApiClient::new(env.clone());
     let device = load_device_at(device_file_path().as_deref(), client_id_of(cli.client));
     let input = Input::new();
@@ -887,17 +881,6 @@ mod tests {
         ));
         assert!(parse_server("nonsense").is_err());
         assert!(parse_server("ftp://x.y").is_err());
-    }
-
-    #[test]
-    fn insecure_remote_detection() {
-        let u = |s: &str| s.parse::<Url>().unwrap();
-        assert!(is_insecure_remote(&u("http://example.org")));
-        assert!(is_insecure_remote(&u("http://192.0.2.1:8000")));
-        assert!(!is_insecure_remote(&u("http://127.0.0.1:8099")));
-        assert!(!is_insecure_remote(&u("http://localhost")));
-        assert!(!is_insecure_remote(&u("http://[::1]:80")));
-        assert!(!is_insecure_remote(&u("https://example.org")));
     }
 
     #[test]
@@ -1072,15 +1055,16 @@ mod tests {
         assert_eq!(msg(input.line("x: ")), "error: no input");
     }
 
-    fn temp_file() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("qv-probe-unit-{}", Uuid::new_v4().simple()));
-        d.join("sub").join("probe-device.json")
+    fn temp_file() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub").join("probe-device.json");
+        (d, p)
     }
 
     #[test]
     fn device_file_keeps_id_and_updates_client() {
         use std::os::unix::fs::PermissionsExt;
-        let path = temp_file();
+        let (_dir, path) = temp_file();
         let a = load_device_at(Some(&path), ClientId::Cli);
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -1108,7 +1092,6 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1119,16 +1102,16 @@ mod tests {
         assert!(build_second(&None, &None).is_none());
         assert!(matches!(
             build_second(&tf, &None),
-            Some(SecondFactor::TwoFactor { token, .. }) if token == "111"
+            Some(SecondFactor::TwoFactor { token, .. }) if *token == "111"
         ));
         assert!(matches!(
             build_second(&None, &otp),
-            Some(SecondFactor::NewDeviceOtp(o)) if o == "222"
+            Some(SecondFactor::NewDeviceOtp(o)) if *o == "222"
         ));
         assert!(matches!(
             build_second(&tf, &otp),
             Some(SecondFactor::Combined { token, new_device_otp, provider: Authenticator, .. })
-                if token == "111" && new_device_otp == "222"
+                if *token == "111" && *new_device_otp == "222"
         ));
     }
 
@@ -1188,7 +1171,7 @@ mod tests {
     #[test]
     fn webauthn_connector_url_carries_challenge() {
         use base64::Engine;
-        let env = Environment::from_region(&Region::Us);
+        let env = Environment::from_region(&Region::Us).unwrap();
         let provider = serde_json::json!({"challenge": "Y2g", "allowCredentials": [], "rpId": "bitwarden.com"});
         let raw = serde_json::json!({"7": provider});
         let url = webauthn_connector_url(&env, &raw).unwrap();
@@ -1219,11 +1202,12 @@ mod tests {
 
     #[test]
     fn webauthn_on_self_hosted_needs_typed_yes() {
-        let cloud = Environment::from_region(&Region::Us);
-        let eu = Environment::from_region(&Region::Eu);
+        let cloud = Environment::from_region(&Region::Us).unwrap();
+        let eu = Environment::from_region(&Region::Eu).unwrap();
         let own = Environment::from_region(&Region::SelfHosted(
             "https://vw.example.test".parse().unwrap(),
-        ));
+        ))
+        .unwrap();
         assert!(!is_self_hosted(&cloud) && !is_self_hosted(&eu) && is_self_hosted(&own));
         // Cloud: no question.
         assert!(webauthn_consent(&Input::scripted(&[]), &cloud).is_ok());
@@ -1339,7 +1323,7 @@ mod tests {
             ("200 OK", TOKEN.into()),
         ])
         .await;
-        let env = Environment::from_region(&Region::SelfHosted(base));
+        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
         let api = ApiClient::new(env.clone());
         let device = DeviceIdentity::new_random(ClientId::Cli);
         let input = Input::scripted(&["123456"]);
@@ -1364,7 +1348,7 @@ mod tests {
             ("200 OK", TOKEN.into()),
         ])
         .await;
-        let env = Environment::from_region(&Region::SelfHosted(base));
+        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
         let api = ApiClient::new(env.clone());
         let device = DeviceIdentity::new_random(ClientId::Cli);
         let input = Input::scripted(&["111111", "yes", "222222"]);
@@ -1389,7 +1373,7 @@ mod tests {
             ("200 OK", TOKEN.into()),
         ])
         .await;
-        let env = Environment::from_region(&Region::SelfHosted(base));
+        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
         let api = ApiClient::new(env.clone());
         let device = DeviceIdentity::new_random(ClientId::Cli);
         let input = Input::scripted(&["2", "123456"]);
@@ -1414,7 +1398,7 @@ mod tests {
             ("200 OK", TOKEN.into()),
         ])
         .await;
-        let env = Environment::from_region(&Region::SelfHosted(base));
+        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
         let api = ApiClient::new(env.clone());
         let device = DeviceIdentity::new_random(ClientId::Cli);
         let input = Input::scripted(&["123456", "999888"]);
@@ -1443,7 +1427,7 @@ mod tests {
             ("200 OK", TOKEN.into()),
         ])
         .await;
-        let env = Environment::from_region(&Region::SelfHosted(base));
+        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
         let api = ApiClient::new(env.clone());
         let device = DeviceIdentity::new_random(ClientId::Cli);
         let input = Input::scripted(&["999888", "123456"]);
@@ -1474,7 +1458,7 @@ mod tests {
             .map(|_| ("400 Bad Request", NEW_DEVICE.to_string()))
             .collect();
         let (base, _h) = fake_identity(responses).await;
-        let env = Environment::from_region(&Region::SelfHosted(base));
+        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
         let api = ApiClient::new(env.clone());
         let device = DeviceIdentity::new_random(ClientId::Cli);
         let answers = vec!["1"; MAX_SECOND_FACTOR_ROUNDS];

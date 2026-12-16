@@ -54,7 +54,7 @@ pub async fn register_test_user(base: &Url) -> TestUser {
     let (user_key, public_key) = register_inner(base, &email, &password, kdf.clone())
         .await
         .expect("register");
-    let api = ApiClient::new(Environment::from_region(&Region::SelfHosted(base.clone())));
+    let api = ApiClient::new(Environment::from_region(&Region::SelfHosted(base.clone())).unwrap());
     let mk = derive_master_key(&password, &email, &kdf).unwrap();
     let t = api
         .login_password(
@@ -89,7 +89,7 @@ async fn register_inner(
     let public_key = private.to_public_key();
     let public_der = public_key.to_public_key_der().expect("SPKI encoding");
     let private_der = private.to_pkcs8_der().expect("PKCS#8 encoding");
-    let enc_private = EncString::encrypt(private_der.as_bytes(), &user_key);
+    let enc_private = enc_bytes(private_der.as_bytes(), &user_key);
 
     let (kdf_type, iterations, memory, parallelism) = match &kdf {
         Kdf::Pbkdf2 { iterations } => (0, *iterations, None, None),
@@ -103,12 +103,12 @@ async fn register_inner(
     let legacy_body = serde_json::json!({
         "email": email,
         "name": "QuickVault Test",
-        "masterPasswordHash": master_key.password_hash(password),
+        "masterPasswordHash": master_key.password_hash(password).as_str(),
         "masterPasswordHint": null,
         "key": protected_key.to_string(),
         "keys": {
             "publicKey": STANDARD.encode(public_der.as_bytes()),
-            "encryptedPrivateKey": enc_private.to_string(),
+            "encryptedPrivateKey": enc_private,
         },
         "kdf": kdf_type,
         "kdfIterations": iterations,
@@ -167,12 +167,12 @@ async fn register_inner(
     let finish_body = serde_json::json!({
         "email": email,
         "emailVerificationToken": token,
-        "masterPasswordHash": master_key.password_hash(password),
+        "masterPasswordHash": master_key.password_hash(password).as_str(),
         "masterPasswordHint": null,
         "userSymmetricKey": protected_key.to_string(),
         "userAsymmetricKeys": {
             "publicKey": STANDARD.encode(public_der.as_bytes()),
-            "encryptedPrivateKey": enc_private.to_string(),
+            "encryptedPrivateKey": enc_private,
         },
         "kdf": kdf_type,
         "kdfIterations": iterations,
@@ -303,7 +303,7 @@ pub async fn fetch_api_key(
 // ---- vault item helpers (create items in the local test server only) ----
 
 fn enc(plain: &str, key: &SymmetricKey) -> String {
-    EncString::encrypt(plain.as_bytes(), key).to_string()
+    enc_bytes(plain.as_bytes(), key)
 }
 
 async fn post_ok(
@@ -405,8 +405,7 @@ pub async fn create_cipher_with_item_key(
 ) {
     let item_key = SymmetricKey::generate();
     let mut cipher = login_item(name, &item_key, token);
-    cipher["key"] =
-        serde_json::json!(EncString::encrypt(&item_key.to_bytes(), user_key).to_string());
+    cipher["key"] = serde_json::json!(enc_bytes(&item_key.to_bytes(), user_key));
     post_ok(base, token, "api/ciphers", cipher).await;
 }
 

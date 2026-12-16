@@ -4,7 +4,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::client::{map_error, ApiClient};
-use super::identity::{net_err, url_err};
+use super::client::{net_err, url_err};
 use crate::crypto::EncString;
 use crate::{Error, Result};
 
@@ -215,7 +215,7 @@ impl SyncResponse {
     /// Errors never contain vault content.
     pub fn from_json(text: &str) -> Result<SyncResponse> {
         let raw: RawSync =
-            serde_json::from_str(text).map_err(|_| Error::Crypto("invalid sync response"))?;
+            serde_json::from_str(text).map_err(|_| Error::Protocol("invalid sync response"))?;
         let total = raw.ciphers.len();
         let ciphers: Vec<CipherRaw> = raw
             .ciphers
@@ -257,6 +257,18 @@ impl ApiClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn malformed_sync_is_protocol_error() {
+        assert!(matches!(
+            super::SyncResponse::from_json("{}"),
+            Err(crate::Error::Protocol(_))
+        ));
+        assert!(matches!(
+            super::SyncResponse::from_json("not json"),
+            Err(crate::Error::Protocol(_))
+        ));
+    }
+
     use super::*;
 
     const UUID: &str = "11111111-2222-3333-4444-555555555555";

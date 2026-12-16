@@ -5,7 +5,7 @@ use serde::Deserialize;
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::client::{map_error, ApiClient, Grant};
+use super::client::{map_error, net_err, url_err, ApiClient, Grant};
 use crate::crypto::kdf::Kdf;
 use crate::crypto::EncString;
 use crate::device::DeviceIdentity;
@@ -191,17 +191,17 @@ impl TwoFactorChallenge {
 pub enum SecondFactor {
     TwoFactor {
         provider: TwoFactorProvider,
-        token: String,
+        token: Zeroizing<String>,
         remember: bool,
     },
-    NewDeviceOtp(String),
+    NewDeviceOtp(Zeroizing<String>),
     /// A two-factor token and a new-device code in one request: the server can ask for
     /// the new-device code after the two-factor step, and the repeat needs both.
     Combined {
         provider: TwoFactorProvider,
-        token: String,
+        token: Zeroizing<String>,
         remember: bool,
-        new_device_otp: String,
+        new_device_otp: Zeroizing<String>,
     },
 }
 
@@ -220,9 +220,9 @@ impl SecondFactor {
                 provider,
                 token,
                 remember,
-            } => two_factor(form, provider, token, *remember),
+            } => two_factor(form, provider, token.as_str(), *remember),
             SecondFactor::NewDeviceOtp(otp) => {
-                form.append_pair("newDeviceOtp", otp);
+                form.append_pair("newDeviceOtp", otp.as_str());
             }
             SecondFactor::Combined {
                 provider,
@@ -230,8 +230,8 @@ impl SecondFactor {
                 remember,
                 new_device_otp,
             } => {
-                two_factor(form, provider, token, *remember);
-                form.append_pair("newDeviceOtp", new_device_otp);
+                two_factor(form, provider, token.as_str(), *remember);
+                form.append_pair("newDeviceOtp", new_device_otp.as_str());
             }
         }
     }
@@ -353,8 +353,8 @@ impl ApiClient {
         if !(200..300).contains(&status) {
             return Err(map_error(status, &text, None));
         }
-        let parsed: PreloginResponse =
-            serde_json::from_str(&text).map_err(|_| Error::Crypto("invalid prelogin response"))?;
+        let parsed: PreloginResponse = serde_json::from_str(&text)
+            .map_err(|_| Error::Protocol("invalid prelogin response"))?;
         Kdf::try_from(parsed)
     }
 
@@ -518,7 +518,7 @@ impl ApiClient {
             return Err(map_error(status, &text, Some(grant)));
         }
         let raw: RawTokenResponse =
-            serde_json::from_str(&text).map_err(|_| Error::Crypto("invalid token response"))?;
+            serde_json::from_str(&text).map_err(|_| Error::Protocol("invalid token response"))?;
         TokenResponse::try_from(raw)
     }
 
@@ -578,14 +578,6 @@ impl ApiClient {
     async fn post_json(&self, url: Url, body: &serde_json::Value) -> Result<reqwest::Response> {
         self.http.post(url).json(body).send().await.map_err(net_err)
     }
-}
-
-pub(crate) fn net_err(e: reqwest::Error) -> Error {
-    Error::Network(e.without_url().to_string())
-}
-
-pub(crate) fn url_err(_: url::ParseError) -> Error {
-    Error::Network("invalid server URL".to_string())
 }
 
 #[cfg(test)]
@@ -723,7 +715,7 @@ mod tests {
             ("200 OK", r#"{"kdf":0,"kdfIterations":600000}"#.to_string()),
         ])
         .await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let kdf = client.prelogin("a@b.c").await.unwrap();
         assert_eq!(kdf, Kdf::Pbkdf2 { iterations: 600000 });
         let paths = handle.await.unwrap();
@@ -734,7 +726,7 @@ mod tests {
     #[tokio::test]
     async fn prelogin_maps_server_errors() {
         let (base, _h) = serve(vec![("429 Too Many Requests", String::new())]).await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         assert!(matches!(
             client.prelogin("a@b.c").await,
             Err(Error::RateLimited)
@@ -758,7 +750,7 @@ mod tests {
             );
             sock.write_all(resp.as_bytes()).await.unwrap();
         });
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
         let r = client.login_password("a@b.c", "hash", &device, None).await;
         assert!(r.is_err(), "redirect must not turn into success");
@@ -865,7 +857,7 @@ mod tests {
     #[tokio::test]
     async fn login_password_sends_base_fields_and_headers() {
         let (base, h) = capture("200 OK", TOKEN_OK).await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Desktop);
         client
             .login_password("User+x@Example.test", "fake/hash+=", &device, None)
@@ -917,11 +909,12 @@ mod tests {
     async fn login_password_sends_two_factor_fields() {
         for (remember, expected) in [(true, "1"), (false, "0")] {
             let (base, h) = capture("200 OK", TOKEN_OK).await;
-            let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+            let client =
+                ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
             let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
             let second = SecondFactor::TwoFactor {
                 provider: TwoFactorProvider::Email,
-                token: "123 456".to_string(),
+                token: Zeroizing::new("123 456".to_string()),
                 remember,
             };
             client
@@ -939,9 +932,9 @@ mod tests {
     #[tokio::test]
     async fn login_password_sends_new_device_otp() {
         let (base, h) = capture("200 OK", TOKEN_OK).await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
-        let second = SecondFactor::NewDeviceOtp("654321".to_string());
+        let second = SecondFactor::NewDeviceOtp(Zeroizing::new("654321".to_string()));
         client
             .login_password("a@b.c", "fake-hash", &device, Some(&second))
             .await
@@ -956,7 +949,7 @@ mod tests {
     #[tokio::test]
     async fn login_api_key_sends_client_credentials_form() {
         let (base, h) = capture("200 OK", TOKEN_OK).await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Desktop);
         client
             .login_api_key("user.0000-fake", "fake/secret+=", &device)
@@ -992,7 +985,7 @@ mod tests {
             r#"{"error":"invalid_client","error_description":"Invalid client_secret"}"#,
         )
         .await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
         let r = client.login_api_key("user.x", "fake", &device).await;
         assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");
@@ -1005,7 +998,8 @@ mod tests {
                 r#"{{"message":"{message}","errorModel":{{"message":"{message}","object":"error"}},"error":"","error_description":""}}"#
             );
             let (base, _h) = capture("400 Bad Request", Box::leak(body.into_boxed_str())).await;
-            let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+            let client =
+                ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
             let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
             let r = client.login_api_key("user.x", "fake", &device).await;
             assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");
@@ -1016,11 +1010,11 @@ mod tests {
     async fn sso_code_and_refresh_invalid_grant_are_not_invalid_credentials() {
         let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
         let (base, _h) = capture("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let r = client.login_sso_code("c", "v", 8065, &device).await;
         assert!(matches!(r, Err(Error::Server { status: 400, .. })), "{r:?}");
         let (base, _h) = capture("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let r = client.refresh("fake-refresh", &device).await;
         assert!(matches!(r, Err(Error::Server { status: 400, .. })), "{r:?}");
         let (base, _h) = capture(
@@ -1028,15 +1022,35 @@ mod tests {
             r#"{"error":"invalid_grant","ErrorModel":{"Message":"Username or password is incorrect. Try again."}}"#,
         )
         .await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let r = client.login_password("a@b.c", "h", &device, None).await;
         assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");
     }
 
     #[tokio::test]
+    async fn refresh_with_invalid_token_is_server_error_with_message() {
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+        let (base, _h) = capture(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","error_description":"Invalid refresh token"}"#,
+        )
+        .await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
+        match client.refresh("stale", &device).await {
+            Err(Error::Server {
+                status: 400,
+                message,
+            }) => {
+                assert_eq!(message, "Invalid refresh token")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn refresh_sends_refresh_token_form() {
         let (base, h) = capture("200 OK", TOKEN_OK).await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Desktop);
         let t = client.refresh("fake-refresh+/=", &device).await.unwrap();
         assert_eq!(&**t.access_token, "a");
@@ -1058,7 +1072,7 @@ mod tests {
     #[tokio::test]
     async fn send_email_login_code_posts_json_to_api() {
         let (base, h) = capture("200 OK", "").await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
         client
             .send_email_login_code("a@b.c", "fake-hash", &device)
@@ -1088,7 +1102,7 @@ mod tests {
     #[tokio::test]
     async fn send_email_login_code_maps_errors() {
         let (base, _h) = capture("429 Too Many Requests", "").await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
         assert!(matches!(
             client.send_email_login_code("a@b.c", "h", &device).await,
@@ -1099,13 +1113,13 @@ mod tests {
     #[tokio::test]
     async fn login_password_sends_combined_second_factor() {
         let (base, h) = capture("200 OK", TOKEN_OK).await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
         let second = SecondFactor::Combined {
             provider: TwoFactorProvider::Authenticator,
-            token: "111222".to_string(),
+            token: Zeroizing::new("111222".to_string()),
             remember: false,
-            new_device_otp: "654321".to_string(),
+            new_device_otp: Zeroizing::new("654321".to_string()),
         };
         client
             .login_password("a@b.c", "fake-hash", &device, Some(&second))
@@ -1123,7 +1137,7 @@ mod tests {
     #[tokio::test]
     async fn login_sso_code_sends_authorization_code_form() {
         let (base, h) = capture("200 OK", TOKEN_OK).await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Desktop);
         client
             .login_sso_code("fake-code+/=", "fake-verifier", 8067, &device)
@@ -1157,11 +1171,11 @@ mod tests {
     #[tokio::test]
     async fn login_sso_code_with_second_factor() {
         let (base, h) = capture("200 OK", TOKEN_OK).await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
         let second = SecondFactor::TwoFactor {
             provider: TwoFactorProvider::Duo,
-            token: "code|state".to_string(),
+            token: Zeroizing::new("code|state".to_string()),
             remember: false,
         };
         client
@@ -1203,7 +1217,7 @@ mod tests {
     #[tokio::test]
     async fn send_email_login_code_sso_posts_session_token() {
         let (base, h) = capture("200 OK", "").await;
-        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)).unwrap());
         let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
         client
             .send_email_login_code_sso("a@b.c", "fake-session", &device)

@@ -7,7 +7,7 @@ use quickvault_core::Error;
 use url::Url;
 
 fn client(base: &Url) -> ApiClient {
-    ApiClient::new(Environment::from_region(&Region::SelfHosted(base.clone())))
+    ApiClient::new(Environment::from_region(&Region::SelfHosted(base.clone())).unwrap())
 }
 
 async fn login_with(base: &Url, kdf: Kdf) {
@@ -137,7 +137,7 @@ async fn totp_two_factor_login() {
     let code = common::totp_code(&secret, common::unix_now() + 30);
     let second = SecondFactor::TwoFactor {
         provider: TwoFactorProvider::Authenticator,
-        token: code,
+        token: code.into(),
         remember: false,
     };
     let t = api

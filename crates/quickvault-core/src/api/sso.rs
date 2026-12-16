@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn sso_url_matches_web_vault_format() {
-        let env = Environment::from_region(&Region::Us);
+        let env = Environment::from_region(&Region::Us).unwrap();
         let url = sso_url(
             &env,
             ClientId::Cli,
@@ -434,7 +434,8 @@ mod tests {
              &redirectUri=http%3A%2F%2Flocalhost%3A8066&state=st-1&codeChallenge=ch_2\
              &email=a%2Bb%40x.test&identifier=My%20Org"
         );
-        let env = Environment::from_region(&Region::SelfHosted("https://host/vw".parse().unwrap()));
+        let env = Environment::from_region(&Region::SelfHosted("https://host/vw".parse().unwrap()))
+            .unwrap();
         let url = sso_url(&env, ClientId::Desktop, 8065, "s", "c", "", "org");
         assert_eq!(
             url.as_str(),

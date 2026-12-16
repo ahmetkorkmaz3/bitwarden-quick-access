@@ -15,11 +15,14 @@ impl SymmetricKey {
         if b.len() != 64 {
             return Err(Error::Crypto("symmetric key must be 64 bytes"));
         }
-        let mut enc = [0u8; 32];
-        let mut mac = [0u8; 32];
-        enc.copy_from_slice(&b[..32]);
-        mac.copy_from_slice(&b[32..]);
-        Ok(SymmetricKey { enc, mac })
+        // Fill the key in place: no separate stack arrays that would outlive it.
+        let mut key = SymmetricKey {
+            enc: [0u8; 32],
+            mac: [0u8; 32],
+        };
+        key.enc.copy_from_slice(&b[..32]);
+        key.mac.copy_from_slice(&b[32..]);
+        Ok(key)
     }
 
     pub fn generate() -> SymmetricKey {

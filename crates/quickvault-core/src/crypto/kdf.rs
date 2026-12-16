@@ -79,10 +79,12 @@ pub async fn derive_master_key_async(
 
 impl MasterKey {
     /// Server authentication hash: PBKDF2-HMAC-SHA256(master key, password, 1 round), base64.
-    pub fn password_hash(&self, password: &str) -> String {
+    pub fn password_hash(&self, password: &str) -> Zeroizing<String> {
         let mut out = Zeroizing::new([0u8; 32]);
         pbkdf2::pbkdf2_hmac::<Sha256>(&self.0, password.as_bytes(), 1, &mut *out);
-        STANDARD.encode(*out)
+        let mut encoded = Zeroizing::new(String::with_capacity(44));
+        STANDARD.encode_string(out.as_slice(), &mut encoded);
+        encoded
     }
 
     /// Stretches the master key into a 64-byte key via HKDF-Expand-SHA256 ("enc" / "mac").
@@ -105,6 +107,13 @@ impl MasterKey {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn password_hash_is_zeroizing() {
+        let mk = MasterKey(PBKDF2_KEY);
+        let h: Zeroizing<String> = mk.password_hash("x");
+        assert!(!h.is_empty());
+    }
+
     use super::*;
     use crate::crypto::{EncString, SymmetricKey};
     use zeroize::Zeroizing;
@@ -160,7 +169,7 @@ mod tests {
         ] {
             let mk = derive_master_key("asdfasdf", email, &kdf).unwrap();
             assert_eq!(
-                mk.password_hash("asdfasdf"),
+                &*mk.password_hash("asdfasdf"),
                 "wmyadRMyBZOH7P/a/ucTCbSghKgdzDpPqUnu/DAVtSw="
             );
         }
@@ -171,7 +180,7 @@ mod tests {
         };
         let mk = derive_master_key("asdfasdf", "test_salt", &kdf).unwrap();
         assert_eq!(
-            mk.password_hash("asdfasdf"),
+            &*mk.password_hash("asdfasdf"),
             "PR6UjYmjmppTYcdyTiNbAhPJuQQOmynKbdEl1oyi/iQ="
         );
     }

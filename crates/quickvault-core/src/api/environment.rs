@@ -1,4 +1,6 @@
-use url::Url;
+use url::{Host, Url};
+
+use crate::{Error, Result};
 
 /// Which Bitwarden server the user chose.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,11 +19,22 @@ pub struct Environment {
 }
 
 impl Environment {
-    pub fn from_region(r: &Region) -> Environment {
-        match r {
+    /// Builds the URLs of `r`. A self-hosted URL must be `https`, or `http` on a loopback
+    /// host (`localhost`, `127.0.0.0/8`, `::1`), and must not carry a user name or
+    /// password. Otherwise the result is `Error::InsecureServerUrl`.
+    pub fn from_region(r: &Region) -> Result<Environment> {
+        Ok(match r {
             Region::Us => Self::fixed("bitwarden.com"),
             Region::Eu => Self::fixed("bitwarden.eu"),
             Region::SelfHosted(base) => {
+                if !base.username().is_empty() || base.password().is_some() {
+                    return Err(Error::InsecureServerUrl);
+                }
+                match base.scheme() {
+                    "https" => {}
+                    "http" if is_loopback(base) => {}
+                    _ => return Err(Error::InsecureServerUrl),
+                }
                 let trimmed = base.path().trim_end_matches('/').to_string();
                 let with_path = |suffix: &str| {
                     let mut u = base.clone();
@@ -36,7 +49,7 @@ impl Environment {
                     web_vault: with_path(""),
                 }
             }
-        }
+        })
     }
 
     fn fixed(domain: &str) -> Environment {
@@ -51,19 +64,28 @@ impl Environment {
     }
 }
 
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn us_and_eu_urls() {
-        let us = Environment::from_region(&Region::Us);
+        let us = Environment::from_region(&Region::Us).unwrap();
         assert_eq!(
             us.identity.join("connect/token").unwrap().as_str(),
             "https://identity.bitwarden.com/connect/token"
         );
         assert_eq!(us.web_vault.as_str(), "https://vault.bitwarden.com/");
-        let eu = Environment::from_region(&Region::Eu);
+        let eu = Environment::from_region(&Region::Eu).unwrap();
         assert_eq!(
             eu.api.join("sync").unwrap().as_str(),
             "https://api.bitwarden.eu/sync"
@@ -73,7 +95,7 @@ mod tests {
     #[test]
     fn self_hosted_with_path_and_trailing_slash() {
         for base in ["https://host/vw", "https://host/vw/", "https://host/vw//"] {
-            let env = Environment::from_region(&Region::SelfHosted(base.parse().unwrap()));
+            let env = Environment::from_region(&Region::SelfHosted(base.parse().unwrap())).unwrap();
             assert_eq!(
                 env.identity.join("connect/token").unwrap().as_str(),
                 "https://host/vw/identity/connect/token"
@@ -87,8 +109,51 @@ mod tests {
     }
 
     #[test]
+    fn self_hosted_http_non_loopback_is_rejected() {
+        assert!(matches!(
+            Environment::from_region(&Region::SelfHosted(
+                "http://vault.example.com".parse().unwrap()
+            )),
+            Err(crate::Error::InsecureServerUrl)
+        ));
+    }
+
+    #[test]
+    fn self_hosted_http_loopback_is_allowed() {
+        for u in [
+            "http://127.0.0.1:8099",
+            "http://127.1.2.3:8099",
+            "http://localhost:8080",
+            "http://[::1]:8000",
+        ] {
+            assert!(
+                Environment::from_region(&Region::SelfHosted(u.parse().unwrap())).is_ok(),
+                "{u}"
+            );
+        }
+    }
+
+    #[test]
+    fn userinfo_in_url_is_rejected() {
+        for u in [
+            "https://u:p@vault.example.com",
+            "https://u@vault.example.com",
+            "http://u:p@127.0.0.1:8099",
+        ] {
+            assert!(
+                matches!(
+                    Environment::from_region(&Region::SelfHosted(u.parse().unwrap())),
+                    Err(crate::Error::InsecureServerUrl)
+                ),
+                "{u}"
+            );
+        }
+    }
+
+    #[test]
     fn self_hosted_root() {
-        let env = Environment::from_region(&Region::SelfHosted("https://host".parse().unwrap()));
+        let env =
+            Environment::from_region(&Region::SelfHosted("https://host".parse().unwrap())).unwrap();
         assert_eq!(env.api.as_str(), "https://host/api/");
         assert_eq!(env.identity.as_str(), "https://host/identity/");
         assert_eq!(env.web_vault.as_str(), "https://host/");
