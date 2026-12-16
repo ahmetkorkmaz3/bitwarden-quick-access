@@ -6,8 +6,8 @@
 #   4. the C header and module.modulemap (module quickvault_ffiFFI) in build/include/
 #   5. build/QuickVaultFFI.xcframework
 #
-# Usage: scripts/build-core.sh [debug|release]   (default: debug)
-# Xcode's $CONFIGURATION (Debug / Release) is accepted as well.
+# Usage: scripts/build-core.sh [debug|release|Debug|Release]   (default: debug)
+# The capitalized forms are Xcode's $CONFIGURATION values.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,7 +28,7 @@ case "${1:-debug}" in
     PROFILE_FLAG=(--release)
     ;;
   *)
-    echo "usage: $0 [debug|release]" >&2
+    echo "usage: $0 [debug|release|Debug|Release]" >&2
     exit 64
     ;;
 esac
@@ -39,7 +39,7 @@ INCLUDE="$BUILD/include"
 GENERATED="$ROOT/app/QuickVaultCore/Generated"
 LIB=libquickvault_ffi
 
-# 1. Both architectures. (Cargo's ${arr[@]+...} form keeps `set -u` quiet on an empty array.)
+# 1. Both architectures. (The bash form ${arr[@]+...} keeps `set -u` quiet on an empty array.)
 for target in "${TARGETS[@]}"; do
   cargo build -p quickvault-ffi --target "$target" ${PROFILE_FLAG[@]+"${PROFILE_FLAG[@]}"}
 done

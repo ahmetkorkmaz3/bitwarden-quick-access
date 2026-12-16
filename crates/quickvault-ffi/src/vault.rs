@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use quickvault_core::account::{Account, AccountManager, SystemClock, TimeoutAction};
-use quickvault_core::api::{ApiClient, Environment};
+use quickvault_core::api::{ApiClient, Environment, Region};
 use quickvault_core::crypto::{derive_master_key_async, MasterKey, SymmetricKey};
 use quickvault_core::device::{ClientId, DeviceIdentity};
 use quickvault_core::store::{load_or_create_device, AccountStore};
@@ -85,8 +85,18 @@ impl Vault {
         Ok(self.manager().add(account)?)
     }
 
-    fn gate(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        lock(&self.gates).entry(id).or_default().clone()
+    /// The server and device a resume login of the account must use (its header).
+    pub(crate) fn resume_target(&self, id: Uuid) -> Result<(Region, DeviceIdentity), VaultError> {
+        Ok(self.manager().resume_target(id)?)
+    }
+
+    /// The sync/resume gate of a listed account. An account that is not listed is
+    /// `UnknownAccount` and gets no entry; `remove_account` drops the entry.
+    fn gate(&self, id: Uuid) -> Result<Arc<tokio::sync::Mutex<()>>, VaultError> {
+        if !self.manager().accounts().iter().any(|a| a.id == id) {
+            return Err(VaultError::UnknownAccount);
+        }
+        Ok(lock(&self.gates).entry(id).or_default().clone())
     }
 
     /// The KDF of an account, without the manager's lock.
@@ -122,7 +132,7 @@ impl Vault {
     /// One sync: `sync_begin` under the lock, the network part without it, `sync_apply`
     /// under it again.
     async fn run_sync(&self, id: Uuid) -> SyncResult {
-        let gate = self.gate(id);
+        let gate = self.gate(id)?;
         let _gate = gate.lock().await;
         let (job, region) = {
             let mut m = self.manager();
@@ -219,6 +229,7 @@ impl Vault {
     pub fn remove_account(&self, account_id: String) -> Result<(), VaultError> {
         let id = account_uuid(&account_id)?;
         self.manager().remove(id)?;
+        lock(&self.gates).remove(&id);
         Ok(())
     }
 
@@ -332,16 +343,36 @@ impl Vault {
         self.manager().set_timeout(minutes);
     }
 
-    /// Takes the session of a finished login of the same user and the same device and
-    /// server (for example after `SessionExpired`). The login is used up, also on error.
+    /// Takes the session of a finished login of the same user (for example after
+    /// `SessionExpired`). Make the login with `Login::for_account`: it must use the
+    /// account's own server, device id and client id.
+    ///
+    /// These checks run before the login is used, so it stays usable when they fail: the
+    /// account is listed (`UnknownAccount`) and unlocked (`Locked`), the login matches the
+    /// account (`Other`: "protocol error: login does not match the account"), and the login
+    /// is at `LoginStep::Done` (`Other`). After them the login is used up, also when the
+    /// resume itself fails (`InvalidCredentials`, `KeyRotated`, ...). The resume waits
+    /// for a running sync of the account, and no sync of it starts meanwhile.
     pub async fn resume_session(
         &self,
         account_id: String,
         login: Arc<Login>,
     ) -> Result<(), VaultError> {
         let id = account_uuid(&account_id)?;
-        let done = login.take_done().await?;
-        let gate = self.gate(id);
+        let (region, device) = {
+            let m = self.manager();
+            let info = m
+                .accounts()
+                .into_iter()
+                .find(|a| a.id == id)
+                .ok_or(VaultError::UnknownAccount)?;
+            if !info.unlocked {
+                return Err(VaultError::Locked);
+            }
+            m.resume_target(id)?
+        };
+        let done = login.take_done_for(id, &region, &device).await?;
+        let gate = self.gate(id)?;
         let _gate = gate.lock().await;
         self.manager().resume_session_with(id, done)?;
         Ok(())
@@ -372,8 +403,14 @@ pub(crate) mod tests {
 
     /// Writes one account with a few items to the store at `root` (no server).
     pub(crate) fn seed(root: &Path, region: Region) -> Uuid {
+        seed_header(root, region).account_id
+    }
+
+    /// `seed`, and the header it wrote. Its device id is random: not the one of
+    /// `<root>/device.json`.
+    pub(crate) fn seed_header(root: &Path, region: Region) -> AccountHeader {
         let store = AccountStore::open(root.to_path_buf()).unwrap();
-        let kdf = Kdf::Pbkdf2 { iterations: 1000 };
+        let kdf = Kdf::Pbkdf2 { iterations: 5000 };
         let mk = derive_master_key(PASSWORD, EMAIL, &kdf).unwrap();
         let k = SymmetricKey::generate();
         let protected = EncString::encrypt(&k.to_bytes(), &mk.stretch());
@@ -425,7 +462,102 @@ pub(crate) mod tests {
         };
         store.save_state(h.account_id, &sealed, &k).unwrap();
         store.save_header(&h).unwrap();
-        h.account_id
+        h
+    }
+
+    /// A token answer for the seeded user: its id in the access token, its wrapped key.
+    fn token_body(h: &AccountHeader) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let claims = URL_SAFE_NO_PAD.encode(json!({ "sub": h.user_id.to_string() }).to_string());
+        json!({ "access_token": format!("h.{claims}.s"), "refresh_token": "rt-new",
+                "expires_in": 3600, "token_type": "Bearer",
+                "Key": h.protected_user_key.to_string() })
+        .to_string()
+    }
+
+    /// Reads one HTTP request (head and body).
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = sock.read(&mut chunk).await {
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).to_string();
+            if let Some(h) = text.find("\r\n\r\n") {
+                let len = text[..h]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= h + 4 + len {
+                    break;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    pub(crate) struct LoginServer {
+        /// Requests answered late (the sync's).
+        pub(crate) slow: Arc<AtomicUsize>,
+        pub(crate) requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// A server for the seeded account: prelogin and the password grant answer at once;
+    /// every other request (the sync's refresh) answers 500 after `delay`.
+    pub(crate) fn login_server(
+        listener: tokio::net::TcpListener,
+        h: &AccountHeader,
+        delay: Duration,
+    ) -> LoginServer {
+        let token = token_body(h);
+        let slow = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (slow2, requests2) = (slow.clone(), requests.clone());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let token = token.clone();
+                let slow = slow2.clone();
+                let requests = requests2.clone();
+                tokio::spawn(async move {
+                    let req = read_request(&mut sock).await;
+                    let line = req.lines().next().unwrap_or("").to_string();
+                    let (status, body) = if line.contains("prelogin") {
+                        ("200 OK", r#"{"kdf":0,"kdfIterations":5000}"#.to_string())
+                    } else if req.contains("grant_type=password") {
+                        ("200 OK", token)
+                    } else {
+                        slow.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(delay).await;
+                        ("500 Internal Server Error", "{}".to_string())
+                    };
+                    requests.lock().unwrap().push(req);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        LoginServer { slow, requests }
+    }
+
+    pub(crate) async fn bind() -> (tokio::net::TcpListener, url::Url) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        (listener, base)
+    }
+
+    pub(crate) fn mismatch() -> VaultError {
+        quickvault_core::Error::Protocol("login does not match the account").into()
     }
 
     fn github(account: Uuid) -> ItemRef {
@@ -515,6 +647,8 @@ pub(crate) mod tests {
                 Err(VaultError::UnknownAccount)
             );
         }
+        // No sync gate for an account that is not listed.
+        assert!(lock(&v.gates).is_empty());
         assert_eq!(v.lock(bad.clone()), Err(VaultError::UnknownAccount));
         let bad_item = ItemRef {
             account_id: bad.clone(),
@@ -687,5 +821,132 @@ pub(crate) mod tests {
         // A later call starts a new run.
         let _ = v.clone().sync(id.to_string()).await;
         assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::tests::*;
+    use super::*;
+    use crate::types::{LoginStep, ServerChoice};
+    use std::time::{Duration, Instant};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_with_for_account_login_after_device_file_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let (listener, base) = bind().await;
+        let h = seed_header(dir.path(), Region::SelfHosted(base.clone()));
+        let id = h.account_id.to_string();
+        // The device file is lost: the next start makes a new device id.
+        drop(Vault::new(root.clone()).unwrap());
+        std::fs::remove_file(dir.path().join("device.json")).unwrap();
+        let v = Vault::new(root).unwrap();
+        assert_ne!(v.device.id, h.device_id);
+        let server = login_server(listener, &h, Duration::from_millis(10));
+        v.unlock_password(id.clone(), PASSWORD.into())
+            .await
+            .unwrap();
+
+        // A login with the new device file does not match: refused before it is used.
+        let wrong = Login::new(
+            v.clone(),
+            ServerChoice::SelfHosted {
+                url: base.to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            v.resume_session(id.clone(), wrong.clone()).await,
+            Err(mismatch())
+        );
+        assert!(wrong.state_has_flow().await);
+
+        // The account's own login.
+        let login = Login::for_account(v.clone(), id.clone()).unwrap();
+        let step = login
+            .start_password("alice@example.test".into(), PASSWORD.into())
+            .await
+            .unwrap();
+        assert_eq!(step, LoginStep::Done);
+        // A for_account login of this account is refused for another one.
+        let other = Uuid::new_v4().to_string();
+        assert_eq!(
+            v.resume_session(other, login.clone()).await,
+            Err(VaultError::UnknownAccount)
+        );
+        // Cheap checks first: a locked account keeps the login usable.
+        v.lock(id.clone()).unwrap();
+        assert_eq!(
+            v.resume_session(id.clone(), login.clone()).await,
+            Err(VaultError::Locked)
+        );
+        assert_eq!(login.step().await, Some(LoginStep::Done));
+        v.unlock_password(id.clone(), PASSWORD.into())
+            .await
+            .unwrap();
+        v.resume_session(id.clone(), login.clone()).await.unwrap();
+        // Used up now.
+        assert_eq!(login.step().await, None);
+        // The login sent the header's device id, not the device file's.
+        let requests = server.requests.lock().unwrap().clone();
+        let grant = requests
+            .iter()
+            .find(|r| r.contains("grant_type=password"))
+            .unwrap();
+        assert!(grant.contains(&h.device_id.to_string()));
+        assert!(!grant.contains(&v.device.id.to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_waits_for_a_running_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listener, base) = bind().await;
+        let h = seed_header(dir.path(), Region::SelfHosted(base));
+        let id = h.account_id.to_string();
+        let v = Vault::new(dir.path().to_string_lossy().into_owned()).unwrap();
+        let server = login_server(listener, &h, Duration::from_millis(500));
+        v.unlock_password(id.clone(), PASSWORD.into())
+            .await
+            .unwrap();
+        let login = Login::for_account(v.clone(), id.clone()).unwrap();
+        login
+            .start_password("alice@example.test".into(), PASSWORD.into())
+            .await
+            .unwrap();
+        let sync = tokio::spawn(v.clone().sync(id.clone()));
+        let start = Instant::now();
+        while server.slow.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "no sync request");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The sync's request is held back: the resume waits until the sync is over.
+        let start = Instant::now();
+        v.resume_session(id.clone(), login).await.unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(300),
+            "resume did not wait: {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(
+            sync.await.unwrap(),
+            Err(VaultError::Server { status: 500, .. })
+        ));
+    }
+
+    #[test]
+    fn gates_exist_only_for_listed_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = seed(dir.path(), Region::Us);
+        let v = Vault::new(dir.path().to_string_lossy().into_owned()).unwrap();
+        assert!(matches!(
+            v.gate(Uuid::new_v4()),
+            Err(VaultError::UnknownAccount)
+        ));
+        assert!(lock(&v.gates).is_empty());
+        v.gate(id).unwrap();
+        assert_eq!(lock(&v.gates).len(), 1);
+        v.remove_account(id.to_string()).unwrap();
+        assert!(lock(&v.gates).is_empty());
     }
 }

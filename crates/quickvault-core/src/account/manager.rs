@@ -13,6 +13,7 @@ use super::sync_job::{SyncDone, SyncJob};
 use super::{Account, Clock, ItemCounts, SyncOutcome, TimeoutAction};
 use crate::api::environment::Region;
 use crate::crypto::{Kdf, MasterKey, SymmetricKey};
+use crate::device::DeviceIdentity;
 use crate::store::AccountStore;
 use crate::vault::decrypt::{FieldRef, ItemId, ItemSummary, RepromptGrant, RevealPurpose};
 use crate::vault::search::{Context, SearchHit, SearchIndex, UsageStats};
@@ -377,7 +378,8 @@ impl AccountManager {
     /// holds another one). The account must be unlocked (`Locked`). On success a pending
     /// log out of the account is over: the new refresh token replaced the old one on disk.
     ///
-    /// The login must have used the account's own device id and server: else it is
+    /// The login must have used the account's own device id, client id and server (see
+    /// `resume_target`): else it is
     /// `Protocol("login does not match the account")` and nothing is written. (The token
     /// belongs to the device that logged in; the account would send it with its own
     /// device id, to its own server.)
@@ -389,10 +391,11 @@ impl AccountManager {
             master_key,
             token,
             device_id,
+            client_id,
             region,
         } = done;
         let h = self.accounts[pos].header();
-        if h.device_id != device_id || h.region != region {
+        if h.device_id != device_id || h.client_id != client_id || h.region != region {
             return Err(Error::Protocol("login does not match the account"));
         }
         self.accounts[pos].resume_session_with_master_key(
@@ -404,6 +407,16 @@ impl AccountManager {
         )?;
         self.pending_log_out.remove(&account);
         Ok(())
+    }
+
+    /// The server and the device identity a login for `resume_session_with` of this
+    /// account must use: the ones of its header (not the device file, not user input).
+    pub fn resume_target(&self, id: Uuid) -> Result<(Region, DeviceIdentity)> {
+        let h = self.account(id)?.header();
+        Ok((
+            h.region.clone(),
+            DeviceIdentity::with_id(h.device_id, h.client_id),
+        ))
     }
 
     /// Locks the account, removes its items from the index, then deletes its files. If the
@@ -1213,6 +1226,7 @@ mod tests {
             kdf: kdf(),
             master_key: s.master_key(PASSWORD),
             device_id: s.header.device_id,
+            client_id: s.header.client_id,
             region: s.header.region.clone(),
             token: crate::api::identity::TokenResponse {
                 access_token: Zeroizing::new(format!("h.{claims}.s")),
@@ -1300,6 +1314,22 @@ mod tests {
         other_server.region = Region::Eu;
         let r = m.resume_session_with(a.id(), other_server);
         assert_eq!(r.unwrap_err().to_string(), mismatch.to_string());
+        let mut other_client = login_done(&a, a.header.user_id);
+        other_client.client_id = match a.header.client_id {
+            ClientId::Cli => ClientId::Desktop,
+            ClientId::Desktop => ClientId::Cli,
+        };
+        let r = m.resume_session_with(a.id(), other_client);
+        assert_eq!(r.unwrap_err().to_string(), mismatch.to_string());
+        // The login target of the account is its own server and device.
+        let (region, device) = m.resume_target(a.id()).unwrap();
+        assert_eq!(region, a.header.region);
+        assert_eq!(device.id, a.header.device_id);
+        assert_eq!(device.client_id, a.header.client_id);
+        assert!(matches!(
+            m.resume_target(Uuid::new_v4()),
+            Err(Error::UnknownAccount)
+        ));
         // Nothing was written: the old refresh token is still on disk.
         assert_ne!(disk_token(&f, &a), "rt-new");
         m.resume_session_with(a.id(), login_done(&a, a.header.user_id))

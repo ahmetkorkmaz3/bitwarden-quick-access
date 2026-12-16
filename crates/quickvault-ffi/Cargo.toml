@@ -13,7 +13,7 @@ crate-type = ["staticlib", "cdylib", "lib"]
 quickvault-core = { path = "../quickvault-core" }
 uniffi = { version = "0.33", features = ["tokio"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["rt", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["rt", "sync", "time", "macros"] }
 url = "2.5.9"
 uuid = "1.29.3"
 zeroize = "1.9.2"

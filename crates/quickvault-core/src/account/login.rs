@@ -56,8 +56,8 @@ pub enum LoginStep {
 }
 
 /// The result of a finished login: what a new account or a resumed session needs.
-/// `device_id` and `region` name the device and the server the login used: a resumed
-/// session must use the account's own ones (`AccountManager::resume_session_with`).
+/// `device_id`, `client_id` and `region` name the device and the server the login used: a
+/// resumed session must use the account's own ones (`AccountManager::resume_session_with`).
 /// `Debug` shows no field.
 pub struct LoginDone {
     pub email: String,
@@ -65,6 +65,7 @@ pub struct LoginDone {
     pub master_key: MasterKey,
     pub token: TokenResponse,
     pub device_id: uuid::Uuid,
+    pub client_id: crate::device::ClientId,
     pub region: Region,
 }
 
@@ -158,6 +159,24 @@ impl LoginFlow {
     /// the flow, so a finished flow has no step either.)
     pub fn step(&self) -> Option<&LoginStep> {
         self.step.as_ref()
+    }
+
+    /// The server this flow logs in to.
+    pub fn region(&self) -> &Region {
+        &self.region
+    }
+
+    /// The device identity this flow presents to the server.
+    pub fn device(&self) -> &DeviceIdentity {
+        &self.device
+    }
+
+    /// Stops a pending SSO (after `start_sso`, before `wait_sso` got the callback): the
+    /// callback listener is dropped, so its port is free again. The step stays as it was;
+    /// a new `start_sso` starts over. Does nothing when no SSO is pending. (A `wait_sso`
+    /// that is running owns the listener: drop that future to stop it.)
+    pub fn cancel_sso(&mut self) {
+        self.sso = None;
     }
 
     /// The port of the SSO callback listener while `wait_sso` is pending.
@@ -414,6 +433,7 @@ impl LoginFlow {
                 master_key,
                 token,
                 device_id: self.device.id,
+                client_id: self.device.client_id,
                 region: self.region,
             }),
             _ => Err(WRONG_STEP),
@@ -919,7 +939,8 @@ mod tests {
         ])
         .await;
         let mut flow = flow_at(base.clone());
-        let device_id = flow.device.id;
+        let device_id = flow.device().id;
+        assert_eq!(flow.region(), &Region::SelfHosted(base.clone()));
         let step = flow.start_password("a@b.c", z("pw")).await.unwrap();
         assert_eq!(
             step,
@@ -954,6 +975,7 @@ mod tests {
         assert_eq!(&*done.token.access_token, "a");
         // The result names the device and the server it logged in with.
         assert_eq!(done.device_id, device_id);
+        assert_eq!(done.client_id, ClientId::Cli);
         assert_eq!(done.region, Region::SelfHosted(base));
     }
 
@@ -1166,6 +1188,22 @@ mod tests {
         ));
         assert!(matches!(flow.into_done(), Err(Error::Protocol(_))));
         assert_eq!(h.await.unwrap().len(), 1 + MAX_SECOND_FACTOR_ROUNDS);
+    }
+
+    #[tokio::test]
+    async fn cancel_sso_drops_the_listener() {
+        let mut flow =
+            LoginFlow::new(Region::Us, DeviceIdentity::new_random(ClientId::Cli)).unwrap();
+        flow.start_sso("org", None).await.unwrap();
+        let port = flow.sso_port().unwrap();
+        flow.cancel_sso();
+        assert_eq!(flow.sso_port(), None);
+        // The port is free again, and there is nothing to wait for.
+        drop(std::net::TcpListener::bind(("127.0.0.1", port)).unwrap());
+        assert!(matches!(flow.wait_sso().await, Err(Error::Protocol(_))));
+        // A new SSO start works.
+        flow.start_sso("org", None).await.unwrap();
+        flow.cancel_sso();
     }
 
     #[tokio::test]
