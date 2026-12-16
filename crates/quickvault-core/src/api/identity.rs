@@ -385,23 +385,27 @@ impl ApiClient {
     ) -> Result<TokenResponse> {
         let device_type = device.device_type.to_string();
         let device_id = device.id.to_string();
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.append_pair("grant_type", "password")
-            .append_pair("username", email)
-            .append_pair("password", password_hash)
-            .append_pair("scope", "api offline_access")
-            .append_pair("client_id", device.client_id.as_str())
-            .append_pair("deviceType", &device_type)
-            .append_pair("deviceIdentifier", &device_id)
-            .append_pair("deviceName", &device.name);
-        if let Some(second) = second {
-            second.append_to(&mut form);
-        }
-        // The body holds the password hash: keep it in zeroing memory.
+        // The body holds the password hash: keep it in zeroing memory. The serializer is
+        // not `Send`, so it lives in this block only and never crosses an `.await`.
+        let body = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("grant_type", "password")
+                .append_pair("username", email)
+                .append_pair("password", password_hash)
+                .append_pair("scope", "api offline_access")
+                .append_pair("client_id", device.client_id.as_str())
+                .append_pair("deviceType", &device_type)
+                .append_pair("deviceIdentifier", &device_id)
+                .append_pair("deviceName", &device.name);
+            if let Some(second) = second {
+                second.append_to(&mut form);
+            }
+            Zeroizing::new(form.finish())
+        };
         let auth_email = URL_SAFE_NO_PAD.encode(email.as_bytes());
         self.post_token_form(
             Grant::Password,
-            Zeroizing::new(form.finish()),
+            body,
             &device_type,
             Some(("Auth-Email", &auth_email)),
         )
@@ -417,18 +421,22 @@ impl ApiClient {
     ) -> Result<TokenResponse> {
         let device_type = device.device_type.to_string();
         let device_id = device.id.to_string();
-        // The body holds the API secret: keep it in zeroing memory.
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.append_pair("grant_type", "client_credentials")
-            .append_pair("client_id", client_id)
-            .append_pair("client_secret", client_secret)
-            .append_pair("scope", "api")
-            .append_pair("deviceType", &device_type)
-            .append_pair("deviceIdentifier", &device_id)
-            .append_pair("deviceName", &device.name);
+        // The body holds the API secret: keep it in zeroing memory. The serializer (not
+        // `Send`) stays in the block.
+        let body = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("grant_type", "client_credentials")
+                .append_pair("client_id", client_id)
+                .append_pair("client_secret", client_secret)
+                .append_pair("scope", "api")
+                .append_pair("deviceType", &device_type)
+                .append_pair("deviceIdentifier", &device_id)
+                .append_pair("deviceName", &device.name);
+            Zeroizing::new(form.finish())
+        };
         self.post_token_form(
             Grant::ApiKey,
-            Zeroizing::new(form.finish()),
+            body,
             &device_type,
             None,
         )
@@ -461,22 +469,26 @@ impl ApiClient {
     ) -> Result<TokenResponse> {
         let device_type = device.device_type.to_string();
         let device_id = device.id.to_string();
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.append_pair("grant_type", "authorization_code")
-            .append_pair("code", code)
-            .append_pair("code_verifier", verifier)
-            .append_pair("redirect_uri", &super::sso::redirect_uri(redirect_port))
-            .append_pair("scope", "api offline_access")
-            .append_pair("client_id", device.client_id.as_str())
-            .append_pair("deviceType", &device_type)
-            .append_pair("deviceIdentifier", &device_id)
-            .append_pair("deviceName", &device.name);
-        if let Some(second) = second {
-            second.append_to(&mut form);
-        }
+        // The serializer (not `Send`) stays in the block.
+        let body = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("grant_type", "authorization_code")
+                .append_pair("code", code)
+                .append_pair("code_verifier", verifier)
+                .append_pair("redirect_uri", &super::sso::redirect_uri(redirect_port))
+                .append_pair("scope", "api offline_access")
+                .append_pair("client_id", device.client_id.as_str())
+                .append_pair("deviceType", &device_type)
+                .append_pair("deviceIdentifier", &device_id)
+                .append_pair("deviceName", &device.name);
+            if let Some(second) = second {
+                second.append_to(&mut form);
+            }
+            Zeroizing::new(form.finish())
+        };
         self.post_token_form(
             Grant::SsoCode,
-            Zeroizing::new(form.finish()),
+            body,
             &device_type,
             None,
         )
@@ -490,13 +502,17 @@ impl ApiClient {
         device: &DeviceIdentity,
     ) -> Result<TokenResponse> {
         let device_type = device.device_type.to_string();
-        let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.append_pair("grant_type", "refresh_token")
-            .append_pair("client_id", device.client_id.as_str())
-            .append_pair("refresh_token", refresh_token);
+        // The serializer (not `Send`) stays in the block.
+        let body = {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("grant_type", "refresh_token")
+                .append_pair("client_id", device.client_id.as_str())
+                .append_pair("refresh_token", refresh_token);
+            Zeroizing::new(form.finish())
+        };
         self.post_token_form(
             Grant::Refresh,
-            Zeroizing::new(form.finish()),
+            body,
             &device_type,
             None,
         )
