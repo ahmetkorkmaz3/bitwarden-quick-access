@@ -1,4 +1,5 @@
 import Combine
+import CoreServices
 import Foundation
 import QuickVaultCore
 
@@ -31,8 +32,10 @@ final class AppState: ObservableObject {
     @Published var syncStatus: SyncStatus = .idle
     @Published var lastError: UserFacingError?
 
-    /// Opens the search panel (Task 6).
+    /// Opens the search panel (the menu's "Open QuickVault").
     var onOpenPanel: () -> Void = {}
+    /// The global shortcut was pressed: shows or hides the panel.
+    var onHotkey: () -> Void = {}
     /// Opens the login window to add an account (Task 10).
     var onAddAccount: () -> Void = {}
     /// Opens the settings window (Task 11).
@@ -46,6 +49,61 @@ final class AppState: ObservableObject {
     }
 
     var anyUnlocked: Bool { accounts.contains(where: \.unlocked) }
+
+    // MARK: Global shortcut
+
+    /// The registered global shortcut, or `nil`.
+    private var hotKey: HotKey?
+
+    /// Registers `settings.hotkey` (at launch). A failure is kept in `hotkeyStatus`, and
+    /// the app keeps running: the menu opens the panel too.
+    @discardableResult
+    func registerHotkey() -> Bool {
+        hotKey = nil
+        do {
+            hotKey = try makeHotKey(settings.hotkey)
+            hotkeyStatus = .registered
+            return true
+        } catch {
+            hotkeyStatus = Self.status(for: error)
+            return false
+        }
+    }
+
+    /// Releases the global shortcut.
+    func unregisterHotkey() {
+        hotKey = nil
+        hotkeyStatus = .notRegistered
+    }
+
+    /// Replaces the global shortcut (the settings window). The old registration is
+    /// released first, so the new combo may reuse its key. If the new combo fails, the old
+    /// one is registered again, `settings.hotkey` keeps the old value and the error is
+    /// thrown. On success `settings.hotkey` holds the new combo; the caller saves the
+    /// settings.
+    func changeHotkey(to combo: KeyCombo) throws(HotKeyError) {
+        guard combo.isValid else { throw .invalidCombo }
+        hotKey = nil
+        do {
+            hotKey = try makeHotKey(combo)
+        } catch {
+            registerHotkey()  // Restore the old combo (or report why it failed too).
+            throw error
+        }
+        settings.hotkey = combo
+        hotkeyStatus = .registered
+    }
+
+    private func makeHotKey(_ combo: KeyCombo) throws(HotKeyError) -> HotKey {
+        try HotKey(combo: combo) { [weak self] in self?.onHotkey() }
+    }
+
+    private static func status(for error: HotKeyError) -> HotkeyStatus {
+        switch error {
+        case .invalidCombo: .failed(OSStatus(paramErr))
+        case .registrationFailed(let status): .failed(status)
+        }
+    }
 
     /// Reads the account list again (after a lock, an unlock, a timeout or a sync).
     func refreshAccounts() {

@@ -69,6 +69,23 @@
         }
       }
     },
+    "Click, then press the new shortcut." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Click, then press the new shortcut."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tıklayın, sonra yeni kısayola basın."
+          }
+        }
+      }
+    },
     "Could not connect to the server." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -222,6 +239,23 @@
         }
       }
     },
+    "QuickVault search" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QuickVault search"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QuickVault araması"
+          }
+        }
+      }
+    },
     "QuickVault, all accounts are locked" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -273,6 +307,40 @@
         }
       }
     },
+    "Recording" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recording"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kaydediliyor"
+          }
+        }
+      }
+    },
+    "Search vault" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search vault"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kasada ara"
+          }
+        }
+      }
+    },
     "Settings…" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -286,6 +354,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ayarlar…"
+          }
+        }
+      }
+    },
+    "Shortcut" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shortcut"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kısayol"
           }
         }
       }
@@ -477,6 +562,23 @@
         }
       }
     },
+    "This shortcut is not available. The old shortcut still works." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This shortcut is not available. The old shortcut still works."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu kısayol kullanılamıyor. Eski kısayol çalışmaya devam ediyor."
+          }
+        }
+      }
+    },
     "Too many attempts. Wait a moment and try again." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -494,6 +596,23 @@
         }
       }
     },
+    "Type a shortcut…" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Type a shortcut…"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bir kısayola basın…"
+          }
+        }
+      }
+    },
     "Unlocked" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -507,6 +626,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Kilit açık"
+          }
+        }
+      }
+    },
+    "Use at least one modifier key: ⌃, ⌥, ⇧ or ⌘." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use at least one modifier key: ⌃, ⌥, ⇧ or ⌘."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En az bir değiştirici tuş kullanın: ⌃, ⌥, ⇧ veya ⌘."
           }
         }
       }
