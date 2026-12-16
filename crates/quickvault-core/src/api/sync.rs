@@ -107,18 +107,53 @@ pub struct PolicyRaw {
     pub data: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Sync answer. Ciphers that fail to parse are dropped and counted in `skipped_ciphers`,
+/// so one bad entry cannot lock the user out of the whole vault.
+#[derive(Debug, Clone)]
 pub struct SyncResponse {
-    #[serde(rename = "profile", alias = "Profile")]
     pub profile: Profile,
-    #[serde(rename = "ciphers", alias = "Ciphers", default)]
     pub ciphers: Vec<CipherRaw>,
-    #[serde(rename = "folders", alias = "Folders", default)]
     pub folders: Vec<FolderRaw>,
-    #[serde(rename = "collections", alias = "Collections", default)]
     pub collections: Vec<CollectionRaw>,
-    #[serde(rename = "policies", alias = "Policies", default)]
     pub policies: Vec<PolicyRaw>,
+    pub skipped_ciphers: usize,
+}
+
+#[derive(Deserialize)]
+struct RawSync {
+    #[serde(rename = "profile", alias = "Profile")]
+    profile: Profile,
+    #[serde(rename = "ciphers", alias = "Ciphers", default)]
+    ciphers: Vec<serde_json::Value>,
+    #[serde(rename = "folders", alias = "Folders", default)]
+    folders: Vec<FolderRaw>,
+    #[serde(rename = "collections", alias = "Collections", default)]
+    collections: Vec<CollectionRaw>,
+    #[serde(rename = "policies", alias = "Policies", default)]
+    policies: Vec<PolicyRaw>,
+}
+
+impl SyncResponse {
+    /// Parses a sync body. A bad profile fails; a bad cipher is skipped.
+    /// Errors never contain vault content.
+    pub fn from_json(text: &str) -> Result<SyncResponse> {
+        let raw: RawSync =
+            serde_json::from_str(text).map_err(|_| Error::Crypto("invalid sync response"))?;
+        let total = raw.ciphers.len();
+        let ciphers: Vec<CipherRaw> = raw
+            .ciphers
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect();
+        Ok(SyncResponse {
+            skipped_ciphers: total - ciphers.len(),
+            profile: raw.profile,
+            ciphers,
+            folders: raw.folders,
+            collections: raw.collections,
+            policies: raw.policies,
+        })
+    }
 }
 
 impl ApiClient {
@@ -139,8 +174,7 @@ impl ApiClient {
         if !(200..300).contains(&status) {
             return Err(map_error(status, &text));
         }
-        // serde errors can quote input; drop them so no vault data reaches an error.
-        serde_json::from_str(&text).map_err(|_| Error::Crypto("invalid sync response"))
+        SyncResponse::from_json(&text)
     }
 }
 
@@ -188,7 +222,7 @@ mod tests {
     #[test]
     fn parses_camel_and_pascal_case_and_ignores_unknown_fields() {
         for pascal in [false, true] {
-            let s: SyncResponse = serde_json::from_str(&body(pascal)).unwrap();
+            let s: SyncResponse = SyncResponse::from_json(&body(pascal)).unwrap();
             assert_eq!(s.profile.email, "a@b.c");
             assert!(s.profile.private_key.is_none());
             assert_eq!(s.ciphers.len(), 1);
@@ -200,7 +234,26 @@ mod tests {
     #[test]
     fn bad_encstring_error_does_not_echo_value() {
         let bad = body(false).replace(&enc(), "SECRET-VALUE");
-        let e = serde_json::from_str::<SyncResponse>(&bad).unwrap_err();
+        let e = SyncResponse::from_json(&bad).unwrap_err();
         assert!(!e.to_string().contains("SECRET-VALUE"));
+    }
+
+    #[test]
+    fn malformed_cipher_is_skipped_and_counted() {
+        let good = body(false);
+        // Insert a cipher with a bad name, a non-object and a good one.
+        let bad = good.replace(
+            r#""ciphers":["#,
+            &format!(r#""ciphers":[{{"id":"{UUID}","type":1,"name":"SECRET-VALUE"}},42,"#),
+        );
+        let s = SyncResponse::from_json(&bad).unwrap();
+        assert_eq!(s.ciphers.len(), 1);
+        assert_eq!(s.skipped_ciphers, 2);
+    }
+
+    #[test]
+    fn bad_profile_still_fails_sync() {
+        let bad = body(false).replace(r#""email":"a@b.c","#, "");
+        assert!(SyncResponse::from_json(&bad).is_err());
     }
 }
