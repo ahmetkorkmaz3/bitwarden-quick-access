@@ -92,6 +92,10 @@ impl Unlocked {
         let mut summaries = Vec::with_capacity(vault.ciphers.len());
         let mut skipped = vault.skipped_ciphers;
         for (i, raw) in vault.ciphers.iter().enumerate() {
+            // An item in the trash is not usable: no summary, and `reveal` does not find it.
+            if raw.deleted {
+                continue;
+            }
             // One bad item (or an item of an org whose key failed) never blocks the rest.
             match decrypt::summarize(raw, &keys, account) {
                 Ok(s) => {
@@ -1006,6 +1010,43 @@ mod tests {
             a.reveal(other, FieldRef::Username, RevealPurpose::Copy, None),
             Err(Error::UnknownItem)
         ));
+    }
+
+    #[tokio::test]
+    async fn trashed_items_are_not_listed_or_revealed() {
+        const TRASHED: Uuid = Uuid::from_u128(0xd1);
+        let f = fixture();
+        let a = seeded(&f, Region::Us);
+        let mut ciphers = base_ciphers(&f.user_key);
+        ciphers.push(login(
+            &f.user_key,
+            TRASHED,
+            "Trashed",
+            json!({ "deletedDate": "2026-02-01T00:00:00Z" }),
+        ));
+        let sync = sync_json(&f.protected, ciphers, json!([]));
+        f.store
+            .save_vault(a.id(), &sync, &f.user_key)
+            .unwrap();
+        let mut a = a;
+        a.unlock_with_password(&f.store, Zeroizing::new(PASSWORD.into()))
+            .await
+            .unwrap();
+        let names: Vec<_> = a
+            .summaries()
+            .unwrap()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert_eq!(names, ["Plain", "Reprompt", "Hidden"]);
+        let id = item(&a, TRASHED);
+        for field in [FieldRef::Username, FieldRef::Password] {
+            assert!(matches!(
+                a.reveal(id, field, RevealPurpose::Copy, None),
+                Err(Error::UnknownItem)
+            ));
+        }
+        assert!(matches!(a.totp(id, None, 59), Err(Error::UnknownItem)));
     }
 
     #[tokio::test]

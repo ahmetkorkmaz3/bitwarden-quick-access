@@ -362,16 +362,16 @@ fn login_item(name: &str, key: &SymmetricKey, token: &str) -> serde_json::Value 
     })
 }
 
-/// Creates a login item. With `org`, the item goes into the org's collection and is
-/// encrypted with the org key (the way the web client does it).
+/// Creates a login item and returns its id. With `org`, the item goes into the org's
+/// collection and is encrypted with the org key (the way the web client does it).
 pub async fn create_cipher(
     base: &Url,
     token: &str,
     user_key: &SymmetricKey,
     name: &str,
     org: Option<&TestOrg>,
-) {
-    match org {
+) -> String {
+    let created = match org {
         None => {
             post_ok(
                 base,
@@ -379,7 +379,7 @@ pub async fn create_cipher(
                 "api/ciphers",
                 login_item(name, user_key, token),
             )
-            .await;
+            .await
         }
         Some(org) => {
             let mut cipher = login_item(name, &org.key, token);
@@ -390,9 +390,29 @@ pub async fn create_cipher(
                 "api/ciphers/create",
                 serde_json::json!({ "cipher": cipher, "collectionIds": [org.collection_id] }),
             )
-            .await;
+            .await
         }
-    }
+    };
+    created["id"]
+        .as_str()
+        .or_else(|| created["Id"].as_str())
+        .expect("cipher id")
+        .to_string()
+}
+
+/// Moves an item to the trash (soft delete). Vaultwarden 1.37.5:
+/// `PUT /api/ciphers/<cipher_id>/delete` (`delete_cipher_put` in `src/api/core/ciphers.rs`,
+/// `CipherDeleteOptions::SoftSingle`). Test use only.
+pub async fn trash_cipher(base: &Url, token: &str, cipher_id: &str) {
+    let path = format!("api/ciphers/{cipher_id}/delete");
+    let resp = reqwest::Client::new()
+        .put(base.join(&path).unwrap())
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    assert!(status.is_success(), "{path} failed with {status}");
 }
 
 /// Creates a personal item whose fields are encrypted with a random item key. The item key

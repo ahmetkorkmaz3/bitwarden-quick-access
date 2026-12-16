@@ -178,20 +178,65 @@ pub struct CipherRaw {
     pub ssh_key: Option<serde_json::Value>,
     #[serde(rename = "fields", alias = "Fields", default)]
     pub fields: Option<serde_json::Value>,
-    #[serde(rename = "reprompt", alias = "Reprompt", default)]
+    /// 0 (no reprompt) when absent or null, 1 for any other value than 0. An odd value
+    /// fails closed: the item asks for the master password.
+    #[serde(
+        rename = "reprompt",
+        alias = "Reprompt",
+        default,
+        deserialize_with = "lenient_reprompt"
+    )]
     pub reprompt: u8,
+    /// `true` when absent or null, `false` for any value that is not a boolean (fails
+    /// closed: the password is not shown).
     #[serde(
         rename = "viewPassword",
         alias = "ViewPassword",
-        default = "default_true"
+        default = "default_true",
+        deserialize_with = "lenient_view_password"
     )]
     pub view_password: bool,
     #[serde(rename = "revisionDate", alias = "RevisionDate", default)]
     pub revision_date: String,
+    /// In the trash: the server sent a `deletedDate` that is not null (any value).
+    #[serde(
+        rename = "deletedDate",
+        alias = "DeletedDate",
+        default,
+        deserialize_with = "present_not_null"
+    )]
+    pub deleted: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Null or absent is 0. The integer 0 is 0. Any other value is 1.
+fn lenient_reprompt<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u8, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        None => 0,
+        Some(v) if v.as_u64() == Some(0) => 0,
+        Some(_) => 1,
+    })
+}
+
+/// Null or absent is `true`. A boolean is itself. Any other value is `false`.
+fn lenient_view_password<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<bool, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        None => true,
+        Some(v) => v.as_bool().unwrap_or(false),
+    })
+}
+
+/// `true` for any value that is not null.
+fn present_not_null<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.is_some())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -642,6 +687,82 @@ mod tests {
             assert_eq!(s.skipped_ciphers, 0, "{fav}");
             assert_eq!(s.ciphers[0].favorite, want, "{fav}");
         }
+    }
+
+    fn one_cipher(extra: serde_json::Value) -> Result<SyncResponse> {
+        let mut c = serde_json::json!({ "id": UUID, "type": 1, "name": enc() });
+        for (k, v) in extra.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        let s = serde_json::json!({
+            "profile": { "id": UUID, "email": "a@b.c", "key": enc() },
+            "ciphers": [c],
+        });
+        SyncResponse::from_json(&s.to_string())
+    }
+
+    #[test]
+    fn odd_reprompt_value_keeps_cipher_and_fails_closed() {
+        let absent = one_cipher(serde_json::json!({})).unwrap();
+        assert_eq!(absent.ciphers[0].reprompt, 0);
+        let cases = [
+            (serde_json::Value::Null, 0),
+            (serde_json::json!(0), 0),
+            (serde_json::json!(1), 1),
+            (serde_json::json!(2), 1),
+            (serde_json::json!(300), 1),
+            (serde_json::json!(-1), 1),
+            (serde_json::json!(0.5), 1),
+            (serde_json::json!("0"), 1),
+            (serde_json::json!("yes"), 1),
+            (serde_json::json!(true), 1),
+            (serde_json::json!({}), 1),
+            (serde_json::json!([]), 1),
+        ];
+        for (v, want) in cases {
+            let s = one_cipher(serde_json::json!({ "reprompt": v })).unwrap();
+            assert_eq!(s.skipped_ciphers, 0, "{v}");
+            assert_eq!(s.ciphers[0].reprompt, want, "{v}");
+        }
+    }
+
+    #[test]
+    fn odd_view_password_value_keeps_cipher_and_fails_closed() {
+        let absent = one_cipher(serde_json::json!({})).unwrap();
+        assert!(absent.ciphers[0].view_password);
+        let cases = [
+            (serde_json::Value::Null, true),
+            (serde_json::json!(true), true),
+            (serde_json::json!(false), false),
+            (serde_json::json!(1), false),
+            (serde_json::json!("true"), false),
+            (serde_json::json!({}), false),
+        ];
+        for (v, want) in cases {
+            let s = one_cipher(serde_json::json!({ "viewPassword": v })).unwrap();
+            assert_eq!(s.skipped_ciphers, 0, "{v}");
+            assert_eq!(s.ciphers[0].view_password, want, "{v}");
+        }
+    }
+
+    #[test]
+    fn deleted_date_marks_cipher_as_trashed() {
+        let absent = one_cipher(serde_json::json!({})).unwrap();
+        assert!(!absent.ciphers[0].deleted);
+        let cases = [
+            (serde_json::Value::Null, false),
+            (serde_json::json!("2026-01-01T00:00:00Z"), true),
+            (serde_json::json!("not a date"), true),
+            (serde_json::json!(0), true),
+            (serde_json::json!({}), true),
+        ];
+        for (v, want) in cases {
+            let s = one_cipher(serde_json::json!({ "deletedDate": v })).unwrap();
+            assert_eq!(s.skipped_ciphers, 0, "{v}");
+            assert_eq!(s.ciphers[0].deleted, want, "{v}");
+        }
+        let s = one_cipher(serde_json::json!({ "DeletedDate": "2026-01-01T00:00:00Z" })).unwrap();
+        assert!(s.ciphers[0].deleted);
     }
 
     #[test]

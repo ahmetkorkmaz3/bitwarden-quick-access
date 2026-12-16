@@ -7,6 +7,7 @@ use quickvault_core::api::{ApiClient, Environment, Region};
 use quickvault_core::crypto::{derive_master_key, Kdf};
 use quickvault_core::device::{ClientId, DeviceIdentity};
 use quickvault_core::store::AccountStore;
+use quickvault_core::vault::decrypt::{FieldRef, RevealPurpose};
 use quickvault_core::Error;
 use url::Url;
 use zeroize::Zeroizing;
@@ -138,6 +139,48 @@ async fn sync_picks_up_new_item() {
     assert_eq!(names(&a), ["First item", "Second item"]);
     // After an offline unlock the next sync gets a token with the stored refresh token.
     assert!(!a.sync(&store, &api).await.unwrap().changed);
+}
+
+#[tokio::test]
+async fn sync_drops_trashed_item() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let (_dir, store, user, mut a) = setup(&base).await;
+    let api = client(&base);
+    let second = common::create_cipher(
+        &base,
+        &user.access_token,
+        &user.user_key,
+        "Second item",
+        None,
+    )
+    .await;
+    a.sync(&store, &api).await.unwrap();
+    assert_eq!(names(&a), ["First item", "Second item"]);
+    let id = a
+        .summaries()
+        .unwrap()
+        .iter()
+        .find(|s| s.name == "Second item")
+        .unwrap()
+        .id;
+
+    common::trash_cipher(&base, &user.access_token, &second).await;
+    let out = a.sync(&store, &api).await.unwrap();
+    assert!(out.changed);
+    assert_eq!((out.items, out.skipped), (1, 0));
+    assert_eq!(names(&a), ["First item"]);
+    assert!(matches!(
+        a.reveal(id, FieldRef::Password, RevealPurpose::Copy, None),
+        Err(Error::UnknownItem)
+    ));
+    // The cache keeps the trashed item out after an offline unlock too.
+    a.lock();
+    a.unlock_with_password(&store, Zeroizing::new(user.password.clone()))
+        .await
+        .unwrap();
+    assert_eq!(names(&a), ["First item"]);
 }
 
 #[tokio::test]
