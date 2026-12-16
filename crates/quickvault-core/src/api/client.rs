@@ -6,6 +6,18 @@ use super::environment::Environment;
 use super::identity::TwoFactorChallenge;
 use crate::Error;
 
+/// Value of the `Bitwarden-Client-Version` header sent on every request.
+///
+/// Bitwarden's identity server refuses a login without this header
+/// ("No client version header found", `ClientVersionValidator.cs` in bitwarden/server at
+/// 1115778c). For accounts with v2 encryption it also requires at least 2026.10.1
+/// (`MinimumClientVersionForV2Encryption`, `src/Core/KeyManagement/Constants.cs`).
+/// The value matches the official CLI release `cli-v2026.11.2`. Keep it at or above the
+/// server minimum when Bitwarden raises it.
+///
+/// Do NOT add `Bitwarden-Client-Name` next to it: see the comment in `post_token_form`.
+pub const CLIENT_VERSION: &str = "2026.11.2";
+
 /// HTTP client for one Bitwarden server. Talks only to the URLs in `env`.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -15,8 +27,14 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn new(env: Environment) -> ApiClient {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "Bitwarden-Client-Version",
+            reqwest::header::HeaderValue::from_static(CLIENT_VERSION),
+        );
         let http = reqwest::Client::builder()
             .user_agent(concat!("QuickVault/", env!("CARGO_PKG_VERSION")))
+            .default_headers(headers)
             .timeout(Duration::from_secs(30))
             // Credential POSTs must never follow a redirect to another host.
             .redirect(reqwest::redirect::Policy::none())

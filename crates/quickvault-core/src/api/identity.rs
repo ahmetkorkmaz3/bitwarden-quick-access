@@ -883,6 +883,14 @@ mod tests {
         );
         assert!(!header_of(&req, "auth-email").unwrap().contains('='));
         assert_eq!(header_of(&req, "device-type").as_deref(), Some("7"));
+        assert_eq!(
+            header_of(&req, "bitwarden-client-version").as_deref(),
+            Some(crate::api::client::CLIENT_VERSION)
+        );
+        assert!(
+            header_of(&req, "bitwarden-client-name").is_none(),
+            "Bitwarden-Client-Name must never be sent (Duo client=web)"
+        );
         let f = form_of(&req);
         assert_eq!(get(&f, "grant_type"), Some("password"));
         assert_eq!(get(&f, "username"), Some("User+x@Example.test"));
@@ -1058,6 +1066,10 @@ mod tests {
             .unwrap();
         let req = h.await.unwrap();
         assert!(req.starts_with("POST /api/two-factor/send-email-login "));
+        assert_eq!(
+            header_of(&req, "bitwarden-client-version").as_deref(),
+            Some(crate::api::client::CLIENT_VERSION)
+        );
         assert!(header_of(&req, "content-type")
             .unwrap()
             .starts_with("application/json"));
