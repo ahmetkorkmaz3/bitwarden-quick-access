@@ -13,3 +13,10 @@ rand = "0.10.5"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 zeroize = { version = "1.9.2", features = ["derive"] }
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+hkdf = "0.13.0"
+pbkdf2 = { version = "0.13.0", features = ["hmac"] }
+tokio = { version = "1.54.2", features = ["rt"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["rt", "macros", "time"] }
