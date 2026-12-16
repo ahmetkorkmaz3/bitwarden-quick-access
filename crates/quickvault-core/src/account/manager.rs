@@ -139,7 +139,7 @@ impl AccountManager {
         if let Ok(items) = account.summaries() {
             // Index first: nothing is half-added if this panics or later steps change.
             self.index.replace_account(id, items.iter().cloned());
-            self.last_activity.insert(id, self.clock.now_unix());
+            self.last_activity.entry(id).or_insert(self.clock.now_unix());
         }
         self.accounts.push(account);
         self.accounts.sort_by_key(sort_key);
@@ -160,11 +160,16 @@ impl AccountManager {
 
     pub fn account_mut(&mut self, id: Uuid) -> Result<&mut Account> {
         let pos = self.position(id)?;
+        if !self.accounts[pos].is_unlocked() {
+            // Locked outside the manager: a later unlock must start a fresh idle timer.
+            self.last_activity.remove(&id);
+        }
         Ok(&mut self.accounts[pos])
     }
 
     /// Puts the items of an unlocked account into the search index and starts its idle
-    /// timer. Call it after an unlock and after a sync. A locked account is `Locked` and
+    /// timer if it is not running. Call it after an unlock and after a sync; a sync does
+    /// not restart the timer (only `touch` does). A locked account is `Locked` and
     /// has no items in the index afterwards.
     pub fn refresh_index(&mut self, id: Uuid) -> Result<()> {
         let pos = self.position(id)?;
@@ -177,7 +182,11 @@ impl AccountManager {
                 return Err(e);
             }
         }
-        self.last_activity.insert(id, self.clock.now_unix());
+        // A sync is not user activity: only start the timer if it is not running. A lock
+        // removes the entry, so the first refresh after an unlock starts a fresh timer.
+        self.last_activity
+            .entry(id)
+            .or_insert(self.clock.now_unix());
         Ok(())
     }
 
@@ -645,6 +654,33 @@ mod tests {
         assert!(m.search("github", None, 10).is_empty());
         // A locked account is not ticked again.
         f.advance(10_000);
+        assert!(m.tick().is_empty());
+    }
+
+    #[test]
+    fn refresh_index_after_sync_does_not_restart_idle_timer() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        let store = f.store();
+        unlock(&mut m, &store, &a);
+        f.advance(10 * 60);
+        // A background sync refreshes the index; that is not user activity.
+        m.refresh_index(a.header.account_id).unwrap();
+        f.advance(6 * 60);
+        assert_eq!(m.tick(), vec![a.header.account_id]);
+    }
+
+    #[test]
+    fn unlock_after_out_of_band_lock_starts_a_fresh_timer() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        let store = f.store();
+        unlock(&mut m, &store, &a);
+        f.advance(14 * 60);
+        // Locked behind the manager's back, then unlocked again before a tick.
+        m.account_mut(a.header.account_id).unwrap().lock();
+        unlock(&mut m, &store, &a);
+        f.advance(2 * 60);
         assert!(m.tick().is_empty());
     }
 
