@@ -5,16 +5,14 @@ use std::time::Duration;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::policy::max_vault_timeout;
-use super::sync_job::{Fetched, SyncDone, SyncJob};
+use super::policy::{max_vault_timeout, timeout_action, TimeoutAction};
+use super::sync_job::{Fetched, HeaderUnlock, SyncDone, SyncJob};
 use super::{Clock, SystemClock};
 use crate::api::environment::Region;
 use crate::api::identity::TokenResponse;
 use crate::api::sync::SyncResponse;
 use crate::api::ApiClient;
-use crate::crypto::{
-    decrypt_private_key, derive_master_key_async, EncString, Kdf, MasterKey, SymmetricKey,
-};
+use crate::crypto::{derive_master_key_async, Kdf, MasterKey, SymmetricKey};
 use crate::device::DeviceIdentity;
 use crate::session::KeyChain;
 use crate::store::{AccountHeader, AccountStore, SealedState};
@@ -180,24 +178,24 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// The KDF and protected user key the header should hold after a sync, or `None` to keep
-/// the ones it has. `userDecryption.masterPasswordUnlock` wins (it carries the KDF too);
-/// older servers only send the key in the profile, with the KDF unchanged. When the salt
-/// is not the header email (the email changed on the server) the data is not used: the
-/// header has no separate salt, so the old unlock data stays.
-fn unlock_data(vault: &SyncResponse, email: &str, kdf: &Kdf) -> Option<(Kdf, EncString)> {
-    let norm = |s: &str| s.trim().to_lowercase();
-    match &vault.master_password_unlock {
-        Some(m) if norm(&m.salt) == norm(email) => {
-            Some((m.kdf.clone(), m.protected_user_key.clone()))
-        }
-        Some(_) => None,
-        None => vault
-            .profile
-            .protected_user_key()
-            .ok()
-            .map(|k| (kdf.clone(), k.clone())),
+/// The user id (`sub` claim) of an access token. The token is a JWT; its signature is
+/// not checked (the token comes from the server over TLS). Anything that is not a JWT with
+/// a UUID `sub` is `Protocol`. The token and its payload are not kept.
+fn token_user_id(access_token: &str) -> Result<Uuid> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    const BAD: Error = Error::Protocol("access token is not a valid JWT");
+    let payload = access_token.split('.').nth(1).ok_or(BAD)?;
+    let bytes = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(payload.trim_end_matches('='))
+            .map_err(|_| BAD)?,
+    );
+    #[derive(serde::Deserialize)]
+    struct Claims {
+        sub: String,
     }
+    let claims: Claims = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
+    Uuid::parse_str(&claims.sub).map_err(|_| BAD)
 }
 
 impl Account {
@@ -272,11 +270,12 @@ impl Account {
             protected_user_key,
             client_id: device.client_id,
             device_id: device.id,
-            last_sync_revision: Some(revision),
+            legacy_sync_revision: None,
         };
         let sealed = SealedState {
             refresh_token: token.refresh_token.clone(),
             usage: UsageStats::new(),
+            last_sync_revision: Some(revision),
         };
         store.save_vault(header.account_id, &raw, &user_key)?;
         store.save_state(header.account_id, &sealed, &user_key)?;
@@ -311,12 +310,16 @@ impl Account {
     }
 
     /// Unlock with a master key derived outside (the manager runs the KDF without its
-    /// lock). A wrong key is `InvalidCredentials`.
+    /// lock). A wrong key is `InvalidCredentials`. An account that is already unlocked
+    /// only checks the key (see `open`).
     pub(crate) fn unlock_with_master_key(
         &mut self,
         store: &AccountStore,
         master_key: &MasterKey,
     ) -> Result<()> {
+        if self.is_unlocked() {
+            return self.verify_master_key(master_key).map(drop);
+        }
         let user_key = master_key
             .decrypt_user_key(&self.header.protected_user_key)
             .map_err(wrong_key)?;
@@ -324,14 +327,27 @@ impl Account {
     }
 
     /// Unlock with the user key itself (the Touch ID path). A wrong key fails the MAC of
-    /// the sealed files and is `InvalidCredentials`.
+    /// the sealed files and is `InvalidCredentials`. An account that is already unlocked
+    /// only checks the key (see `open`).
     pub fn unlock_with_user_key(&mut self, store: &AccountStore, key: SymmetricKey) -> Result<()> {
+        if self.is_unlocked() {
+            return self.verify_user_key(&key).map(drop);
+        }
         self.open(store, key)
     }
 
+    /// Reads the sealed state and the vault. Only for a locked account: on an unlocked one
+    /// it would replace a sealed state that is not on disk yet (a rotated refresh token)
+    /// with the older one on disk. The unlock calls check the key against the one in
+    /// memory instead, and change nothing.
+    ///
+    /// A header of an older build still holds the sync revision: it moves into the sealed
+    /// state here, and the header is written again without it (best effort; a failed write
+    /// is retried by `flush` and the next unlock).
     fn open(&mut self, store: &AccountStore, user_key: SymmetricKey) -> Result<()> {
+        debug_assert!(self.unlocked.is_none());
         let id = self.header.account_id;
-        let sealed = store.load_state(id, &user_key).map_err(wrong_key)?;
+        let mut sealed = store.load_state(id, &user_key).map_err(wrong_key)?;
         // The state file proved the key: a failure here is corruption, not a wrong key.
         let raw = store.load_vault(id, &user_key).map_err(corrupt)?;
         let vault = SyncResponse::from_json(&raw)?;
@@ -340,7 +356,22 @@ impl Account {
             return Err(Error::Storage("vault belongs to another user"));
         }
         let keys = KeyChain::build(user_key, &vault.profile)?;
-        self.unlocked = Some(Unlocked::new(keys, vault, id, sealed, None));
+        let legacy = self.header.legacy_sync_revision;
+        if legacy.is_some() && sealed.last_sync_revision.is_none() {
+            sealed.last_sync_revision = legacy;
+        }
+        let mut unlocked = Unlocked::new(keys, vault, id, sealed, None);
+        if legacy.is_some() {
+            unlocked.sealed_dirty = true;
+        }
+        self.unlocked = Some(unlocked);
+        if legacy.is_some() && self.flush(store).is_ok() {
+            let mut header = self.header.clone();
+            header.legacy_sync_revision = None;
+            if store.save_header(&header).is_ok() {
+                self.header = header;
+            }
+        }
         Ok(())
     }
 
@@ -365,9 +396,12 @@ impl Account {
     /// access token is kept. On any error the header is unchanged. The account must be
     /// unlocked.
     ///
-    /// A password that does not open the token's key is `InvalidCredentials`. A key that
-    /// opens but holds another user key is `KeyRotated`: the user key was rotated on the
-    /// server, and only a new account (remove, then add) can follow it.
+    /// A token of another user (its `sub` claim is not the account's user id) is
+    /// `InvalidCredentials`; a token that is not a JWT with a `sub` is `Protocol`. Both are
+    /// checked first, before the KDF and before anything is written. A password that does
+    /// not open the token's key is `InvalidCredentials`. A key that opens but holds another
+    /// user key is `KeyRotated`: the user key was rotated on the server, and only a new
+    /// account (remove, then add) can follow it.
     pub async fn resume_session(
         &mut self,
         store: &AccountStore,
@@ -377,6 +411,9 @@ impl Account {
         token: TokenResponse,
     ) -> Result<()> {
         self.state()?;
+        if token_user_id(&token.access_token)? != self.header.user_id {
+            return Err(Error::InvalidCredentials);
+        }
         let email = normalize_email(email);
         let protected = token.key.clone().ok_or(Error::NoMasterPasswordKey)?;
         let master_key = derive_master_key_async(password, email.clone(), kdf.clone()).await?;
@@ -418,12 +455,18 @@ impl Account {
         self.flush(store)?;
         let device = self.device();
         let state = self.state()?;
+        let unlock = HeaderUnlock {
+            email: self.header.email.clone(),
+            kdf: self.header.kdf.clone(),
+            protected_user_key: self.header.protected_user_key.clone(),
+        };
         Ok(SyncJob::new(
             self.header.account_id,
             epoch,
             device,
-            self.header.last_sync_revision,
+            state.sealed.last_sync_revision,
             self.header.user_id,
+            unlock,
             state.access_token.clone(),
             state.sealed.refresh_token.clone(),
             state.keys.user_key().clone(),
@@ -463,59 +506,55 @@ impl Account {
         Ok(())
     }
 
-    /// Applies the vault of a finished job: the run's error, or the new vault, header and
-    /// summaries. Any failure keeps the vault open with the old data. Call
-    /// `apply_sync_tokens` first.
+    /// Applies the vault of a finished job: the run's error, or the new vault, revision,
+    /// header and summaries. Any failure keeps the vault open with the old data (a vault
+    /// file written before a later failure is the newer one; it holds the same user key).
+    /// A user key rotated on the server is `KeyRotated` from the job, and nothing is
+    /// written. Call `apply_sync_tokens` first.
     pub(crate) fn apply_sync_vault(
         &mut self,
         store: &AccountStore,
         done: SyncDone,
     ) -> Result<SyncOutcome> {
         self.state()?;
-        let (revision, raw, vault) = match done.result? {
+        let (revision, raw, vault, unlock) = match done.result? {
             Fetched::Unchanged => return Ok(self.state()?.outcome(false)),
             Fetched::Changed {
                 revision,
                 raw,
                 vault,
-            } => (revision, raw, *vault),
+                unlock,
+            } => (revision, raw, *vault, unlock),
         };
 
         let id = self.header.account_id;
         let state = self.state_mut()?;
         let user_key = state.keys.user_key().clone();
-        // A private key that the user key cannot open means the user key was rotated on
-        // the server. The cache would then be sealed with a dead key: keep the old data and
-        // report `KeyRotated` (the account must be added again).
-        if let Some(p) = &vault.profile.private_key {
-            if decrypt_private_key(p, &user_key).is_err() {
-                return Err(Error::KeyRotated);
-            }
-        }
         store.save_vault(id, &raw, &user_key)?;
         drop(raw);
+        // The revision goes with the vault, in the sealed state (with the refresh token in
+        // memory, so this also writes a token that is not on disk yet).
+        let mut sealed = state.sealed.clone();
+        sealed.last_sync_revision = Some(revision);
+        store.save_state(id, &sealed, &user_key)?;
 
-        let mut header = self.header.clone();
-        header.last_sync_revision = Some(revision);
-        // A new protected user key means the master password (or the KDF) changed on the
-        // server. The user key stays the same, so the header takes the new wrap and the
-        // new password unlocks offline from now on.
-        if let Some((kdf, key)) = unlock_data(&vault, &header.email, &header.kdf) {
+        // The job proved the user key and took the new wrap (a password or KDF change on
+        // the server): the new password unlocks offline from now on.
+        if let Some((kdf, key)) = unlock {
+            let mut header = self.header.clone();
             header.kdf = kdf;
             header.protected_user_key = key;
-        }
-        if header != self.header {
-            store.save_header(&header)?;
-            self.header = header;
+            if header != self.header {
+                store.save_header(&header)?;
+                self.header = header;
+            }
         }
 
         let keys = KeyChain::build(user_key, &vault.profile)?;
         let state = self.state_mut()?;
-        let sealed = state.sealed.clone();
-        let sealed_dirty = state.sealed_dirty;
         let token = state.access_token.take();
-        let mut next = Unlocked::new(keys, vault, id, sealed, token);
-        next.sealed_dirty = sealed_dirty;
+        // `sealed` is on disk now: the new state is clean.
+        let next = Unlocked::new(keys, vault, id, sealed, token);
         let outcome = next.outcome(true);
         self.unlocked = Some(next);
         Ok(outcome)
@@ -679,6 +718,40 @@ impl Account {
             .as_ref()
             .and_then(|s| max_vault_timeout(&s.vault.policies))
     }
+
+    /// What the organization policies ask for when the lock timeout runs out. `None` when
+    /// locked or when no policy applies (then the account locks).
+    pub fn policy_timeout_action(&self) -> Option<TimeoutAction> {
+        self.unlocked
+            .as_ref()
+            .and_then(|s| timeout_action(&s.vault.policies))
+    }
+
+    /// `TimeoutAction::LogOut`: forgets the session, then locks. The refresh token in the
+    /// sealed state on disk is replaced by an empty one (the vault cache, the usage counts
+    /// and the revision stay), so the vault still unlocks offline and the next sync is
+    /// `SessionExpired` without a request. The account stays listed. Locks also when the
+    /// write fails; the error is returned. A locked account is a no-op.
+    pub(crate) fn log_out(&mut self, store: &AccountStore) -> Result<()> {
+        let id = self.header.account_id;
+        let Some(state) = self.unlocked.as_mut() else {
+            return Ok(());
+        };
+        state.access_token = None;
+        state.sealed.refresh_token = Zeroizing::new(String::new());
+        state.sealed_dirty = true;
+        let r = store.save_state(id, &state.sealed, state.keys.user_key());
+        self.lock();
+        r
+    }
+
+    /// The sync revision in the sealed state (tests).
+    #[cfg(test)]
+    pub(crate) fn sync_revision(&self) -> Option<i64> {
+        self.unlocked
+            .as_ref()
+            .and_then(|s| s.sealed.last_sync_revision)
+    }
 }
 
 #[cfg(test)]
@@ -788,7 +861,7 @@ mod tests {
             protected_user_key: f.protected.clone(),
             client_id: ClientId::Cli,
             device_id: Uuid::new_v4(),
-            last_sync_revision: Some(100),
+            legacy_sync_revision: None,
         }
     }
 
@@ -802,6 +875,7 @@ mod tests {
         let sealed = SealedState {
             refresh_token: Zeroizing::new("rt-old".to_string()),
             usage: UsageStats::new(),
+            last_sync_revision: Some(100),
         };
         f.store
             .save_state(h.account_id, &sealed, &f.user_key)
@@ -1112,7 +1186,7 @@ mod tests {
         assert_eq!(a.header().user_id, USER_ID);
         assert_eq!(a.header().device_id, device.id);
         assert_eq!(a.header().client_id, ClientId::Desktop);
-        assert_eq!(a.header().last_sync_revision, Some(100));
+        assert_eq!(a.sync_revision(), Some(100));
         assert_eq!(a.summaries().unwrap().len(), 3);
         assert_eq!(a.policy_max_timeout(), Some(Duration::from_secs(20 * 60)));
         // The files are on disk: the account unlocks offline from the store alone.
@@ -1121,6 +1195,7 @@ mod tests {
         assert_eq!(&listed[0], a.header());
         let state = f.store.load_state(a.id(), &f.user_key).unwrap();
         assert_eq!(&*state.refresh_token, "rt-1");
+        assert_eq!(state.last_sync_revision, Some(100));
         let mut again = Account::locked(listed[0].clone());
         again
             .unlock_with_password(&f.store, Zeroizing::new(PASSWORD.into()))
@@ -1199,10 +1274,10 @@ mod tests {
                 failed_orgs: 0
             }
         );
-        assert_eq!(a.header().last_sync_revision, Some(200));
-        assert_eq!(f.store.list().unwrap()[0].last_sync_revision, Some(200));
+        assert_eq!(a.sync_revision(), Some(200));
         let state = f.store.load_state(a.id(), &f.user_key).unwrap();
         assert_eq!(&*state.refresh_token, "rt-2");
+        assert_eq!(state.last_sync_revision, Some(200));
         // The new vault is what unlocks next time.
         a.lock();
         a.unlock_with_user_key(&f.store, f.user_key.clone())
@@ -1262,7 +1337,7 @@ mod tests {
         assert!(matches!(e, Error::Network(_)), "{e:?}");
         assert!(a.is_unlocked());
         assert_eq!(a.summaries().unwrap().len(), 3);
-        assert_eq!(a.header().last_sync_revision, Some(100));
+        assert_eq!(a.sync_revision(), Some(100));
 
         // A bad sync body keeps the old data as well.
         let (client, base, handle) = serve(vec![
@@ -1278,28 +1353,41 @@ mod tests {
         ));
         handle.await.unwrap();
         assert_eq!(a.summaries().unwrap().len(), 3);
-        assert_eq!(a.header().last_sync_revision, Some(100));
+        assert_eq!(a.sync_revision(), Some(100));
     }
 
+    const PRELOGIN: &str = "POST /identity/accounts/prelogin HTTP/1.1";
+
+    fn prelogin_json(iterations: u32) -> String {
+        json!({ "kdf": 0, "kdfIterations": iterations }).to_string()
+    }
+
+    /// Older servers send the new protected key in the profile only, without the KDF. The
+    /// KDF is then read with a prelogin, so the header never pairs the new key with an
+    /// old KDF.
     #[tokio::test]
-    async fn new_protected_key_from_server_updates_header() {
+    async fn profile_only_fallback_reads_kdf_by_prelogin() {
         let f = fixture();
-        // The password changed on the server: same user key, new wrap.
+        // The password and the KDF changed on the server: same user key, new wrap.
         let new_pw = "battery staple";
-        let new_mk = derive_master_key(new_pw, EMAIL, &kdf()).unwrap();
+        let new_kdf = Kdf::Pbkdf2 { iterations: 5000 };
+        let new_mk = derive_master_key(new_pw, EMAIL, &new_kdf).unwrap();
         let new_protected = EncString::encrypt(&f.user_key.to_bytes(), &new_mk.stretch());
         let sync = sync_json(&new_protected, base_ciphers(&f.user_key), json!([]));
         let (client, base, handle) = serve(vec![
             ("200 OK", token_json("at", "rt")),
             ("200 OK", "300".into()),
-            ("200 OK", sync),
+            ("200 OK", sync.clone()),
+            ("200 OK", prelogin_json(5000)),
         ])
         .await;
         let mut a = unlocked(&f, Region::SelfHosted(base)).await;
         a.sync(&f.store, &client).await.unwrap();
-        handle.await.unwrap();
+        assert_eq!(lines(&handle.await.unwrap()), [TOKEN, REV, SYNC, PRELOGIN]);
         assert_eq!(a.header().protected_user_key, new_protected);
+        assert_eq!(a.header().kdf, new_kdf);
         assert_eq!(f.store.list().unwrap()[0].protected_user_key, new_protected);
+        assert_eq!(f.store.list().unwrap()[0].kdf, new_kdf);
         a.lock();
         assert!(matches!(
             a.unlock_with_password(&f.store, Zeroizing::new(PASSWORD.into()))
@@ -1313,6 +1401,181 @@ mod tests {
             .verify_master_password(Zeroizing::new(new_pw.into()))
             .await
             .is_ok());
+
+        // A failed prelogin keeps the old unlock data (the vault itself is applied): the
+        // old password still opens the vault offline. (A second account of the same user.)
+        let (client, base, handle) = serve(vec![
+            ("200 OK", token_json("at", "rt")),
+            ("200 OK", "300".into()),
+            ("200 OK", sync),
+            ("500 Internal Server Error", String::new()),
+        ])
+        .await;
+        let mut a = unlocked(&f, Region::SelfHosted(base)).await;
+        let before = a.header().clone();
+        assert!(a.sync(&f.store, &client).await.unwrap().changed);
+        handle.await.unwrap();
+        assert_eq!(a.header(), &before);
+        assert_eq!(a.sync_revision(), Some(300));
+        a.lock();
+        a.unlock_with_password(&f.store, Zeroizing::new(PASSWORD.into()))
+            .await
+            .unwrap();
+
+        // The same protected key as the header: no prelogin.
+        let (client, base, handle) = serve(vec![
+            ("200 OK", token_json("at", "rt")),
+            ("200 OK", "400".into()),
+            (
+                "200 OK",
+                sync_json(&f.protected, base_ciphers(&f.user_key), json!([])),
+            ),
+        ])
+        .await;
+        let mut a = unlocked(&f, Region::SelfHosted(base)).await;
+        a.sync(&f.store, &client).await.unwrap();
+        assert_eq!(lines(&handle.await.unwrap()), [TOKEN, REV, SYNC]);
+    }
+
+    /// No private key in the profile, and the new data does not open with the user key in
+    /// memory: the user key was rotated. Nothing is applied; the vault stays open.
+    #[tokio::test]
+    async fn rotation_without_private_key_keeps_old_vault() {
+        let f = fixture();
+        let other = SymmetricKey::generate();
+        // The new key is wrapped with another password, so the old one cannot open it.
+        let other_mk = derive_master_key("other password", EMAIL, &kdf()).unwrap();
+        let other_protected = EncString::encrypt(&other.to_bytes(), &other_mk.stretch());
+        let mut v: Value = serde_json::from_str(&sync_json(
+            &other_protected,
+            base_ciphers(&other),
+            json!([]),
+        ))
+        .unwrap();
+        v["folders"] = json!([{ "id": Uuid::new_v4(), "name": e(&other, "Work") }]);
+        let (client, base, handle) = serve(vec![
+            ("200 OK", token_json("at", "rt")),
+            ("200 OK", "300".into()),
+            ("200 OK", v.to_string()),
+        ])
+        .await;
+        let mut a = unlocked(&f, Region::SelfHosted(base)).await;
+        let before = a.header().clone();
+        let e = a.sync(&f.store, &client).await.unwrap_err();
+        assert!(matches!(e, Error::KeyRotated), "{e:?}");
+        handle.await.unwrap();
+        assert_eq!(a.header(), &before);
+        assert_eq!(&f.store.list().unwrap()[0], &before);
+        assert_eq!(a.sync_revision(), Some(100));
+        assert_eq!(a.summaries().unwrap().len(), 3);
+        // The cache on disk is the old one: the old password still unlocks offline.
+        a.lock();
+        a.unlock_with_password(&f.store, pw(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(a.summaries().unwrap().len(), 3);
+    }
+
+    /// No private key and no personal item or folder: nothing proves the user key, so the
+    /// vault is applied but the header keeps its unlock data.
+    #[tokio::test]
+    async fn unproven_new_protected_key_is_not_taken() {
+        let f = fixture();
+        let other = SymmetricKey::generate();
+        let other_mk = derive_master_key("other password", EMAIL, &kdf()).unwrap();
+        let other_protected = EncString::encrypt(&other.to_bytes(), &other_mk.stretch());
+        let (client, base, handle) = serve(vec![
+            ("200 OK", token_json("at", "rt")),
+            ("200 OK", "300".into()),
+            ("200 OK", sync_json(&other_protected, vec![], json!([]))),
+        ])
+        .await;
+        let mut a = unlocked(&f, Region::SelfHosted(base)).await;
+        let before = a.header().clone();
+        assert!(a.sync(&f.store, &client).await.unwrap().changed);
+        assert_eq!(lines(&handle.await.unwrap()), [TOKEN, REV, SYNC]);
+        assert_eq!(a.header(), &before);
+        a.lock();
+        a.unlock_with_password(&f.store, pw(PASSWORD))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn last_sync_revision_in_sealed_state() {
+        let f = fixture();
+        let (client, base, handle) = serve(vec![
+            ("200 OK", token_json("at", "rt")),
+            ("200 OK", "300".into()),
+            (
+                "200 OK",
+                sync_json(&f.protected, base_ciphers(&f.user_key), json!([])),
+            ),
+        ])
+        .await;
+        let mut a = unlocked(&f, Region::SelfHosted(base)).await;
+        a.sync(&f.store, &client).await.unwrap();
+        handle.await.unwrap();
+        // The revision is sealed with the user key; the plaintext header has none.
+        assert_eq!(a.sync_revision(), Some(300));
+        let state = f.store.load_state(a.id(), &f.user_key).unwrap();
+        assert_eq!(state.last_sync_revision, Some(300));
+        let raw = std::fs::read_to_string(header_path(&f, a.id())).unwrap();
+        assert!(!raw.contains("last_sync_revision"), "{raw}");
+        // The same revision on the server: no full sync.
+        let (client, _base, handle) = serve(vec![("200 OK", "300".into())]).await;
+        assert!(!a.sync(&f.store, &client).await.unwrap().changed);
+        assert_eq!(lines(&handle.await.unwrap()), [REV]);
+    }
+
+    fn header_path(f: &Fixture, id: Uuid) -> std::path::PathBuf {
+        f._dir
+            .path()
+            .join("qv/accounts")
+            .join(id.hyphenated().to_string())
+            .join("header.json")
+    }
+
+    /// A header of an older build holds the revision: the unlock moves it into the sealed
+    /// state and writes the header again without it.
+    #[tokio::test]
+    async fn legacy_header_revision_moves_to_sealed_state() {
+        let f = fixture();
+        let a = seeded(&f, Region::Us);
+        let id = a.id();
+        let mut sealed = f.store.load_state(id, &f.user_key).unwrap();
+        sealed.last_sync_revision = None;
+        f.store.save_state(id, &sealed, &f.user_key).unwrap();
+        let p = header_path(&f, id);
+        let raw = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, raw.replacen('{', "{\"last_sync_revision\":77,", 1)).unwrap();
+        let h = f.store.list().unwrap().pop().unwrap();
+        assert_eq!(h.legacy_sync_revision, Some(77));
+
+        let mut a = Account::locked(h);
+        a.unlock_with_password(&f.store, pw(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(a.sync_revision(), Some(77));
+        assert_eq!(
+            f.store
+                .load_state(id, &f.user_key)
+                .unwrap()
+                .last_sync_revision,
+            Some(77)
+        );
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(!raw.contains("last_sync_revision"), "{raw}");
+        assert_eq!(a.header().legacy_sync_revision, None);
+        // The next sync starts from the migrated revision.
+        let (client, base, handle) = serve(vec![
+            ("200 OK", token_json("at", "rt")),
+            ("200 OK", "77".into()),
+        ])
+        .await;
+        let _ = base;
+        assert!(!a.sync(&f.store, &client).await.unwrap().changed);
+        assert_eq!(lines(&handle.await.unwrap()), [TOKEN, REV]);
     }
 
     #[tokio::test]
@@ -1396,9 +1659,29 @@ mod tests {
         assert_eq!(a.header().protected_user_key, f.protected);
     }
 
+    /// An access token as the server makes it: a JWT whose `sub` is the user id. The
+    /// signature is not checked by the client.
+    fn jwt(sub: &str) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let part = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
+        format!(
+            "{}.{}.c2ln",
+            part(json!({ "alg": "RS256", "typ": "JWT" })),
+            part(json!({ "sub": sub, "email": EMAIL }))
+        )
+    }
+
+    fn at_new() -> String {
+        jwt(&USER_ID.to_string())
+    }
+
     fn login_token(key: Option<EncString>) -> TokenResponse {
+        login_token_with(key, at_new())
+    }
+
+    fn login_token_with(key: Option<EncString>, access: String) -> TokenResponse {
         TokenResponse {
-            access_token: Zeroizing::new("at-new".into()),
+            access_token: Zeroizing::new(access),
             refresh_token: Zeroizing::new("rt-new".into()),
             expires_in: 3600,
             key,
@@ -1481,7 +1764,7 @@ mod tests {
         let (client, _base, handle) = serve(vec![("200 OK", "100".into())]).await;
         assert!(!a.sync(&f.store, &client).await.unwrap().changed);
         let seen = handle.await.unwrap();
-        assert_eq!(seen[0], (REV.to_string(), "Bearer at-new".to_string()));
+        assert_eq!(seen[0], (REV.to_string(), format!("Bearer {}", at_new())));
         a.lock();
         a.unlock_with_password(&f.store, pw(new_pw)).await.unwrap();
     }
@@ -1535,6 +1818,121 @@ mod tests {
             .await
             .unwrap();
         assert!(b.verify_master_password(pw(PASSWORD)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn resume_session_of_other_user_is_invalid_credentials() {
+        let f = fixture();
+        let mut a = unlocked(&f, Region::Us).await;
+        let before = a.header().clone();
+        let state_file = header_path(&f, a.id()).with_file_name("state.bin");
+        let state_before = std::fs::read(&state_file).unwrap();
+        // The same password and even the same key: the token is of another user.
+        let other_user = jwt(&Uuid::from_u128(0x9999).to_string());
+        let e = a
+            .resume_session(
+                &f.store,
+                EMAIL,
+                pw(PASSWORD),
+                kdf(),
+                login_token_with(Some(f.protected.clone()), other_user),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::InvalidCredentials), "{e:?}");
+        // A token that is not a JWT, or has no usable `sub`, is a protocol error.
+        let bad_tokens = [
+            "not-a-jwt".to_string(),
+            "a.%%%.c".to_string(),
+            jwt("not-a-uuid"),
+            format!(
+                "x.{}.y",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    "{\"email\":\"a\"}"
+                )
+            ),
+        ];
+        for t in bad_tokens {
+            let e = a
+                .resume_session(
+                    &f.store,
+                    EMAIL,
+                    pw(PASSWORD),
+                    kdf(),
+                    login_token_with(Some(f.protected.clone()), t.clone()),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(e, Error::Protocol(_)), "{t}: {e:?}");
+        }
+        // Nothing was written.
+        assert_eq!(a.header(), &before);
+        assert_eq!(&f.store.list().unwrap()[0], &before);
+        assert_eq!(std::fs::read(&state_file).unwrap(), state_before);
+        assert_eq!(disk_token(&f, a.id()), "rt-old");
+        // The user's own token is taken.
+        a.resume_session(
+            &f.store,
+            EMAIL,
+            pw(PASSWORD),
+            kdf(),
+            login_token(Some(f.protected.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(disk_token(&f, a.id()), "rt-new");
+    }
+
+    /// An unlock of an account that is already unlocked does not read the disk again: a
+    /// rotated refresh token that is in memory only must not be lost. The key is still
+    /// checked.
+    #[tokio::test]
+    async fn unlock_of_unlocked_account_keeps_unsaved_token() {
+        let f = fixture();
+        let mut a = dirty_account(&f).await;
+        assert_eq!(disk_token(&f, a.id()), "rt-old");
+        // A wrong key is refused and the account stays unlocked.
+        let e = a
+            .unlock_with_user_key(&f.store, SymmetricKey::generate())
+            .unwrap_err();
+        assert!(matches!(e, Error::InvalidCredentials), "{e:?}");
+        let e = a
+            .unlock_with_password(&f.store, pw("wrong"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::InvalidCredentials), "{e:?}");
+        assert!(a.is_unlocked());
+        a.unlock_with_user_key(&f.store, f.user_key.clone())
+            .unwrap();
+        a.unlock_with_password(&f.store, pw(PASSWORD))
+            .await
+            .unwrap();
+        // The token in memory survived: a flush writes it.
+        a.flush(&f.store).unwrap();
+        assert_eq!(disk_token(&f, a.id()), "rt-2");
+    }
+
+    /// After a log out (empty refresh token on disk) the vault still unlocks offline, and a
+    /// sync is `SessionExpired` without any request.
+    #[tokio::test]
+    async fn logged_out_account_unlocks_offline_and_sync_is_session_expired() {
+        let f = fixture();
+        let (client, base, handle) = serve(vec![]).await;
+        let mut a = unlocked(&f, Region::SelfHosted(base)).await;
+        a.log_out(&f.store).unwrap();
+        assert!(!a.is_unlocked());
+        assert_eq!(disk_token(&f, a.id()), "");
+        a.unlock_with_password(&f.store, pw(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(a.summaries().unwrap().len(), 3);
+        let e = a.sync(&f.store, &client).await.unwrap_err();
+        assert!(matches!(e, Error::SessionExpired), "{e:?}");
+        assert!(handle.await.unwrap().is_empty());
+        assert!(a.is_unlocked());
+        // The usage counters and the revision stay.
+        assert_eq!(a.sync_revision(), Some(100));
     }
 
     #[tokio::test]
@@ -1674,7 +2072,7 @@ mod tests {
                 "lock_all" => m.lock_all(),
                 _ => {
                     f.clock.advance(15 * 60);
-                    assert_eq!(m.tick(), vec![id]);
+                    assert_eq!(m.tick(), vec![(id, crate::account::TimeoutAction::Lock)]);
                 }
             }
             assert!(!m.accounts()[0].unlocked, "{how}");

@@ -60,6 +60,16 @@ pub struct ItemSummary {
     pub has_password: bool,
     /// `(index for FieldRef::Custom, name, kind)`.
     pub field_names: Vec<(usize, String, FieldKind)>,
+    /// The item has notes. The notes themselves are not in the summary.
+    pub has_notes: bool,
+    /// Card: the card fields that have a value (`CardNumber`, `CardExpiry`, `CardCode`, in
+    /// this order). Empty for other kinds. Names only, never values.
+    pub card_fields: Vec<FieldRef>,
+    /// Identity: the identity fields that have a value, in the order of
+    /// `IdentityFieldName`. Empty for other kinds. Names only, never values.
+    pub identity_fields: Vec<IdentityFieldName>,
+    /// SSH key: the item has a private key.
+    pub has_ssh_private_key: bool,
 }
 
 /// One login URI of a summary.
@@ -112,6 +122,10 @@ impl fmt::Debug for ItemSummary {
             .field("has_totp", &self.has_totp)
             .field("has_password", &self.has_password)
             .field("fields", &self.field_names.len())
+            .field("has_notes", &self.has_notes)
+            .field("card_fields", &self.card_fields)
+            .field("identity_fields", &self.identity_fields)
+            .field("has_ssh_private_key", &self.has_ssh_private_key)
             .finish_non_exhaustive()
     }
 }
@@ -238,6 +252,9 @@ pub fn summarize(raw: &CipherRaw, keys: &KeyChain, account: Uuid) -> Result<Item
     let mut uris = Vec::new();
     let mut has_totp = false;
     let mut has_password = false;
+    let mut card_fields = Vec::new();
+    let mut identity_fields = Vec::new();
+    let mut has_ssh_private_key = false;
     let (summary_kind, subtitle) = match &kind {
         Some(CipherKind::Login(l)) => {
             has_totp = l.totp.is_some();
@@ -254,8 +271,15 @@ pub fn summarize(raw: &CipherRaw, keys: &KeyChain, account: Uuid) -> Result<Item
             (SummaryKind::Login, non_empty(plain(&l.username, &key)))
         }
         Some(CipherKind::SecureNote) => (SummaryKind::SecureNote, None),
-        Some(CipherKind::Card(c)) => (SummaryKind::Card, card_subtitle(c, &key)),
+        Some(CipherKind::Card(c)) => {
+            card_fields = present_card_fields(c);
+            (SummaryKind::Card, card_subtitle(c, &key))
+        }
         Some(CipherKind::Identity(i)) => {
+            identity_fields = IDENTITY_FIELDS
+                .into_iter()
+                .filter(|n| i.get(*n).is_some())
+                .collect();
             let parts: Vec<String> = [&i.first_name, &i.last_name]
                 .into_iter()
                 .filter_map(|p| non_empty(plain(p, &key)))
@@ -263,6 +287,7 @@ pub fn summarize(raw: &CipherRaw, keys: &KeyChain, account: Uuid) -> Result<Item
             (SummaryKind::Identity, non_empty(Some(parts.join(" "))))
         }
         Some(CipherKind::SshKey(s)) => {
+            has_ssh_private_key = s.private_key.is_some();
             (SummaryKind::SshKey, non_empty(plain(&s.fingerprint, &key)))
         }
         None => (SummaryKind::Other, None),
@@ -296,7 +321,51 @@ pub fn summarize(raw: &CipherRaw, keys: &KeyChain, account: Uuid) -> Result<Item
         has_totp,
         has_password,
         field_names,
+        has_notes: raw.notes.is_some(),
+        card_fields,
+        identity_fields,
+        has_ssh_private_key,
     })
+}
+
+/// Every identity field, in the order the summary lists them.
+const IDENTITY_FIELDS: [IdentityFieldName; 18] = {
+    use IdentityFieldName as N;
+    [
+        N::Title,
+        N::FirstName,
+        N::MiddleName,
+        N::LastName,
+        N::Address1,
+        N::Address2,
+        N::Address3,
+        N::City,
+        N::State,
+        N::PostalCode,
+        N::Country,
+        N::Company,
+        N::Email,
+        N::Phone,
+        N::Ssn,
+        N::Username,
+        N::PassportNumber,
+        N::LicenseNumber,
+    ]
+};
+
+/// The card fields that `reveal` can give for this card (same presence rules).
+fn present_card_fields(c: &CardEnc) -> Vec<FieldRef> {
+    let mut out = Vec::new();
+    if c.number.is_some() {
+        out.push(FieldRef::CardNumber);
+    }
+    if c.exp_month.is_some() || c.exp_year.is_some() {
+        out.push(FieldRef::CardExpiry);
+    }
+    if c.code.is_some() {
+        out.push(FieldRef::CardCode);
+    }
+    out
 }
 
 /// `"<brand> •••• <last 4>"`. The full number lives only in a `Zeroizing` buffer inside this
@@ -629,6 +698,69 @@ mod tests {
         let s = summarize(&ssh, &keys, ACC).unwrap();
         assert_eq!(s.kind, SummaryKind::SshKey);
         assert_eq!(s.subtitle.as_deref(), Some("SHA256:fp"));
+    }
+
+    #[test]
+    fn summary_lists_present_fields_only() {
+        use IdentityFieldName as N;
+        let k = SymmetricKey::generate();
+        let keys = chain(&k);
+        // Login with notes: notes are listed, card / identity / ssh lists stay empty.
+        let s = summarize(&login(&k, json!({})), &keys, ACC).unwrap();
+        assert!(s.has_notes);
+        assert!(s.card_fields.is_empty() && s.identity_fields.is_empty());
+        assert!(!s.has_ssh_private_key);
+        // No notes.
+        let s = summarize(&login(&k, json!({ "notes": null })), &keys, ACC).unwrap();
+        assert!(!s.has_notes);
+
+        // A card with number, expiry and code; one without code and expiry.
+        let s = summarize(&card(&k, Some("Visa"), Some(CARD_NUMBER)), &keys, ACC).unwrap();
+        assert_eq!(
+            s.card_fields,
+            [
+                FieldRef::CardNumber,
+                FieldRef::CardExpiry,
+                FieldRef::CardCode
+            ]
+        );
+        let c = cipher(&k, 3, json!({ "card": { "number": e(&k, CARD_NUMBER) } }));
+        let s = summarize(&c, &keys, ACC).unwrap();
+        assert_eq!(s.card_fields, [FieldRef::CardNumber]);
+        // Only the year counts as an expiry too.
+        let c = cipher(&k, 3, json!({ "card": { "expYear": e(&k, "2031") } }));
+        let s = summarize(&c, &keys, ACC).unwrap();
+        assert_eq!(s.card_fields, [FieldRef::CardExpiry]);
+
+        // Identity: the fields with a value, in the order of `IdentityFieldName`.
+        let c = cipher(
+            &k,
+            4,
+            json!({ "identity": { "email": e(&k, "a@b.c"), "firstName": e(&k, "Al"),
+                    "ssn": e(&k, SSN), "phone": null } }),
+        );
+        let s = summarize(&c, &keys, ACC).unwrap();
+        assert_eq!(s.identity_fields, [N::FirstName, N::Email, N::Ssn]);
+        assert!(s.card_fields.is_empty());
+
+        // SSH key with and without the private key.
+        let c = cipher(
+            &k,
+            5,
+            json!({ "sshKey": { "privateKey": e(&k, SSH_PRIVATE), "keyFingerprint": e(&k, "fp") } }),
+        );
+        assert!(summarize(&c, &keys, ACC).unwrap().has_ssh_private_key);
+        let c = cipher(
+            &k,
+            5,
+            json!({ "sshKey": { "keyFingerprint": e(&k, "fp") } }),
+        );
+        assert!(!summarize(&c, &keys, ACC).unwrap().has_ssh_private_key);
+
+        // The lists name fields only: no value leaks into the summary or its Debug.
+        let c = cipher(&k, 4, json!({ "identity": { "ssn": e(&k, SSN) } }));
+        let s = summarize(&c, &keys, ACC).unwrap();
+        assert!(!all_text(&s).contains(SSN));
     }
 
     #[test]

@@ -73,22 +73,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+/// True when the mtime is older than `STALE_TEMP_AGE_SECS`. An unreadable or future
+/// mtime is not stale.
+pub(crate) fn is_stale(meta: &fs::Metadata) -> bool {
+    let max_age = std::time::Duration::from_secs(STALE_TEMP_AGE_SECS);
+    meta.modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > max_age)
+}
+
 /// Removes temp files of this target whose mtime is older than `STALE_TEMP_AGE_SECS`.
 /// A temp with an unreadable or future mtime is kept.
 fn remove_stale_temps(dir: &Path, prefix: &str) {
     let Ok(rd) = fs::read_dir(dir) else { return };
-    let max_age = std::time::Duration::from_secs(STALE_TEMP_AGE_SECS);
     for e in rd.flatten() {
         if !e.file_name().to_string_lossy().starts_with(prefix) {
             continue;
         }
-        let stale = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > max_age);
-        if stale {
+        if e.metadata().is_ok_and(|m| is_stale(&m)) {
             let _ = fs::remove_file(e.path());
         }
     }

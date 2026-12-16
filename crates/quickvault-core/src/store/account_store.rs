@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::files::{ensure_dir, tighten, write_atomic};
+use super::files::{ensure_dir, is_stale, tighten, write_atomic};
 use crate::api::environment::Region;
 use crate::crypto::kdf::Kdf;
 use crate::crypto::{EncString, SymmetricKey};
@@ -21,6 +21,9 @@ const STATE_FILE: &str = "state.bin";
 const VAULT_FILE: &str = "vault.bin";
 
 /// Plaintext per-account header. It is the one unencrypted file; it holds no vault secrets.
+///
+/// The sync revision is not here: it tells when the vault last changed, so it lives in the
+/// sealed state (`SealedState::last_sync_revision`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountHeader {
     pub account_id: Uuid,
@@ -32,7 +35,11 @@ pub struct AccountHeader {
     pub protected_user_key: EncString,
     pub client_id: ClientId,
     pub device_id: Uuid,
-    pub last_sync_revision: Option<i64>,
+    /// The sync revision a header of an older build still holds. It is read, never written:
+    /// the next unlock moves it into the sealed state and writes the header again without
+    /// it. Set it to `None` for a new header.
+    #[serde(default, rename = "last_sync_revision", skip_serializing)]
+    pub legacy_sync_revision: Option<i64>,
 }
 
 impl fmt::Debug for AccountHeader {
@@ -45,7 +52,7 @@ impl fmt::Debug for AccountHeader {
             .field("kdf", &self.kdf)
             .field("client_id", &self.client_id)
             .field("device_id", &self.device_id)
-            .field("last_sync_revision", &self.last_sync_revision)
+            .field("legacy_sync_revision", &self.legacy_sync_revision)
             .finish_non_exhaustive()
     }
 }
@@ -53,8 +60,13 @@ impl fmt::Debug for AccountHeader {
 /// Secret per-account state, stored encrypted with the user key.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SealedState {
+    /// Empty after a log out (`TimeoutAction::LogOut`): the next sync needs a new login.
     pub refresh_token: Zeroizing<String>,
     pub usage: UsageStats,
+    /// The server revision date of the stored vault. A sealed state of an older build has
+    /// none (the header held it then).
+    #[serde(default)]
+    pub last_sync_revision: Option<i64>,
 }
 
 impl fmt::Debug for SealedState {
@@ -62,6 +74,7 @@ impl fmt::Debug for SealedState {
         f.debug_struct("SealedState")
             .field("refresh_token", &"<hidden>")
             .field("usage", &self.usage)
+            .field("last_sync_revision", &self.last_sync_revision)
             .finish()
     }
 }
@@ -139,7 +152,8 @@ pub struct AccountStore {
 }
 
 impl AccountStore {
-    /// Creates the root (0700) or tightens loose permissions of the existing tree.
+    /// Creates the root (0700) or tightens loose permissions of the existing tree, and
+    /// removes orphan account directories (see `remove_orphans`).
     pub fn open(root: PathBuf) -> Result<AccountStore> {
         ensure_dir(&root)?;
         let accounts = root.join("accounts");
@@ -164,7 +178,52 @@ impl AccountStore {
                 }
             }
         }
-        Ok(AccountStore { root })
+        let store = AccountStore { root };
+        store.remove_orphans();
+        Ok(store)
+    }
+
+    /// Removes account directories that have no header file: the leftovers of an account
+    /// add that stopped before its header was written (the header is written last). Only a
+    /// directory named by an account id, with no header file at all, and whose own mtime
+    /// and the mtime of every entry are older than the stale-temp age, is removed: a
+    /// younger one may be an add that is still running in another process. A header that
+    /// does not parse (a newer store version, for example) keeps its directory. Best
+    /// effort: errors are ignored.
+    fn remove_orphans(&self) {
+        let Ok(rd) = fs::read_dir(self.accounts_dir()) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let Some(id) = e
+                .file_name()
+                .to_str()
+                .and_then(|n| Uuid::parse_str(n).ok())
+                .filter(|id| e.file_name().to_str() == Some(id.hyphenated().to_string().as_str()))
+            else {
+                continue;
+            };
+            let dir = e.path();
+            let Ok(m) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if !m.is_dir() || !is_stale(&m) {
+                continue;
+            }
+            // Any entry at all named like the header (even a broken one) keeps the account.
+            if fs::symlink_metadata(dir.join(HEADER_FILE)).is_ok() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let all_old = entries
+                .map(|e| e.and_then(|e| e.metadata()).map(|m| is_stale(&m)))
+                .all(|r| matches!(r, Ok(true)));
+            if all_old {
+                let _ = self.remove(id);
+            }
+        }
     }
 
     fn accounts_dir(&self) -> PathBuf {
@@ -285,7 +344,7 @@ mod tests {
             protected_user_key: EncString::encrypt(b"k", &key),
             client_id: ClientId::Desktop,
             device_id: Uuid::new_v4(),
-            last_sync_revision: Some(42),
+            legacy_sync_revision: None,
         }
     }
 
@@ -358,6 +417,7 @@ mod tests {
         let st = SealedState {
             refresh_token: Zeroizing::new("refresh-secret".into()),
             usage: UsageStats::new(),
+            last_sync_revision: None,
         };
         s.save_state(id, &st, &key).unwrap();
         let back = s.load_state(id, &key).unwrap();
@@ -376,6 +436,7 @@ mod tests {
         let st = SealedState {
             refresh_token: Zeroizing::new("t".into()),
             usage: UsageStats::new(),
+            last_sync_revision: None,
         };
         s.save_state(id, &st, &SymmetricKey::generate()).unwrap();
         s.save_vault(id, "{}", &SymmetricKey::generate()).unwrap();
@@ -394,6 +455,7 @@ mod tests {
         let st = SealedState {
             refresh_token: Zeroizing::new("t".into()),
             usage: UsageStats::new(),
+            last_sync_revision: None,
         };
         s.save_state(h.account_id, &st, &key).unwrap();
         let d = s.account_dir(h.account_id);
@@ -469,6 +531,7 @@ mod tests {
             &SealedState {
                 refresh_token: Zeroizing::new("alice@example.com".into()),
                 usage: UsageStats::new(),
+                last_sync_revision: None,
             },
             &key,
         )
@@ -498,6 +561,102 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.list().unwrap(), vec![good]);
+    }
+
+    fn set_old(p: &Path) {
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::open(p).unwrap().set_modified(past).unwrap();
+    }
+
+    #[test]
+    fn newer_header_version_is_skipped_not_deleted() {
+        let t = TempDir::new().unwrap();
+        let root = t.path().join("qv");
+        let s = AccountStore::open(root.clone()).unwrap();
+        let good = header("good@example.com");
+        let newer = header("newer@example.com");
+        s.save_header(&good).unwrap();
+        s.save_header(&newer).unwrap();
+        let key = SymmetricKey::generate();
+        s.save_vault(newer.account_id, "{}", &key).unwrap();
+        let d = s.account_dir(newer.account_id);
+        let hf = d.join(HEADER_FILE);
+        let raw = fs::read_to_string(&hf)
+            .unwrap()
+            .replace("\"version\":1", "\"version\":2");
+        fs::write(&hf, raw).unwrap();
+        // Old enough for the orphan rule: still kept, because a header file exists.
+        for p in [&hf, &d.join(VAULT_FILE), &d] {
+            set_old(p);
+        }
+        assert_eq!(s.list().unwrap(), vec![good.clone()]);
+        // Loading the store again (the app start) does not delete the newer account.
+        let s = AccountStore::open(root).unwrap();
+        assert_eq!(s.list().unwrap(), vec![good]);
+        assert!(hf.exists());
+        assert!(d.join(VAULT_FILE).exists());
+    }
+
+    #[test]
+    fn orphan_dir_without_header_is_removed_on_load() {
+        let t = TempDir::new().unwrap();
+        let root = t.path().join("qv");
+        let s = AccountStore::open(root.clone()).unwrap();
+        let key = SymmetricKey::generate();
+        let st = SealedState {
+            refresh_token: Zeroizing::new("t".into()),
+            usage: UsageStats::new(),
+            last_sync_revision: None,
+        };
+        // An old orphan: the header was never written (a crash in create_from_login).
+        let old = Uuid::new_v4();
+        s.save_vault(old, "{}", &key).unwrap();
+        s.save_state(old, &st, &key).unwrap();
+        for f in [VAULT_FILE, STATE_FILE] {
+            set_old(&s.account_dir(old).join(f));
+        }
+        set_old(&s.account_dir(old));
+        // A young one may be an account that is being added right now.
+        let young = Uuid::new_v4();
+        s.save_vault(young, "{}", &key).unwrap();
+        // An old directory whose name is not an account id is not ours to delete.
+        let foreign = s.accounts_dir().join("not-an-account");
+        fs::create_dir(&foreign).unwrap();
+        set_old(&foreign);
+        // An old orphan with one fresh file inside is kept too.
+        let busy = Uuid::new_v4();
+        s.save_vault(busy, "{}", &key).unwrap();
+        set_old(&s.account_dir(busy));
+
+        let s = AccountStore::open(root).unwrap();
+        assert!(!s.account_dir(old).exists());
+        assert!(s.account_dir(young).exists());
+        assert!(s.account_dir(busy).exists());
+        assert!(foreign.exists());
+    }
+
+    #[test]
+    fn legacy_header_revision_is_read_and_not_written() {
+        let (_t, s) = store();
+        let mut h = header("a@example.com");
+        h.legacy_sync_revision = Some(42);
+        s.save_header(&h).unwrap();
+        let p = s.account_dir(h.account_id).join(HEADER_FILE);
+        let raw = fs::read_to_string(&p).unwrap();
+        // A new header never carries the revision: it lives in the sealed state.
+        assert!(!raw.contains("last_sync_revision"), "{raw}");
+        assert_eq!(s.list().unwrap()[0].legacy_sync_revision, None);
+        // A header of an older build still has it: it is read once, for the migration.
+        let old = raw.replacen('{', "{\"last_sync_revision\":42,", 1);
+        fs::write(&p, old).unwrap();
+        assert_eq!(s.list().unwrap()[0].legacy_sync_revision, Some(42));
+        // A sealed state of an older build has no revision.
+        let key = SymmetricKey::generate();
+        let id = Uuid::new_v4();
+        let json = br#"{"version":1,"refresh_token":"t","usage":{"map":[]}}"#;
+        let d = s.prepared_dir(id).unwrap();
+        write_atomic(&d.join(STATE_FILE), seal(json, &key).as_bytes()).unwrap();
+        assert_eq!(s.load_state(id, &key).unwrap().last_sync_revision, None);
     }
 
     #[test]

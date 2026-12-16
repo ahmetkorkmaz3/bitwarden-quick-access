@@ -688,6 +688,10 @@ mod tests {
             has_totp: false,
             has_password: true,
             field_names: vec![],
+            has_notes: false,
+            card_fields: vec![],
+            identity_fields: vec![],
+            has_ssh_private_key: false,
         }
     }
 

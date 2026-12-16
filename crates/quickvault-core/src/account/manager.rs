@@ -9,7 +9,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::sync_job::{SyncDone, SyncJob};
-use super::{Account, Clock, ItemCounts, SyncOutcome};
+use super::{Account, Clock, ItemCounts, SyncOutcome, TimeoutAction};
 use crate::api::environment::Region;
 use crate::crypto::{Kdf, MasterKey, SymmetricKey};
 use crate::store::AccountStore;
@@ -81,6 +81,9 @@ pub struct AccountManager {
     /// began before a lock and an unlock is not applied.
     epochs: HashMap<Uuid, u64>,
     last_epoch: u64,
+    /// The unlock epoch of each account at its last log out. A sync job of that epoch or
+    /// an older one must not write its rotated refresh token back.
+    logged_out: HashMap<Uuid, u64>,
 }
 
 /// Lets accounts share the one boxed clock of the manager.
@@ -130,6 +133,7 @@ impl AccountManager {
             usage: UsageStats::new(),
             epochs: HashMap::new(),
             last_epoch: 0,
+            logged_out: HashMap::new(),
         })
     }
 
@@ -192,17 +196,29 @@ impl AccountManager {
     }
 
     /// Unlocks with a master key from `unlock_params` and indexes the items. A wrong key
-    /// is `InvalidCredentials` and the account stays as it was.
+    /// is `InvalidCredentials` and the account stays as it was. An account that is already
+    /// unlocked only checks the key and restarts its idle timer: nothing is read again, so
+    /// a refresh token that is not on disk yet is kept, and a running sync still applies.
     pub fn unlock_with_master_key(&mut self, id: Uuid, key: &MasterKey) -> Result<()> {
         let pos = self.position(id)?;
+        let was_unlocked = self.accounts[pos].is_unlocked();
         self.accounts[pos].unlock_with_master_key(&self.store, key)?;
-        self.unlocked(id)
+        self.after_unlock(id, was_unlocked)
     }
 
     /// Unlocks with the user key itself (the Touch ID path), with the same rules.
     pub fn unlock_with_user_key(&mut self, id: Uuid, key: SymmetricKey) -> Result<()> {
         let pos = self.position(id)?;
+        let was_unlocked = self.accounts[pos].is_unlocked();
         self.accounts[pos].unlock_with_user_key(&self.store, key)?;
+        self.after_unlock(id, was_unlocked)
+    }
+
+    fn after_unlock(&mut self, id: Uuid, was_unlocked: bool) -> Result<()> {
+        if was_unlocked && self.epochs.contains_key(&id) {
+            self.last_activity.insert(id, self.clock.now_unix());
+            return Ok(());
+        }
         self.unlocked(id)
     }
 
@@ -282,9 +298,15 @@ impl AccountManager {
     /// 3. A locked account, or one that was locked and unlocked again while the job ran,
     ///    does not take the vault: `Locked`.
     /// 4. Otherwise the vault, the header and the summaries are applied and indexed.
+    ///
+    /// A job that began before a log out of the account (`TimeoutAction::LogOut`) writes
+    /// nothing, not even its tokens, and is `SessionExpired`.
     pub fn sync_apply(&mut self, mut done: SyncDone) -> Result<SyncOutcome> {
         let id = done.account;
         let pos = self.position(id)?;
+        if self.logged_out.get(&id).is_some_and(|e| done.epoch <= *e) {
+            return Err(Error::SessionExpired);
+        }
         self.accounts[pos].apply_sync_tokens(&self.store, &mut done)?;
         let epoch = self.epochs.get(&id).copied().unwrap_or(0);
         if !self.accounts[pos].is_unlocked() || epoch != done.epoch {
@@ -342,6 +364,7 @@ impl AccountManager {
         self.store.remove(id)?;
         self.accounts.remove(pos);
         self.epochs.remove(&id);
+        self.logged_out.remove(&id);
         Ok(())
     }
 
@@ -446,10 +469,13 @@ impl AccountManager {
         }
     }
 
-    /// Locks the accounts that were idle longer than their effective timeout, which is the
-    /// smaller of the user's setting and the account's policy maximum. Returns their ids.
-    /// Locked accounts are skipped.
-    pub fn tick(&mut self) -> Vec<Uuid> {
+    /// Handles the accounts that were idle longer than their effective timeout, which is
+    /// the smaller of the user's setting and the account's policy maximum. The policy
+    /// action decides what happens: `Lock` locks; `LogOut` also clears the refresh token on
+    /// disk (`Account::log_out`; the account stays listed and unlocks offline, and the app
+    /// asks for a new login when the next sync is `SessionExpired`). Without a policy the
+    /// action is `Lock`. Returns the ids with their action. Locked accounts are skipped.
+    pub fn tick(&mut self) -> Vec<(Uuid, TimeoutAction)> {
         let now = self.clock.now_unix();
         let setting = Duration::from_secs(u64::from(self.timeout_minutes) * 60);
         let mut expired = Vec::new();
@@ -466,7 +492,8 @@ impl AccountManager {
             let effective = a.policy_max_timeout().map_or(setting, |p| p.min(setting));
             let last = *self.last_activity.entry(id).or_insert(now);
             if now.saturating_sub(last) >= effective.as_secs() {
-                expired.push(id);
+                let action = a.policy_timeout_action().unwrap_or(TimeoutAction::Lock);
+                expired.push((id, action));
             }
         }
         for &id in &stale {
@@ -477,17 +504,30 @@ impl AccountManager {
         if !stale.is_empty() {
             self.refresh_usage();
         }
-        for &id in &expired {
+        for &(id, action) in &expired {
+            if action == TimeoutAction::LogOut {
+                self.log_out(id);
+            }
             self.lock(id);
         }
         expired
+    }
+
+    /// Clears the session of an unlocked account and locks it (`Account::log_out`). Best
+    /// effort: a failed write still locks. Jobs of the current epoch or older are not
+    /// applied afterwards.
+    fn log_out(&mut self, id: Uuid) {
+        let Ok(pos) = self.position(id) else { return };
+        let epoch = self.epochs.get(&id).copied().unwrap_or(0);
+        self.logged_out.insert(id, epoch);
+        let _ = self.accounts[pos].log_out(&self.store);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::policy::POLICY_MAXIMUM_VAULT_TIMEOUT;
+    use crate::account::policy::{TimeoutAction, POLICY_MAXIMUM_VAULT_TIMEOUT};
     use crate::account::test_support::{lines, serve, token_json, REV, SYNC, TOKEN};
     use crate::account::SyncOutcome;
     use crate::crypto::{derive_master_key, EncString, Kdf, SymmetricKey};
@@ -567,7 +607,7 @@ mod tests {
         email: &str,
         user: u128,
         items: &[(u128, &str)],
-        policy_minutes: Option<u64>,
+        policy: Option<(u64, &str)>,
     ) -> String {
         let ciphers: Vec<Value> = items
             .iter()
@@ -581,12 +621,12 @@ mod tests {
                 })
             })
             .collect();
-        let policies: Vec<Value> = policy_minutes
-            .map(|m| {
+        let policies: Vec<Value> = policy
+            .map(|(m, action)| {
                 json!({
                     "id": Uuid::new_v4(), "organizationId": Uuid::new_v4(),
                     "type": POLICY_MAXIMUM_VAULT_TIMEOUT, "enabled": true,
-                    "data": { "minutes": m },
+                    "data": { "minutes": m, "action": action },
                 })
             })
             .into_iter()
@@ -607,10 +647,28 @@ mod tests {
         items: &[(u128, &str)],
         policy_minutes: Option<u64>,
     ) -> Seed {
+        seed_with_action(
+            store,
+            email,
+            user,
+            region,
+            items,
+            policy_minutes.map(|m| (m, "lock")),
+        )
+    }
+
+    fn seed_with_action(
+        store: &AccountStore,
+        email: &str,
+        user: u128,
+        region: Region,
+        items: &[(u128, &str)],
+        policy: Option<(u64, &str)>,
+    ) -> Seed {
         let mk = derive_master_key(PASSWORD, email, &kdf()).unwrap();
         let key = SymmetricKey::generate();
         let protected = EncString::encrypt(&key.to_bytes(), &mk.stretch());
-        let sync = vault_json(&key, &protected, email, user, items, policy_minutes);
+        let sync = vault_json(&key, &protected, email, user, items, policy);
         let header = AccountHeader {
             account_id: Uuid::new_v4(),
             user_id: Uuid::from_u128(user),
@@ -620,12 +678,13 @@ mod tests {
             protected_user_key: protected,
             client_id: ClientId::Cli,
             device_id: Uuid::new_v4(),
-            last_sync_revision: Some(1),
+            legacy_sync_revision: None,
         };
         store.save_vault(header.account_id, &sync, &key).unwrap();
         let sealed = SealedState {
             refresh_token: Zeroizing::new("rt".to_string()),
             usage: UsageStats::new(),
+            last_sync_revision: Some(1),
         };
         store.save_state(header.account_id, &sealed, &key).unwrap();
         store.save_header(&header).unwrap();
@@ -885,7 +944,7 @@ mod tests {
         f.advance(14 * 60 + 59);
         assert!(m.tick().is_empty());
         f.advance(1);
-        assert_eq!(m.tick(), vec![a.header.account_id]);
+        assert_eq!(m.tick(), vec![(a.header.account_id, TimeoutAction::Lock)]);
         assert!(!m.accounts()[0].unlocked);
         assert!(m.search("github", None, 10).is_empty());
         // A locked account is not ticked again.
@@ -903,7 +962,7 @@ mod tests {
         // A background sync refreshes the index; that is not user activity.
         m.refresh_index(a.header.account_id).unwrap();
         f.advance(6 * 60);
-        assert_eq!(m.tick(), vec![a.header.account_id]);
+        assert_eq!(m.tick(), vec![(a.header.account_id, TimeoutAction::Lock)]);
     }
 
     #[test]
@@ -978,14 +1037,97 @@ mod tests {
             unlock(&mut m, &store, s);
         }
         f.advance(5 * 60);
-        assert_eq!(m.tick(), vec![a.header.account_id]);
+        assert_eq!(m.tick(), vec![(a.header.account_id, TimeoutAction::Lock)]);
         // Policy of 60 minutes is longer than the setting of 15: the setting wins.
         f.advance(10 * 60);
-        let mut got = m.tick();
+        let mut got: Vec<Uuid> = m.tick().into_iter().map(|(id, _)| id).collect();
         got.sort();
         let mut want = vec![b.header.account_id, c.header.account_id];
         want.sort();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn tick_reports_logout_action() {
+        let f = Fixture::new();
+        let store = f.store();
+        let a = seed_with_action(
+            &store,
+            "a@example.test",
+            1,
+            Region::Us,
+            &[(0xa1, "A")],
+            Some((5, "logOut")),
+        );
+        let b = seed(
+            &store,
+            "b@example.test",
+            2,
+            Region::Us,
+            &[(0xb1, "B")],
+            None,
+        );
+        let mut m = f.manager();
+        unlock(&mut m, &store, &a);
+        unlock(&mut m, &store, &b);
+        f.advance(5 * 60);
+        assert_eq!(m.tick(), vec![(a.id(), TimeoutAction::LogOut)]);
+        // Locked, still listed, and the refresh token on disk is gone. The vault cache
+        // stays: the account unlocks offline.
+        let info = m.accounts();
+        assert_eq!(info.len(), 2);
+        assert!(!info.iter().find(|i| i.id == a.id()).unwrap().unlocked);
+        assert_eq!(disk_token(&f, &a), "");
+        assert_eq!(stored_revision(&f, &a), Some(1));
+        assert_eq!(disk_token(&f, &b), "rt");
+        unlock(&mut m, &store, &a);
+        assert!(m.item(a.item(0xa1)).is_ok());
+        // The user's own timeout with no policy locks.
+        f.advance(10 * 60);
+        let got = m.tick();
+        assert!(got.contains(&(b.id(), TimeoutAction::Lock)), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn sync_begun_before_logout_does_not_restore_the_token() {
+        let f = Fixture::new();
+        let store = f.store();
+        let a = seed_with_action(
+            &store,
+            "a@example.test",
+            1,
+            Region::Us,
+            &[(0xa1, "Github")],
+            Some((5, "logOut")),
+        );
+        let mut m = f.manager();
+        unlock(&mut m, &store, &a);
+        let (client, _base, handle) = serve(rotating_server_responses(&a)).await;
+        let job = m.sync_begin(a.id()).unwrap();
+        let done = job.run(&client).await;
+        handle.await.unwrap();
+        f.advance(5 * 60);
+        assert_eq!(m.tick(), vec![(a.id(), TimeoutAction::LogOut)]);
+        assert!(matches!(m.sync_apply(done), Err(Error::SessionExpired)));
+        assert_eq!(disk_token(&f, &a), "");
+    }
+
+    #[test]
+    fn unlock_of_unlocked_account_keeps_the_epoch() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        unlock(&mut m, &f.store(), &a);
+        let epoch = m.epochs[&a.id()];
+        // A wrong key is refused; the account stays unlocked.
+        assert!(matches!(
+            m.unlock_with_user_key(a.id(), SymmetricKey::generate()),
+            Err(Error::InvalidCredentials)
+        ));
+        assert!(m.accounts()[0].unlocked);
+        m.unlock_with_master_key(a.id(), &a.master_key(PASSWORD))
+            .unwrap();
+        // No new epoch: a sync job that runs now still applies.
+        assert_eq!(m.epochs[&a.id()], epoch);
     }
 
     #[test]
@@ -1180,7 +1322,7 @@ mod tests {
                     // The grant lasts 5 minutes: a 1-minute timeout locks first.
                     m.set_timeout(1);
                     f.advance(60);
-                    assert_eq!(m.tick(), vec![a.id()]);
+                    assert_eq!(m.tick(), vec![(a.id(), TimeoutAction::Lock)]);
                     m.set_timeout(15);
                 }
             }
@@ -1320,9 +1462,8 @@ mod tests {
     }
 
     fn stored_revision(f: &Fixture, s: &Seed) -> Option<i64> {
-        let list = f.store().list().unwrap();
-        list.iter()
-            .find(|h| h.account_id == s.id())
+        f.store()
+            .load_state(s.id(), &s.key)
             .unwrap()
             .last_sync_revision
     }
