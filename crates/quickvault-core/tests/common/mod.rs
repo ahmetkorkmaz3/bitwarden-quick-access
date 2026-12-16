@@ -211,3 +211,40 @@ pub async fn enable_totp(base: &Url, access_token: &str, password_hash: &str) ->
     .await;
     secret
 }
+
+/// Fetches the account API key (`client_id`, `client_secret`) from the test server. Test use only.
+/// The client id is `user.<user id>`; the user id is the `sub` claim of the access token.
+pub async fn fetch_api_key(
+    base: &Url,
+    access_token: &str,
+    password_hash: &str,
+) -> (String, String) {
+    let sub = access_token
+        .split('.')
+        .nth(1)
+        .and_then(|p| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(p)
+                .ok()
+        })
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["sub"].as_str().map(str::to_string))
+        .expect("access token has a sub claim");
+    let resp = reqwest::Client::new()
+        .post(base.join("api/accounts/api-key").unwrap())
+        .bearer_auth(access_token)
+        .json(&serde_json::json!({ "masterPasswordHash": password_hash }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert!(status.is_success(), "api-key request failed with {status}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let secret = v["apiKey"]
+        .as_str()
+        .or_else(|| v["ApiKey"].as_str())
+        .expect("apiKey in response")
+        .to_string();
+    (format!("user.{sub}"), secret)
+}

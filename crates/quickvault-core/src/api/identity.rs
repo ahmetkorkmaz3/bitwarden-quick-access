@@ -352,6 +352,70 @@ impl ApiClient {
         TokenResponse::try_from(raw)
     }
 
+    /// API-key grant (`client_credentials`). `client_id` has the form `user.<uuid>`.
+    pub async fn login_api_key(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        device: &DeviceIdentity,
+    ) -> Result<TokenResponse> {
+        let device_type = device.device_type.to_string();
+        let device_id = device.id.to_string();
+        // The body holds the API secret: keep it in zeroing memory.
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("grant_type", "client_credentials")
+            .append_pair("client_id", client_id)
+            .append_pair("client_secret", client_secret)
+            .append_pair("scope", "api")
+            .append_pair("deviceType", &device_type)
+            .append_pair("deviceIdentifier", &device_id)
+            .append_pair("deviceName", &device.name);
+        self.post_token_form(Zeroizing::new(form.finish()), &device_type)
+            .await
+            .map_err(api_key_error)
+    }
+
+    /// Refresh-token grant. The new answer carries a new refresh token: store it.
+    pub async fn refresh(
+        &self,
+        refresh_token: &str,
+        device: &DeviceIdentity,
+    ) -> Result<TokenResponse> {
+        let device_type = device.device_type.to_string();
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("grant_type", "refresh_token")
+            .append_pair("client_id", device.client_id.as_str())
+            .append_pair("refresh_token", refresh_token);
+        self.post_token_form(Zeroizing::new(form.finish()), &device_type)
+            .await
+    }
+
+    async fn post_token_form(
+        &self,
+        body: Zeroizing<String>,
+        device_type: &str,
+    ) -> Result<TokenResponse> {
+        let url = self.env.identity.join("connect/token").map_err(url_err)?;
+        let resp = self
+            .http
+            .post(url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json")
+            .header("Device-Type", device_type)
+            .body((*body).clone())
+            .send()
+            .await
+            .map_err(net_err)?;
+        let status = resp.status().as_u16();
+        let text = Zeroizing::new(resp.text().await.map_err(net_err)?);
+        if !(200..300).contains(&status) {
+            return Err(map_error(status, &text));
+        }
+        let raw: RawTokenResponse =
+            serde_json::from_str(&text).map_err(|_| Error::Crypto("invalid token response"))?;
+        TokenResponse::try_from(raw)
+    }
+
     /// Asks the server to mail a login code for email two-factor.
     pub async fn send_email_login_code(
         &self,
@@ -381,6 +445,26 @@ impl ApiClient {
     async fn post_json(&self, url: Url, body: &serde_json::Value) -> Result<reqwest::Response> {
         self.http.post(url).json(body).send().await.map_err(net_err)
     }
+}
+
+/// A rejected API key is a credentials problem. Bitwarden answers `invalid_client`; Vaultwarden
+/// answers 400 with "Invalid client_id" or "Incorrect client_secret" and an empty `error`.
+fn api_key_error(e: Error) -> Error {
+    if let Error::Server {
+        status: 400,
+        ref message,
+    } = e
+    {
+        let m = message.to_lowercase();
+        if m.contains("invalid_client")
+            || m.contains("invalid client_id")
+            || m.contains("invalid client_secret")
+            || m.contains("incorrect client_secret")
+        {
+            return Error::InvalidCredentials;
+        }
+    }
+    e
 }
 
 fn net_err(e: reqwest::Error) -> Error {
@@ -735,6 +819,87 @@ mod tests {
         assert_eq!(get(&f, "grant_type"), Some("password"));
         assert!(get(&f, "twoFactorToken").is_none());
         assert!(get(&f, "twoFactorProvider").is_none());
+    }
+
+    #[tokio::test]
+    async fn login_api_key_sends_client_credentials_form() {
+        let (base, h) = capture("200 OK", TOKEN_OK).await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Desktop);
+        client
+            .login_api_key("user.0000-fake", "fake/secret+=", &device)
+            .await
+            .unwrap();
+        let req = h.await.unwrap();
+        assert!(req.starts_with("POST /identity/connect/token "));
+        assert_eq!(
+            header_of(&req, "content-type").as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(header_of(&req, "device-type").as_deref(), Some("7"));
+        let f = form_of(&req);
+        assert_eq!(get(&f, "grant_type"), Some("client_credentials"));
+        assert_eq!(get(&f, "client_id"), Some("user.0000-fake"));
+        assert_eq!(get(&f, "client_secret"), Some("fake/secret+="));
+        assert_eq!(get(&f, "scope"), Some("api"));
+        assert_eq!(get(&f, "deviceType"), Some("7"));
+        assert_eq!(
+            get(&f, "deviceIdentifier"),
+            Some(device.id.to_string().as_str())
+        );
+        assert_eq!(get(&f, "deviceName"), Some("QuickVault"));
+        for absent in ["username", "password", "refresh_token"] {
+            assert!(get(&f, absent).is_none(), "{absent} must be absent");
+        }
+    }
+
+    #[tokio::test]
+    async fn login_api_key_maps_invalid_credentials() {
+        let (base, _h) = capture(
+            "400 Bad Request",
+            r#"{"error":"invalid_client","error_description":"Invalid client_secret"}"#,
+        )
+        .await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+        let r = client.login_api_key("user.x", "fake", &device).await;
+        assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn login_api_key_maps_vaultwarden_rejections() {
+        for message in ["Invalid client_id", "Incorrect client_secret"] {
+            let body = format!(
+                r#"{{"message":"{message}","errorModel":{{"message":"{message}","object":"error"}},"error":"","error_description":""}}"#
+            );
+            let (base, _h) = capture("400 Bad Request", Box::leak(body.into_boxed_str())).await;
+            let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+            let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+            let r = client.login_api_key("user.x", "fake", &device).await;
+            assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_sends_refresh_token_form() {
+        let (base, h) = capture("200 OK", TOKEN_OK).await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Desktop);
+        let t = client.refresh("fake-refresh+/=", &device).await.unwrap();
+        assert_eq!(&**t.access_token, "a");
+        let req = h.await.unwrap();
+        assert!(req.starts_with("POST /identity/connect/token "));
+        assert_eq!(
+            header_of(&req, "content-type").as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        let f = form_of(&req);
+        assert_eq!(get(&f, "grant_type"), Some("refresh_token"));
+        assert_eq!(get(&f, "client_id"), Some("desktop"));
+        assert_eq!(get(&f, "refresh_token"), Some("fake-refresh+/="));
+        for absent in ["username", "password", "client_secret", "scope"] {
+            assert!(get(&f, absent).is_none(), "{absent} must be absent");
+        }
     }
 
     #[tokio::test]

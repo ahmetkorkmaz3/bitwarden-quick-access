@@ -147,3 +147,93 @@ async fn totp_two_factor_login() {
     assert!(!t.access_token.is_empty());
     mk.decrypt_user_key(t.key.as_ref().unwrap()).unwrap();
 }
+
+#[tokio::test]
+async fn api_key_login_then_decrypt_with_master_password() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let email = common::unique_email();
+    common::register_user(
+        &base,
+        &email,
+        "correct horse",
+        Kdf::Pbkdf2 {
+            iterations: 600_000,
+        },
+    )
+    .await
+    .unwrap();
+    let api = client(&base);
+    let kdf = api.prelogin(&email).await.unwrap();
+    let mk = derive_master_key("correct horse", &email, &kdf).unwrap();
+    let hash = mk.password_hash("correct horse");
+    let device = DeviceIdentity::new_random(ClientId::Cli);
+    let plain = api
+        .login_password(&email, &hash, &device, None)
+        .await
+        .unwrap();
+    let (client_id, client_secret) = common::fetch_api_key(&base, &plain.access_token, &hash).await;
+    assert!(client_id.starts_with("user."));
+
+    let t = api
+        .login_api_key(&client_id, &client_secret, &device)
+        .await
+        .unwrap();
+    assert!(!t.access_token.is_empty());
+    // Vaultwarden may omit `Key` on the API-key grant. Then fall back to the key from the
+    // password login (same account, same protected user key).
+    let protected = t
+        .key
+        .as_ref()
+        .or(plain.key.as_ref())
+        .expect("a protected user key");
+    println!("API-key response carries Key: {}", t.key.is_some());
+    mk.decrypt_user_key(protected).unwrap();
+}
+
+#[tokio::test]
+async fn refresh_returns_new_access_token() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let email = common::unique_email();
+    common::register_user(
+        &base,
+        &email,
+        "correct horse",
+        Kdf::Pbkdf2 {
+            iterations: 600_000,
+        },
+    )
+    .await
+    .unwrap();
+    let api = client(&base);
+    let kdf = api.prelogin(&email).await.unwrap();
+    let mk = derive_master_key("correct horse", &email, &kdf).unwrap();
+    let device = DeviceIdentity::new_random(ClientId::Cli);
+    let t = api
+        .login_password(&email, &mk.password_hash("correct horse"), &device, None)
+        .await
+        .unwrap();
+    let r = api.refresh(&t.refresh_token, &device).await.unwrap();
+    assert!(!r.access_token.is_empty());
+    assert!(r.expires_in > 0);
+}
+
+#[tokio::test]
+async fn bad_api_key_returns_invalid_credentials() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let api = client(&base);
+    let device = DeviceIdentity::new_random(ClientId::Cli);
+    let r = api
+        .login_api_key(
+            &format!("user.{}", uuid::Uuid::new_v4()),
+            "not-a-real-secret",
+            &device,
+        )
+        .await;
+    assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");
+}

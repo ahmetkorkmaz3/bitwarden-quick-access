@@ -12,7 +12,7 @@ docker run -d --name "$NAME" \
   -e I_REALLY_WANT_VOLATILE_STORAGE=true \
   -e LOGIN_RATELIMIT_MAX_BURST=1000 \
   -e LOGIN_RATELIMIT_SECONDS=1 \
-  vaultwarden/server:latest >/dev/null
+  vaultwarden/server:1.37.5 >/dev/null
 
 for _ in $(seq 1 30); do
   if curl -fs "http://127.0.0.1:${PORT}/alive" >/dev/null 2>&1; then
