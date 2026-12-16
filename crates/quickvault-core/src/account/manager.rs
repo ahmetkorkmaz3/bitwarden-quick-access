@@ -1,6 +1,6 @@
 //! All accounts of the user: one search index over the unlocked ones, and the idle lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,6 +84,11 @@ pub struct AccountManager {
     /// The unlock epoch of each account at its last log out. A sync job of that epoch or
     /// an older one must not write its rotated refresh token back.
     logged_out: HashMap<Uuid, u64>,
+    /// Accounts whose log out could not write the empty refresh token: the old one may
+    /// still be on disk. Kept for the manager's life (until the write succeeds or the
+    /// account is removed), so a LogOut never turns into a Lock: the next unlock writes
+    /// the empty token first, and `sync_begin` is `SessionExpired` while the mark stays.
+    pending_log_out: HashSet<Uuid>,
 }
 
 /// Lets accounts share the one boxed clock of the manager.
@@ -134,6 +139,7 @@ impl AccountManager {
             epochs: HashMap::new(),
             last_epoch: 0,
             logged_out: HashMap::new(),
+            pending_log_out: HashSet::new(),
         })
     }
 
@@ -215,6 +221,9 @@ impl AccountManager {
     }
 
     fn after_unlock(&mut self, id: Uuid, was_unlocked: bool) -> Result<()> {
+        // A log out that could not write: forget the session first, before anything else
+        // can use it. The vault stays usable offline either way.
+        self.retry_log_out(id);
         if was_unlocked && self.epochs.contains_key(&id) {
             self.last_activity.insert(id, self.clock.now_unix());
             return Ok(());
@@ -286,8 +295,15 @@ impl AccountManager {
 
     /// Starts a sync: copies what the network part needs. Run the job without the
     /// manager's lock, then give the result to `sync_apply`. `Locked` when locked.
+    ///
+    /// An account with a log out that is still pending (its write failed) is
+    /// `SessionExpired`, without a request: a new login is needed.
     pub fn sync_begin(&mut self, id: Uuid) -> Result<SyncJob> {
         let pos = self.position(id)?;
+        if self.pending_log_out.contains(&id) {
+            self.retry_log_out(id);
+            return Err(Error::SessionExpired);
+        }
         let epoch = self.epochs.get(&id).copied().unwrap_or(0);
         self.accounts[pos].sync_job(&self.store, epoch)
     }
@@ -365,6 +381,7 @@ impl AccountManager {
         self.accounts.remove(pos);
         self.epochs.remove(&id);
         self.logged_out.remove(&id);
+        self.pending_log_out.remove(&id);
         Ok(())
     }
 
@@ -513,14 +530,28 @@ impl AccountManager {
         expired
     }
 
-    /// Clears the session of an unlocked account and locks it (`Account::log_out`). Best
-    /// effort: a failed write still locks. Jobs of the current epoch or older are not
-    /// applied afterwards.
+    /// Clears the session of an unlocked account and locks it (`Account::log_out`). A
+    /// failed write still locks, and the log out stays pending (`pending_log_out`). Jobs of
+    /// the current epoch or older are not applied afterwards.
     fn log_out(&mut self, id: Uuid) {
         let Ok(pos) = self.position(id) else { return };
         let epoch = self.epochs.get(&id).copied().unwrap_or(0);
         self.logged_out.insert(id, epoch);
-        let _ = self.accounts[pos].log_out(&self.store);
+        if self.accounts[pos].log_out(&self.store).is_err() {
+            self.pending_log_out.insert(id);
+        }
+    }
+
+    /// Writes the empty refresh token of a pending log out, when the account is unlocked
+    /// (the key is needed). The mark goes only when the write succeeds.
+    fn retry_log_out(&mut self, id: Uuid) {
+        if !self.pending_log_out.contains(&id) {
+            return;
+        }
+        let Ok(pos) = self.position(id) else { return };
+        if self.accounts[pos].clear_session(&self.store).is_ok() {
+            self.pending_log_out.remove(&id);
+        }
     }
 }
 
@@ -1086,6 +1117,53 @@ mod tests {
         f.advance(10 * 60);
         let got = m.tick();
         assert!(got.contains(&(b.id(), TimeoutAction::Lock)), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn log_out_write_failure_still_ends_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let store = f.store();
+        let a = seed_with_action(
+            &store,
+            "a@example.test",
+            1,
+            Region::Us,
+            &[(0xa1, "Github")],
+            Some((5, "logOut")),
+        );
+        let mut m = f.manager();
+        unlock(&mut m, &store, &a);
+        let dir = f
+            .dir
+            .path()
+            .join("qv/accounts")
+            .join(a.id().hyphenated().to_string());
+        let mode =
+            |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        // Writes into the account folder fail (no write bit): the log out cannot write.
+        mode(0o500);
+        f.advance(5 * 60);
+        assert_eq!(m.tick(), vec![(a.id(), TimeoutAction::LogOut)]);
+        assert!(!m.accounts()[0].unlocked);
+        assert_eq!(disk_token(&f, &a), "rt");
+        // Still failing: the unlock works (offline), and no sync starts.
+        unlock(&mut m, &store, &a);
+        assert!(m.accounts()[0].unlocked);
+        assert!(matches!(m.sync_begin(a.id()), Err(Error::SessionExpired)));
+        assert_eq!(disk_token(&f, &a), "rt");
+        m.lock(a.id());
+        mode(0o700);
+        // Writable again: the next unlock writes the empty token first.
+        unlock(&mut m, &store, &a);
+        assert_eq!(disk_token(&f, &a), "");
+        assert_eq!(m.search("github", None, 10).len(), 1);
+        // The session is over: the job fails without a request.
+        let (client, _base, handle) = serve(vec![]).await;
+        let done = m.sync_begin(a.id()).unwrap().run(&client).await;
+        assert!(matches!(m.sync_apply(done), Err(Error::SessionExpired)));
+        assert!(handle.await.unwrap().is_empty());
+        assert_eq!(disk_token(&f, &a), "");
     }
 
     #[tokio::test]

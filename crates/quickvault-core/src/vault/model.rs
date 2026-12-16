@@ -194,6 +194,74 @@ pub enum IdentityFieldName {
     LicenseNumber,
 }
 
+impl IdentityFieldName {
+    /// Every identity field, in declaration order (the order a summary lists them).
+    pub const ALL: [IdentityFieldName; 18] = {
+        use IdentityFieldName as N;
+        [
+            N::Title,
+            N::FirstName,
+            N::MiddleName,
+            N::LastName,
+            N::Address1,
+            N::Address2,
+            N::Address3,
+            N::City,
+            N::State,
+            N::PostalCode,
+            N::Country,
+            N::Company,
+            N::Email,
+            N::Phone,
+            N::Ssn,
+            N::Username,
+            N::PassportNumber,
+            N::LicenseNumber,
+        ]
+    };
+
+    /// The place of a variant in `ALL`. The match is exhaustive: a new variant does not
+    /// compile until it gets a place here, and the check below then needs it in `ALL`.
+    pub(crate) const fn position(self) -> usize {
+        use IdentityFieldName as N;
+        match self {
+            N::Title => 0,
+            N::FirstName => 1,
+            N::MiddleName => 2,
+            N::LastName => 3,
+            N::Address1 => 4,
+            N::Address2 => 5,
+            N::Address3 => 6,
+            N::City => 7,
+            N::State => 8,
+            N::PostalCode => 9,
+            N::Country => 10,
+            N::Company => 11,
+            N::Email => 12,
+            N::Phone => 13,
+            N::Ssn => 14,
+            N::Username => 15,
+            N::PassportNumber => 16,
+            N::LicenseNumber => 17,
+        }
+    }
+
+    /// True when `ALL` holds every variant once, in `position` order.
+    pub(crate) const fn all_is_complete() -> bool {
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            if Self::ALL[i].position() != i {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+// Compile-time check: a build with an incomplete or reordered `ALL` fails here.
+const _: () = assert!(IdentityFieldName::all_is_complete());
+
 impl IdentityEnc {
     /// The encrypted value of one identity field, if present.
     pub fn get(&self, name: IdentityFieldName) -> Option<&EncString> {
@@ -471,6 +539,14 @@ mod tests {
         assert_eq!(dec(&k, &l.username), "U");
         assert!(l.password.is_none());
         assert_eq!(l.uris[0].match_type, Some(Exact));
+    }
+
+    #[test]
+    fn identity_field_all_lists_every_variant_once() {
+        assert!(IdentityFieldName::all_is_complete());
+        for (i, n) in IdentityFieldName::ALL.into_iter().enumerate() {
+            assert_eq!(n.position(), i, "{n:?}");
+        }
     }
 
     #[test]

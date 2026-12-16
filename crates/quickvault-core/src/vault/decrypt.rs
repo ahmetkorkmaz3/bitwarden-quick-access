@@ -276,7 +276,7 @@ pub fn summarize(raw: &CipherRaw, keys: &KeyChain, account: Uuid) -> Result<Item
             (SummaryKind::Card, card_subtitle(c, &key))
         }
         Some(CipherKind::Identity(i)) => {
-            identity_fields = IDENTITY_FIELDS
+            identity_fields = IdentityFieldName::ALL
                 .into_iter()
                 .filter(|n| i.get(*n).is_some())
                 .collect();
@@ -327,31 +327,6 @@ pub fn summarize(raw: &CipherRaw, keys: &KeyChain, account: Uuid) -> Result<Item
         has_ssh_private_key,
     })
 }
-
-/// Every identity field, in the order the summary lists them.
-const IDENTITY_FIELDS: [IdentityFieldName; 18] = {
-    use IdentityFieldName as N;
-    [
-        N::Title,
-        N::FirstName,
-        N::MiddleName,
-        N::LastName,
-        N::Address1,
-        N::Address2,
-        N::Address3,
-        N::City,
-        N::State,
-        N::PostalCode,
-        N::Country,
-        N::Company,
-        N::Email,
-        N::Phone,
-        N::Ssn,
-        N::Username,
-        N::PassportNumber,
-        N::LicenseNumber,
-    ]
-};
 
 /// The card fields that `reveal` can give for this card (same presence rules).
 fn present_card_fields(c: &CardEnc) -> Vec<FieldRef> {

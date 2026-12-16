@@ -727,22 +727,30 @@ impl Account {
             .and_then(|s| timeout_action(&s.vault.policies))
     }
 
-    /// `TimeoutAction::LogOut`: forgets the session, then locks. The refresh token in the
-    /// sealed state on disk is replaced by an empty one (the vault cache, the usage counts
-    /// and the revision stay), so the vault still unlocks offline and the next sync is
-    /// `SessionExpired` without a request. The account stays listed. Locks also when the
-    /// write fails; the error is returned. A locked account is a no-op.
+    /// `TimeoutAction::LogOut`: forgets the session (`clear_session`), then locks. The
+    /// account stays listed. Locks also when the write fails; the error is returned, and
+    /// the caller must keep the log out pending (the old refresh token is still on disk).
+    /// A locked account is a no-op.
     pub(crate) fn log_out(&mut self, store: &AccountStore) -> Result<()> {
+        let r = self.clear_session(store);
+        self.lock();
+        r
+    }
+
+    /// Forgets the session of an unlocked account: the access token goes, and the refresh
+    /// token in the sealed state (memory and disk) becomes empty. The vault cache, the
+    /// usage counts and the revision stay, so the vault still unlocks offline and the next
+    /// sync is `SessionExpired` without a request. A failed write is returned; memory is
+    /// cleared anyway (and marked dirty, so `flush` retries). `Locked` when locked.
+    pub(crate) fn clear_session(&mut self, store: &AccountStore) -> Result<()> {
         let id = self.header.account_id;
-        let Some(state) = self.unlocked.as_mut() else {
-            return Ok(());
-        };
+        let state = self.state_mut()?;
         state.access_token = None;
         state.sealed.refresh_token = Zeroizing::new(String::new());
         state.sealed_dirty = true;
-        let r = store.save_state(id, &state.sealed, state.keys.user_key());
-        self.lock();
-        r
+        store.save_state(id, &state.sealed, state.keys.user_key())?;
+        state.sealed_dirty = false;
+        Ok(())
     }
 
     /// The sync revision in the sealed state (tests).
@@ -1568,12 +1576,11 @@ mod tests {
         assert!(!raw.contains("last_sync_revision"), "{raw}");
         assert_eq!(a.header().legacy_sync_revision, None);
         // The next sync starts from the migrated revision.
-        let (client, base, handle) = serve(vec![
+        let (client, _base, handle) = serve(vec![
             ("200 OK", token_json("at", "rt")),
             ("200 OK", "77".into()),
         ])
         .await;
-        let _ = base;
         assert!(!a.sync(&f.store, &client).await.unwrap().changed);
         assert_eq!(lines(&handle.await.unwrap()), [TOKEN, REV]);
     }
