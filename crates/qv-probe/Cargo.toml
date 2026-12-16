@@ -1,0 +1,32 @@
+[package]
+name = "qv-probe"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Terminal tool that tries Bitwarden logins against real servers (no vault content is printed)"
+
+[dependencies]
+quickvault-core = { path = "../quickvault-core" }
+clap = { version = "4.6.10", features = ["derive"] }
+rpassword = "7.5.5"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros"] }
+serde_json = "1.0.157"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+url = "2.5.9"
+dirs = "7.0.0"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tokio = { version = "1.54.2", features = ["rt", "macros", "time", "net", "io-util"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+# The shared Vaultwarden helpers in quickvault-core/tests/common need these.
+serde_json = "1.0.157"
+url = "2.5.9"
+base64 = "0.23.1"
+rsa = "0.10.0"
+rand = "0.10.5"
+hmac = "0.13.0"
+sha1 = "0.11"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
