@@ -81,6 +81,15 @@ impl FromStr for EncString {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for EncString {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        // Never echo the value: it may be a secret ciphertext.
+        s.parse()
+            .map_err(|_| serde::de::Error::custom("invalid EncString"))
+    }
+}
+
 impl fmt::Display for EncString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

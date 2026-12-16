@@ -467,11 +467,11 @@ fn api_key_error(e: Error) -> Error {
     e
 }
 
-fn net_err(e: reqwest::Error) -> Error {
+pub(crate) fn net_err(e: reqwest::Error) -> Error {
     Error::Network(e.without_url().to_string())
 }
 
-fn url_err(_: url::ParseError) -> Error {
+pub(crate) fn url_err(_: url::ParseError) -> Error {
     Error::Network("invalid server URL".to_string())
 }
 

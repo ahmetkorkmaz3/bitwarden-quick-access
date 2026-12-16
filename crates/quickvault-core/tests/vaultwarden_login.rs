@@ -237,3 +237,84 @@ async fn bad_api_key_returns_invalid_credentials() {
         .await;
     assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");
 }
+
+// ---- sync and key chain ----
+
+use quickvault_core::session::KeyChain;
+
+async fn sync_for(base: &Url, user: &common::TestUser) -> quickvault_core::api::sync::SyncResponse {
+    client(base).sync(&user.access_token).await.unwrap()
+}
+
+#[tokio::test]
+async fn sync_decrypts_personal_cipher_name() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let user = common::register_test_user(&base).await;
+    common::create_cipher(&base, &user.access_token, &user.user_key, "GitHub", None).await;
+    let s = sync_for(&base, &user).await;
+    assert_eq!(s.profile.email, user.email);
+    assert_eq!(s.ciphers.len(), 1);
+    let chain = KeyChain::build(user.user_key.clone(), &s.profile).unwrap();
+    let c = &s.ciphers[0];
+    assert!(c.organization_id.is_none());
+    let key = chain.key_for(c).unwrap();
+    assert_eq!(&*c.name.decrypt_to_string(&key).unwrap(), "GitHub");
+}
+
+#[tokio::test]
+async fn sync_decrypts_org_cipher_name() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let user = common::register_test_user(&base).await;
+    let org = common::create_org(&base, &user, "QV Org").await;
+    common::create_cipher(
+        &base,
+        &user.access_token,
+        &user.user_key,
+        "Shared DB",
+        Some(&org),
+    )
+    .await;
+    let s = sync_for(&base, &user).await;
+    assert_eq!(s.profile.organizations.len(), 1);
+    assert_eq!(s.collections.len(), 1);
+    let chain = KeyChain::build(user.user_key.clone(), &s.profile).unwrap();
+    let c = &s.ciphers[0];
+    assert_eq!(
+        c.organization_id.map(|u| u.to_string()),
+        Some(org.id.clone())
+    );
+    let key = chain.key_for(c).unwrap();
+    assert_eq!(&*c.name.decrypt_to_string(&key).unwrap(), "Shared DB");
+    // The user key must not open an org item.
+    assert!(c.name.decrypt_to_string(&user.user_key).is_err());
+}
+
+#[tokio::test]
+async fn cipher_with_item_key_decrypts() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let user = common::register_test_user(&base).await;
+    common::create_cipher_with_item_key(&base, &user.access_token, &user.user_key, "Keyed").await;
+    let s = sync_for(&base, &user).await;
+    let chain = KeyChain::build(user.user_key.clone(), &s.profile).unwrap();
+    let c = &s.ciphers[0];
+    assert!(c.key.is_some());
+    // The user key alone cannot read the name; the item key can.
+    assert!(c.name.decrypt_to_string(&user.user_key).is_err());
+    let key = chain.key_for(c).unwrap();
+    assert_eq!(&*c.name.decrypt_to_string(&key).unwrap(), "Keyed");
+}
+
+#[tokio::test]
+async fn sync_with_bad_token_is_server_error() {
+    let Some(base) = common::vaultwarden_url() else {
+        return;
+    };
+    let r = client(&base).sync("not-a-token").await;
+    assert!(matches!(r, Err(Error::Server { status: 401, .. })), "{r:?}");
+}

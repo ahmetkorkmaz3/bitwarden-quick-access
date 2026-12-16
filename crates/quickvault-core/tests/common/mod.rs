@@ -1,7 +1,10 @@
 //! Helpers for integration tests against a local Vaultwarden (see scripts/vaultwarden-up.sh).
 #![allow(dead_code)]
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use quickvault_core::crypto::{derive_master_key, EncString, Kdf, SymmetricKey};
 use quickvault_core::{Error, Result};
 use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
@@ -27,16 +30,64 @@ pub fn unique_email() -> String {
 
 /// Registers a new account on the test server. Test use only.
 pub async fn register_user(base: &Url, email: &str, password: &str, kdf: Kdf) -> Result<()> {
+    register_inner(base, email, password, kdf).await.map(|_| ())
+}
+
+/// A registered and logged-in test account.
+pub struct TestUser {
+    pub email: String,
+    pub password: String,
+    pub access_token: String,
+    pub user_key: SymmetricKey,
+    pub public_key: rsa::PublicKey,
+}
+
+/// Registers a fresh account (PBKDF2) and logs in. Test use only.
+pub async fn register_test_user(base: &Url) -> TestUser {
+    use quickvault_core::api::{ApiClient, Environment, Region};
+    use quickvault_core::device::{ClientId, DeviceIdentity};
+    let email = unique_email();
+    let password = "correct horse".to_string();
+    let kdf = Kdf::Pbkdf2 {
+        iterations: 600_000,
+    };
+    let (user_key, public_key) = register_inner(base, &email, &password, kdf.clone())
+        .await
+        .expect("register");
+    let api = ApiClient::new(Environment::from_region(&Region::SelfHosted(base.clone())));
+    let mk = derive_master_key(&password, &email, &kdf).unwrap();
+    let t = api
+        .login_password(
+            &email,
+            &mk.password_hash(&password),
+            &DeviceIdentity::new_random(ClientId::Cli),
+            None,
+        )
+        .await
+        .expect("login");
+    TestUser {
+        email,
+        password,
+        access_token: t.access_token.to_string(),
+        user_key,
+        public_key,
+    }
+}
+
+async fn register_inner(
+    base: &Url,
+    email: &str,
+    password: &str,
+    kdf: Kdf,
+) -> Result<(SymmetricKey, rsa::PublicKey)> {
     let master_key = derive_master_key(password, email, &kdf)?;
     let user_key = SymmetricKey::generate();
     let protected_key = EncString::encrypt(&user_key.to_bytes(), &master_key.stretch());
 
     let mut rng = rand::rng();
     let private = PrivateKey::new(&mut rng, 2048).expect("RSA key generation");
-    let public_der = private
-        .to_public_key()
-        .to_public_key_der()
-        .expect("SPKI encoding");
+    let public_key = private.to_public_key();
+    let public_der = public_key.to_public_key_der().expect("SPKI encoding");
     let private_der = private.to_pkcs8_der().expect("PKCS#8 encoding");
     let enc_private = EncString::encrypt(private_der.as_bytes(), &user_key);
 
@@ -93,7 +144,7 @@ pub async fn register_user(base: &Url, email: &str, password: &str, kdf: Kdf) ->
             continue;
         }
         return if (200..300).contains(&status) {
-            Ok(())
+            Ok((user_key, public_key))
         } else {
             Err(failed(status, &text))
         };
@@ -130,7 +181,7 @@ pub async fn register_user(base: &Url, email: &str, password: &str, kdf: Kdf) ->
     });
     let (status, text) = post("identity/accounts/register/finish", finish_body).await?;
     if (200..300).contains(&status) {
-        Ok(())
+        Ok((user_key, public_key))
     } else {
         Err(failed(status, &text))
     }
@@ -247,4 +298,179 @@ pub async fn fetch_api_key(
         .expect("apiKey in response")
         .to_string();
     (format!("user.{sub}"), secret)
+}
+
+// ---- vault item helpers (create items in the local test server only) ----
+
+fn enc(plain: &str, key: &SymmetricKey) -> String {
+    EncString::encrypt(plain.as_bytes(), key).to_string()
+}
+
+async fn post_ok(
+    base: &Url,
+    token: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let resp = reqwest::Client::new()
+        .post(base.join(path).unwrap())
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert!(status.is_success(), "{path} failed with {status}: {text}");
+    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+}
+
+/// A test organization: its id, symmetric key and default collection.
+pub struct TestOrg {
+    pub id: String,
+    pub key: SymmetricKey,
+    pub collection_id: String,
+}
+
+/// User id: the `sub` claim of the access token.
+fn token_sub(access_token: &str) -> String {
+    access_token
+        .split('.')
+        .nth(1)
+        .and_then(|p| URL_SAFE_NO_PAD.decode(p).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["sub"].as_str().map(str::to_string))
+        .expect("access token has a sub claim")
+}
+
+fn login_item(name: &str, key: &SymmetricKey, token: &str) -> serde_json::Value {
+    serde_json::json!({
+        // Required by Vaultwarden 1.37 (web client >= 2025.6.0 sends it).
+        "encryptedFor": token_sub(token),
+        "type": 1,
+        "name": enc(name, key),
+        "notes": null,
+        "favorite": false,
+        "reprompt": 0,
+        "login": {
+            "username": enc("user", key),
+            "password": enc("hunter2", key),
+            "totp": null,
+            "uris": [{ "uri": enc("https://example.test", key), "match": null }],
+        },
+        "fields": [],
+    })
+}
+
+/// Creates a login item. With `org`, the item goes into the org's collection and is
+/// encrypted with the org key (the way the web client does it).
+pub async fn create_cipher(
+    base: &Url,
+    token: &str,
+    user_key: &SymmetricKey,
+    name: &str,
+    org: Option<&TestOrg>,
+) {
+    match org {
+        None => {
+            post_ok(
+                base,
+                token,
+                "api/ciphers",
+                login_item(name, user_key, token),
+            )
+            .await;
+        }
+        Some(org) => {
+            let mut cipher = login_item(name, &org.key, token);
+            cipher["organizationId"] = serde_json::json!(org.id);
+            post_ok(
+                base,
+                token,
+                "api/ciphers/create",
+                serde_json::json!({ "cipher": cipher, "collectionIds": [org.collection_id] }),
+            )
+            .await;
+        }
+    }
+}
+
+/// Creates a personal item whose fields are encrypted with a random item key. The item key
+/// is stored in `key`, encrypted with the user key.
+pub async fn create_cipher_with_item_key(
+    base: &Url,
+    token: &str,
+    user_key: &SymmetricKey,
+    name: &str,
+) {
+    let item_key = SymmetricKey::generate();
+    let mut cipher = login_item(name, &item_key, token);
+    cipher["key"] =
+        serde_json::json!(EncString::encrypt(&item_key.to_bytes(), user_key).to_string());
+    post_ok(base, token, "api/ciphers", cipher).await;
+}
+
+/// Creates an organization with one collection named "Default". Test use only.
+pub async fn create_org(base: &Url, user: &TestUser, name: &str) -> TestOrg {
+    let org_key = SymmetricKey::generate();
+    let wrapped = user
+        .public_key
+        .oaep_encrypt::<sha1::Sha1>(&org_key.to_bytes())
+        .expect("RSA-OAEP encrypt");
+    let mut rng = rand::rng();
+    let org_private = PrivateKey::new(&mut rng, 2048).expect("RSA key generation");
+    let org_public_der = org_private
+        .to_public_key()
+        .to_public_key_der()
+        .expect("SPKI encoding");
+    let org_private_der = org_private.to_pkcs8_der().expect("PKCS#8 encoding");
+    let created = post_ok(
+        base,
+        &user.access_token,
+        "api/organizations",
+        serde_json::json!({
+            "name": name,
+            "billingEmail": user.email,
+            "collectionName": enc("Default", &org_key),
+            "key": format!("4.{}", STANDARD.encode(wrapped)),
+            "keys": {
+                "publicKey": STANDARD.encode(org_public_der.as_bytes()),
+                "encryptedPrivateKey": enc_bytes(org_private_der.as_bytes(), &org_key),
+            },
+            "planType": 0,
+            "initiationPath": "QuickVault test",
+        }),
+    )
+    .await;
+    let id = created["id"]
+        .as_str()
+        .or_else(|| created["Id"].as_str())
+        .expect("org id")
+        .to_string();
+    let cols = reqwest::Client::new()
+        .get(
+            base.join(&format!("api/organizations/{id}/collections"))
+                .unwrap(),
+        )
+        .bearer_auth(&user.access_token)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let collection_id = cols["data"][0]["id"]
+        .as_str()
+        .or_else(|| cols["Data"][0]["Id"].as_str())
+        .expect("collection id")
+        .to_string();
+    TestOrg {
+        id,
+        key: org_key,
+        collection_id,
+    }
+}
+
+fn enc_bytes(plain: &[u8], key: &SymmetricKey) -> String {
+    EncString::encrypt(plain, key).to_string()
 }
