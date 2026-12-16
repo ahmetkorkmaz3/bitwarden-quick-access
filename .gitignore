@@ -2,3 +2,6 @@
 target/
 .env
 *.local.toml
+app/QuickVaultCore/Generated/
+app/QuickVault.xcodeproj/
+build/

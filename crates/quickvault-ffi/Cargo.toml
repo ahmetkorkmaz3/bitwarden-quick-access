@@ -1,0 +1,30 @@
+[package]
+name = "quickvault-ffi"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "quickvault_ffi"
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[dependencies]
+quickvault-core = { path = "../quickvault-core" }
+uniffi = { version = "0.33", features = ["tokio"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt", "sync", "time"] }
+url = "2.5.9"
+uuid = "1.29.3"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+base64 = "0.23.1"
+hmac = "0.13.0"
+sha1 = "0.11"
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+rsa = "0.10.0"
+serde_json = "1.0.157"
+tempfile = "3"
+tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
