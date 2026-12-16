@@ -2,6 +2,10 @@
 # Starts a throwaway Vaultwarden server for integration tests on 127.0.0.1:8099.
 set -euo pipefail
 
+# Rate limits are raised for the test suite only. LOGIN_RATELIMIT_* covers
+# /identity/connect/token; UNAUTHENTICATED_RATELIMIT_* (present in 1.37.5) covers the
+# unauthenticated endpoints: prelogin and register/send-verification-email, register/finish.
+
 NAME=qv-vaultwarden
 PORT=8099
 
@@ -12,6 +16,8 @@ docker run -d --name "$NAME" \
   -e I_REALLY_WANT_VOLATILE_STORAGE=true \
   -e LOGIN_RATELIMIT_MAX_BURST=1000 \
   -e LOGIN_RATELIMIT_SECONDS=1 \
+  -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+  -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
   vaultwarden/server:1.37.5 >/dev/null
 
 for _ in $(seq 1 30); do
