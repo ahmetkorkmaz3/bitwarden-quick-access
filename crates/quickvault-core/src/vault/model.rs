@@ -171,6 +171,57 @@ presence_debug!(IdentityEnc {
     license_number
 });
 
+/// Names one field of an identity item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IdentityFieldName {
+    Title,
+    FirstName,
+    MiddleName,
+    LastName,
+    Address1,
+    Address2,
+    Address3,
+    City,
+    State,
+    PostalCode,
+    Country,
+    Company,
+    Email,
+    Phone,
+    Ssn,
+    Username,
+    PassportNumber,
+    LicenseNumber,
+}
+
+impl IdentityEnc {
+    /// The encrypted value of one identity field, if present.
+    pub fn get(&self, name: IdentityFieldName) -> Option<&EncString> {
+        use IdentityFieldName as N;
+        match name {
+            N::Title => &self.title,
+            N::FirstName => &self.first_name,
+            N::MiddleName => &self.middle_name,
+            N::LastName => &self.last_name,
+            N::Address1 => &self.address1,
+            N::Address2 => &self.address2,
+            N::Address3 => &self.address3,
+            N::City => &self.city,
+            N::State => &self.state,
+            N::PostalCode => &self.postal_code,
+            N::Country => &self.country,
+            N::Company => &self.company,
+            N::Email => &self.email,
+            N::Phone => &self.phone,
+            N::Ssn => &self.ssn,
+            N::Username => &self.username,
+            N::PassportNumber => &self.passport_number,
+            N::LicenseNumber => &self.license_number,
+        }
+        .as_ref()
+    }
+}
+
 #[derive(Clone)]
 pub struct SshKeyEnc {
     pub private_key: Option<EncString>,

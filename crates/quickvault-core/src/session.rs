@@ -55,6 +55,16 @@ impl KeyChain {
         })
     }
 
+    /// Test chain with the given user key and organization keys (no RSA step).
+    #[cfg(test)]
+    pub(crate) fn for_tests(user: SymmetricKey, orgs: Vec<(Uuid, SymmetricKey)>) -> KeyChain {
+        KeyChain {
+            user,
+            orgs: orgs.into_iter().collect(),
+            failed_orgs: Vec::new(),
+        }
+    }
+
     /// Organizations whose key could not be decrypted.
     pub fn failed_orgs(&self) -> &[Uuid] {
         &self.failed_orgs

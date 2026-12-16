@@ -41,6 +41,12 @@ fn lenient_uuid<'de, D: serde::Deserializer<'de>>(
     Ok(v.and_then(|v| v.as_str().and_then(|s| s.parse().ok())))
 }
 
+/// Reads a flag; null or a value that is not a boolean becomes `false`.
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
 /// The account profile of a sync. `Debug` hides the email.
 #[derive(Clone, Deserialize)]
 #[serde(try_from = "RawProfile")]
@@ -140,7 +146,13 @@ pub struct CipherRaw {
         deserialize_with = "lenient_enc_string"
     )]
     pub notes: Option<EncString>,
-    #[serde(rename = "favorite", alias = "Favorite", default)]
+    /// `false` when absent, null or not a boolean.
+    #[serde(
+        rename = "favorite",
+        alias = "Favorite",
+        default,
+        deserialize_with = "lenient_bool"
+    )]
     pub favorite: bool,
     /// `None` when absent or not a valid UUID.
     #[serde(
@@ -413,6 +425,28 @@ mod tests {
         assert_eq!(orgs.len(), 3);
         assert!(orgs[0].key.is_none() && orgs[1].key.is_none() && orgs[2].key.is_some());
         assert_eq!(s.profile.skipped_orgs, 2);
+    }
+
+    #[test]
+    fn odd_favorite_value_keeps_cipher() {
+        let cases = [
+            (serde_json::Value::Null, false),
+            (serde_json::json!("yes"), false),
+            (serde_json::json!(1), false),
+            (serde_json::json!({}), false),
+            (serde_json::json!(true), true),
+            (serde_json::json!(false), false),
+        ];
+        for (fav, want) in cases {
+            let c = serde_json::json!({ "id": UUID, "type": 1, "name": enc(), "favorite": fav });
+            let s = serde_json::json!({
+                "profile": { "id": UUID, "email": "a@b.c", "key": enc() },
+                "ciphers": [c],
+            });
+            let s = SyncResponse::from_json(&s.to_string()).unwrap();
+            assert_eq!(s.skipped_ciphers, 0, "{fav}");
+            assert_eq!(s.ciphers[0].favorite, want, "{fav}");
+        }
     }
 
     #[test]
