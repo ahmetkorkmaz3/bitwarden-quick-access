@@ -473,3 +473,24 @@ pub async fn create_org(base: &Url, user: &TestUser, name: &str) -> TestOrg {
 fn enc_bytes(plain: &[u8], key: &SymmetricKey) -> String {
     EncString::encrypt(plain, key).to_string()
 }
+
+/// Changes the master password on the test server (Vaultwarden 1.37.5
+/// `POST /api/accounts/password`, `ChangePassData` in `src/api/core/accounts.rs`: the legacy
+/// form `masterPasswordHash` + `newMasterPasswordHash` + `key`). The user key stays the
+/// same; only its wrap changes. Test use only.
+pub async fn change_password(base: &Url, user: &TestUser, kdf: &Kdf, new_password: &str) {
+    let old_mk = derive_master_key(&user.password, &user.email, kdf).unwrap();
+    let new_mk = derive_master_key(new_password, &user.email, kdf).unwrap();
+    let new_key = EncString::encrypt(&user.user_key.to_bytes(), &new_mk.stretch());
+    post_ok(
+        base,
+        &user.access_token,
+        "api/accounts/password",
+        serde_json::json!({
+            "masterPasswordHash": old_mk.password_hash(&user.password).as_str(),
+            "newMasterPasswordHash": new_mk.password_hash(new_password).as_str(),
+            "key": new_key.to_string(),
+        }),
+    )
+    .await;
+}

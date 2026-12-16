@@ -29,12 +29,17 @@ pub struct DeviceIdentity {
 
 impl DeviceIdentity {
     pub fn new_random(client_id: ClientId) -> DeviceIdentity {
+        DeviceIdentity::with_id(Uuid::new_v4(), client_id)
+    }
+
+    /// The identity of a known device id (for example the one stored in an account header).
+    pub fn with_id(id: Uuid, client_id: ClientId) -> DeviceIdentity {
         let device_type = match client_id {
             ClientId::Cli => 24,    // MacOsCLI
             ClientId::Desktop => 7, // MacOsDesktop
         };
         DeviceIdentity {
-            id: Uuid::new_v4(),
+            id,
             name: "QuickVault".to_string(),
             device_type,
             client_id,
@@ -62,5 +67,11 @@ mod tests {
         let a = DeviceIdentity::new_random(ClientId::Cli);
         let b = DeviceIdentity::new_random(ClientId::Cli);
         assert_ne!(a.id, b.id);
+        let id = Uuid::new_v4();
+        let c = DeviceIdentity::with_id(id, ClientId::Desktop);
+        assert_eq!(
+            (c.id, c.device_type, c.name.as_str()),
+            (id, 7, "QuickVault")
+        );
     }
 }

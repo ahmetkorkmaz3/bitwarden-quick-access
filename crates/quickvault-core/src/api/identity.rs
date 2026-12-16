@@ -53,6 +53,22 @@ pub struct PreloginResponse {
     parallelism: Option<u32>,
 }
 
+/// A `Kdf` from the numbered form the server uses (0 = PBKDF2, 1 = Argon2id), with the
+/// same range checks as prelogin.
+pub(crate) fn kdf_from_parts(
+    kdf: u8,
+    iterations: Option<u32>,
+    memory: Option<u32>,
+    parallelism: Option<u32>,
+) -> Result<Kdf> {
+    Kdf::try_from(PreloginResponse {
+        kdf,
+        iterations,
+        memory,
+        parallelism,
+    })
+}
+
 fn in_range(v: u32, min: u32, max: u32) -> bool {
     (min..=max).contains(&v)
 }

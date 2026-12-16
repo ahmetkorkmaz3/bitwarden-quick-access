@@ -106,16 +106,36 @@ pub enum RevealPurpose {
     Fill,
 }
 
+/// How long a `RepromptGrant` stays valid after it is issued.
+pub const REPROMPT_GRANT_TTL_SECS: u64 = 5 * 60;
+
 /// Proof that the user typed the master password again for a reprompt item.
-/// Only the crate makes one.
+/// Only the crate makes one. It is bound to one account and expires
+/// `REPROMPT_GRANT_TTL_SECS` after it is issued.
 pub struct RepromptGrant {
-    _private: (),
+    account: Uuid,
+    expires_at: u64,
 }
 
 impl RepromptGrant {
+    pub(crate) fn issue(account: Uuid, now_unix: u64) -> RepromptGrant {
+        RepromptGrant {
+            account,
+            expires_at: now_unix.saturating_add(REPROMPT_GRANT_TTL_SECS),
+        }
+    }
+
+    /// True for a grant of `account` that has not expired at `now_unix`.
+    pub(crate) fn is_valid_for(&self, account: Uuid, now_unix: u64) -> bool {
+        self.account == account && now_unix < self.expires_at
+    }
+
     #[cfg(test)]
     pub(crate) fn new_for_tests() -> RepromptGrant {
-        RepromptGrant { _private: () }
+        RepromptGrant {
+            account: Uuid::nil(),
+            expires_at: u64::MAX,
+        }
     }
 }
 
@@ -142,9 +162,10 @@ pub fn sensitivity(field: FieldRef, custom_kind: Option<FieldKind>) -> FieldSens
     use FieldSensitivity::*;
     use IdentityFieldName as N;
     match field {
-        FieldRef::Password => Password,
-        FieldRef::Totp
-        | FieldRef::Notes
+        // The TOTP seed follows "hide password" like the password (it lets anyone make
+        // codes forever). `Account::totp` still makes the code through the fill path.
+        FieldRef::Password | FieldRef::Totp => Password,
+        FieldRef::Notes
         | FieldRef::CardNumber
         | FieldRef::CardCode
         | FieldRef::SshPrivateKey
@@ -279,7 +300,10 @@ const NOT_PRESENT: Error = Error::Protocol("field not present");
 
 /// Decrypts one field. See `FieldSensitivity` for the reprompt and hide-password rules.
 /// A field the item does not have is `Protocol("field not present")`.
-pub fn reveal(
+///
+/// This takes any grant as proof: the caller (`Account::reveal`) first drops a grant of
+/// another account or an expired one. So it is crate-private.
+pub(crate) fn reveal(
     raw: &CipherRaw,
     keys: &KeyChain,
     field: FieldRef,
@@ -751,9 +775,19 @@ mod tests {
             rev(&c, &keys, FieldRef::Password, RevealPurpose::Fill, None).unwrap(),
             PASSWORD
         );
-        // Username and TOTP are not covered by "hide password".
+        // Username is not covered by "hide password".
         assert!(rev(&c, &keys, FieldRef::Username, RevealPurpose::Copy, None).is_ok());
-        assert!(rev(&c, &keys, FieldRef::Totp, RevealPurpose::Copy, None).is_ok());
+        // The TOTP seed follows "hide password" like the password: fill only.
+        for p in [RevealPurpose::Display, RevealPurpose::Copy] {
+            assert!(matches!(
+                reveal(&c, &keys, FieldRef::Totp, p, None),
+                Err(Error::PasswordHidden)
+            ));
+        }
+        assert_eq!(
+            rev(&c, &keys, FieldRef::Totp, RevealPurpose::Fill, None).unwrap(),
+            TOTP
+        );
         // Reprompt is checked as well: a hidden reprompt password needs a grant to fill.
         let c = login(&k, json!({ "viewPassword": false, "reprompt": 1 }));
         assert!(matches!(
@@ -877,7 +911,7 @@ mod tests {
         let table: &[(FieldRef, Option<FieldKind>, FieldSensitivity)] = &[
             (FieldRef::Username, None, Plain),
             (FieldRef::Password, None, Password),
-            (FieldRef::Totp, None, Secret),
+            (FieldRef::Totp, None, Password),
             (FieldRef::Notes, None, Secret),
             (FieldRef::CardNumber, None, Secret),
             (FieldRef::CardCode, None, Secret),
@@ -920,6 +954,18 @@ mod tests {
                 "{n:?}"
             );
         }
+    }
+
+    #[test]
+    fn grant_is_bound_to_account_and_expires() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let g = RepromptGrant::issue(a, 1000);
+        assert!(g.is_valid_for(a, 1000));
+        assert!(g.is_valid_for(a, 1000 + REPROMPT_GRANT_TTL_SECS - 1));
+        assert!(!g.is_valid_for(a, 1000 + REPROMPT_GRANT_TTL_SECS));
+        assert!(!g.is_valid_for(b, 1000));
+        assert_eq!(format!("{g:?}"), "RepromptGrant");
     }
 
     #[test]

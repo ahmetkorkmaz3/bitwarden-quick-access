@@ -65,6 +65,11 @@ impl KeyChain {
         }
     }
 
+    /// The user key (the account's root key in memory).
+    pub(crate) fn user_key(&self) -> &SymmetricKey {
+        &self.user
+    }
+
     /// Organizations whose key could not be decrypted.
     pub fn failed_orgs(&self) -> &[Uuid] {
         &self.failed_orgs

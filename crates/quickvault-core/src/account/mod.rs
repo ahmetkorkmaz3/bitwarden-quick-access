@@ -1,0 +1,28 @@
+//! One Bitwarden account: lock, unlock, sync and the policies that apply to it.
+
+#[allow(clippy::module_inception)]
+mod account;
+pub mod policy;
+
+pub use account::{Account, SyncOutcome};
+pub use policy::max_vault_timeout;
+
+/// Source of the current time. Injected so tests can move time (grant expiry, and the
+/// lock timer of the account manager).
+pub trait Clock: Send + Sync {
+    /// Seconds since the Unix epoch.
+    fn now_unix(&self) -> u64;
+}
+
+/// The system wall clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+}

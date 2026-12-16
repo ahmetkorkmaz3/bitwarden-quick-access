@@ -2,10 +2,14 @@
 
 use serde::Deserialize;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::client::{map_error, ApiClient};
 use super::client::{net_err, url_err};
-use crate::crypto::EncString;
+use std::str::FromStr;
+
+use super::identity::kdf_from_parts;
+use crate::crypto::{EncString, Kdf};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -232,6 +236,82 @@ pub struct SyncResponse {
     pub collections: Vec<CollectionRaw>,
     pub policies: Vec<PolicyRaw>,
     pub skipped_ciphers: usize,
+    /// The current master-password unlock data, when the server sends it (`None` for older
+    /// servers or a malformed value).
+    pub master_password_unlock: Option<MasterPasswordUnlock>,
+}
+
+/// `userDecryption.masterPasswordUnlock` of the sync answer: what a master password needs
+/// to open the user key. Bitwarden: `MasterPasswordUnlockResponseModel` and
+/// `MasterPasswordUnlockKdfResponseModel` in bitwarden/server at
+/// 1115778cd68190375a909d700483ba70c0d7e9bd
+/// (`src/Core/KeyManagement/Models/Api/Response/`); Vaultwarden 1.37.5 sends the same
+/// object (`sync` in `src/api/core/ciphers.rs`), with `masterKeyWrappedUserKey` as a
+/// second name for the key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MasterPasswordUnlock {
+    pub kdf: Kdf,
+    pub protected_user_key: EncString,
+    /// The KDF salt (the account email at the time the key was wrapped).
+    pub salt: String,
+}
+
+impl std::fmt::Debug for MasterPasswordUnlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasterPasswordUnlock")
+            .field("kdf", &self.kdf)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
+struct RawMasterPasswordUnlock {
+    #[serde(rename = "kdf", alias = "Kdf")]
+    kdf: RawUnlockKdf,
+    #[serde(
+        rename = "masterKeyEncryptedUserKey",
+        alias = "MasterKeyEncryptedUserKey",
+        alias = "masterKeyWrappedUserKey",
+        alias = "MasterKeyWrappedUserKey"
+    )]
+    key: String,
+    #[serde(rename = "salt", alias = "Salt")]
+    salt: String,
+}
+
+#[derive(Deserialize)]
+struct RawUnlockKdf {
+    #[serde(rename = "kdfType", alias = "KdfType")]
+    kdf_type: u8,
+    #[serde(rename = "iterations", alias = "Iterations")]
+    iterations: Option<u32>,
+    #[serde(rename = "memory", alias = "Memory", default)]
+    memory: Option<u32>,
+    #[serde(rename = "parallelism", alias = "Parallelism", default)]
+    parallelism: Option<u32>,
+}
+
+impl MasterPasswordUnlock {
+    /// Reads `userDecryption.masterPasswordUnlock`. Anything missing or invalid is `None`.
+    fn from_sync(user_decryption: Option<&serde_json::Value>) -> Option<MasterPasswordUnlock> {
+        let v = user_decryption?;
+        let v = v
+            .get("masterPasswordUnlock")
+            .or_else(|| v.get("MasterPasswordUnlock"))?;
+        let raw: RawMasterPasswordUnlock = serde_json::from_value(v.clone()).ok()?;
+        let kdf = kdf_from_parts(
+            raw.kdf.kdf_type,
+            raw.kdf.iterations,
+            raw.kdf.memory,
+            raw.kdf.parallelism,
+        )
+        .ok()?;
+        Some(MasterPasswordUnlock {
+            kdf,
+            protected_user_key: EncString::from_str(&raw.key).ok()?,
+            salt: raw.salt,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -246,6 +326,8 @@ struct RawSync {
     collections: Vec<CollectionRaw>,
     #[serde(rename = "policies", alias = "Policies", default)]
     policies: Vec<PolicyRaw>,
+    #[serde(rename = "userDecryption", alias = "UserDecryption", default)]
+    user_decryption: Option<serde_json::Value>,
 }
 
 impl SyncResponse {
@@ -267,15 +349,21 @@ impl SyncResponse {
             folders: raw.folders,
             collections: raw.collections,
             policies: raw.policies,
+            master_password_unlock: MasterPasswordUnlock::from_sync(raw.user_decryption.as_ref()),
         })
     }
 }
 
 impl ApiClient {
-    /// `GET {api}sync?excludeDomains=true`. Returns the vault with fields still encrypted.
-    pub async fn sync(&self, access_token: &str) -> Result<SyncResponse> {
-        let mut url = self.env.api.join("sync").map_err(url_err)?;
-        url.set_query(Some("excludeDomains=true"));
+    /// `GET {api}accounts/revision-date`: the account revision date in milliseconds since
+    /// the Unix epoch. It changes whenever the vault changes, so an equal value means a
+    /// full sync is not needed.
+    pub async fn revision_date(&self, access_token: &str) -> Result<i64> {
+        let url = self
+            .env
+            .api
+            .join("accounts/revision-date")
+            .map_err(url_err)?;
         let resp = self
             .http
             .get(url)
@@ -289,12 +377,119 @@ impl ApiClient {
         if !(200..300).contains(&status) {
             return Err(map_error(status, &text, None));
         }
+        parse_revision_date(&text)
+    }
+
+    /// `GET {api}sync?excludeDomains=true`. Returns the vault with fields still encrypted.
+    pub async fn sync(&self, access_token: &str) -> Result<SyncResponse> {
+        let text = self.sync_raw(access_token).await?;
         SyncResponse::from_json(&text)
     }
+
+    /// Like `sync`, but returns the body text (for the encrypted on-disk cache).
+    pub async fn sync_raw(&self, access_token: &str) -> Result<Zeroizing<String>> {
+        let mut url = self.env.api.join("sync").map_err(url_err)?;
+        url.set_query(Some("excludeDomains=true"));
+        let resp = self
+            .http
+            .get(url)
+            .bearer_auth(access_token)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(net_err)?;
+        let status = resp.status().as_u16();
+        let text = Zeroizing::new(resp.text().await.map_err(net_err)?);
+        if !(200..300).contains(&status) {
+            return Err(map_error(status, &text, None));
+        }
+        Ok(text)
+    }
+}
+
+/// The body is a bare JSON number. A float (some servers) is cut to whole milliseconds.
+fn parse_revision_date(text: &str) -> Result<i64> {
+    const BAD: Error = Error::Protocol("invalid revision date");
+    let v: serde_json::Value = serde_json::from_str(text.trim()).map_err(|_| BAD)?;
+    v.as_i64()
+        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+        .ok_or(BAD)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn master_password_unlock_is_read_leniently() {
+        let key = format!(
+            "2.{}|{}|{}",
+            "A".repeat(22) + "==",
+            "AAAA",
+            "A".repeat(43) + "="
+        );
+        let with = |ud: serde_json::Value| {
+            serde_json::json!({
+                "profile": { "id": UUID, "email": "a@b.c" },
+                "userDecryption": ud,
+            })
+            .to_string()
+        };
+        // Bitwarden casing (camelCase JSON of `MasterPasswordUnlockResponseModel`).
+        let s = SyncResponse::from_json(&with(serde_json::json!({ "masterPasswordUnlock": {
+            "kdf": { "kdfType": 1, "iterations": 3, "memory": 64, "parallelism": 4 },
+            "masterKeyEncryptedUserKey": key, "salt": "A@b.c" } })))
+        .unwrap();
+        let m = s.master_password_unlock.unwrap();
+        assert_eq!(
+            m.kdf,
+            crate::crypto::Kdf::Argon2id {
+                iterations: 3,
+                memory_mib: 64,
+                parallelism: 4
+            }
+        );
+        assert_eq!(m.protected_user_key.to_string(), key);
+        assert_eq!(m.salt, "A@b.c");
+        // Vaultwarden also sends `masterKeyWrappedUserKey` and null Argon2 fields for PBKDF2.
+        let s = SyncResponse::from_json(&with(serde_json::json!({ "masterPasswordUnlock": {
+            "kdf": { "kdfType": 0, "iterations": 600000, "memory": null, "parallelism": null },
+            "masterKeyWrappedUserKey": key, "salt": "a@b.c" } })))
+        .unwrap();
+        let m = s.master_password_unlock.unwrap();
+        assert_eq!(m.kdf, crate::crypto::Kdf::Pbkdf2 { iterations: 600000 });
+        // Missing, null or broken: `None`, and the sync still parses.
+        for ud in [
+            serde_json::Value::Null,
+            serde_json::json!({ "masterPasswordUnlock": null }),
+            serde_json::json!({ "masterPasswordUnlock": { "kdf": { "kdfType": 9 },
+                "masterKeyEncryptedUserKey": key, "salt": "a@b.c" } }),
+            serde_json::json!({ "masterPasswordUnlock": { "kdf": { "kdfType": 0, "iterations": 1 },
+                "masterKeyEncryptedUserKey": "junk", "salt": "a@b.c" } }),
+        ] {
+            let s = SyncResponse::from_json(&with(ud.clone())).unwrap();
+            assert!(s.master_password_unlock.is_none(), "{ud}");
+        }
+        let s = SyncResponse::from_json(&format!(
+            r#"{{"profile":{{"id":"{UUID}","email":"a@b.c"}}}}"#
+        ))
+        .unwrap();
+        assert!(s.master_password_unlock.is_none());
+    }
+
+    #[test]
+    fn revision_date_parses_number_only() {
+        assert_eq!(
+            super::parse_revision_date("1734300000123").unwrap(),
+            1734300000123
+        );
+        assert_eq!(super::parse_revision_date(" 17.9 ").unwrap(), 17);
+        for bad in ["", "\"x\"", "null", "{}"] {
+            assert!(matches!(
+                super::parse_revision_date(bad),
+                Err(crate::Error::Protocol(_))
+            ));
+        }
+    }
+
     #[test]
     fn malformed_sync_is_protocol_error() {
         assert!(matches!(
