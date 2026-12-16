@@ -31,7 +31,7 @@ pub enum EncString {
 fn b64(s: &str) -> Result<Vec<u8>> {
     STANDARD
         .decode(s)
-        .map_err(|_| Error::InvalidEncString("invalid base64".into()))
+        .map_err(|_| Error::InvalidEncString("invalid base64"))
 }
 
 fn mac_for(key: &SymmetricKey, iv: &[u8], data: &[u8]) -> HmacSha256 {
@@ -48,35 +48,37 @@ impl FromStr for EncString {
     fn from_str(s: &str) -> Result<Self> {
         let (ty, rest) = s
             .split_once('.')
-            .ok_or_else(|| Error::InvalidEncString("missing type prefix".into()))?;
+            .ok_or_else(|| Error::InvalidEncString("missing type prefix"))?;
         let ty: u8 = ty
             .parse()
-            .map_err(|_| Error::InvalidEncString("invalid type prefix".into()))?;
+            .map_err(|_| Error::InvalidEncString("invalid type prefix"))?;
         let parts: Vec<&str> = rest.split('|').collect();
         match ty {
             2 => {
                 if parts.len() != 3 {
-                    return Err(Error::InvalidEncString("type 2 needs 3 parts".into()));
+                    return Err(Error::InvalidEncString("type 2 needs 3 parts"));
                 }
                 let iv: [u8; 16] = b64(parts[0])?
                     .try_into()
-                    .map_err(|_| Error::InvalidEncString("iv must be 16 bytes".into()))?;
+                    .map_err(|_| Error::InvalidEncString("iv must be 16 bytes"))?;
                 let data = b64(parts[1])?;
                 let mac: [u8; 32] = b64(parts[2])?
                     .try_into()
-                    .map_err(|_| Error::InvalidEncString("mac must be 32 bytes".into()))?;
+                    .map_err(|_| Error::InvalidEncString("mac must be 32 bytes"))?;
                 Ok(EncString::AesCbc256HmacSha256 { iv, data, mac })
             }
             4 => {
                 if parts.len() != 1 {
-                    return Err(Error::InvalidEncString("type 4 needs 1 part".into()));
+                    return Err(Error::InvalidEncString("type 4 needs 1 part"));
                 }
                 Ok(EncString::Rsa2048OaepSha1 {
                     data: b64(parts[0])?,
                 })
             }
-            0 | 1 | 3 | 5 | 6 => Err(Error::UnsupportedEncType(ty)),
-            _ => Err(Error::InvalidEncString("unknown type".into())),
+            // 0, 1: old AES modes. 3, 5, 6: other RSA modes. 7: COSE (v2 account
+            // encryption, `Cose_Encrypt0_B64`).
+            0 | 1 | 3 | 5 | 6 | 7 => Err(Error::UnsupportedEncType(ty)),
+            _ => Err(Error::InvalidEncString("unknown type")),
         }
     }
 }
@@ -182,6 +184,13 @@ mod tests {
     fn type0_is_unsupported() {
         let r: Result<EncString> = "0.AAAA|AAAA".parse();
         assert!(matches!(r, Err(Error::UnsupportedEncType(0))));
+    }
+
+    #[test]
+    fn type7_cose_is_unsupported() {
+        // Type 7: COSE (v2 account encryption). Not handled yet; say so clearly.
+        let r: Result<EncString> = "7.AAAA".parse();
+        assert!(matches!(r, Err(Error::UnsupportedEncType(7))), "{r:?}");
     }
 
     #[test]

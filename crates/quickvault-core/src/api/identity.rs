@@ -5,7 +5,7 @@ use serde::Deserialize;
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::client::{map_error, ApiClient};
+use super::client::{map_error, ApiClient, Grant};
 use crate::crypto::kdf::Kdf;
 use crate::crypto::EncString;
 use crate::device::DeviceIdentity;
@@ -303,19 +303,15 @@ impl TryFrom<RawTokenResponse> for TokenResponse {
     type Error = Error;
 
     fn try_from(r: RawTokenResponse) -> Result<TokenResponse> {
-        let bad = |_| Error::Crypto("invalid token response");
-        let key = r
-            .key
-            .as_deref()
-            .map(EncString::from_str)
-            .transpose()
-            .map_err(bad)?;
+        // A user key that does not parse fails the login. `UnsupportedEncType` (for example
+        // 7, COSE) is kept so the caller can say why; other parse errors carry fixed text.
+        let key = r.key.as_deref().map(EncString::from_str).transpose()?;
+        // The private key is needed only for organizations: one that does not parse leaves
+        // the personal vault working and makes every org fail on its own.
         let private_key = r
             .private_key
             .as_deref()
-            .map(EncString::from_str)
-            .transpose()
-            .map_err(bad)?;
+            .and_then(|s| EncString::from_str(s).ok());
         let kdf = match r.kdf {
             Some(kdf) => Some(Kdf::try_from(PreloginResponse {
                 kdf,
@@ -355,7 +351,7 @@ impl ApiClient {
         let status = resp.status().as_u16();
         let text = resp.text().await.map_err(net_err)?;
         if !(200..300).contains(&status) {
-            return Err(map_error(status, &text));
+            return Err(map_error(status, &text, None));
         }
         let parsed: PreloginResponse =
             serde_json::from_str(&text).map_err(|_| Error::Crypto("invalid prelogin response"))?;
@@ -371,7 +367,6 @@ impl ApiClient {
         device: &DeviceIdentity,
         second: Option<&SecondFactor>,
     ) -> Result<TokenResponse> {
-        let url = self.env.identity.join("connect/token").map_err(url_err)?;
         let device_type = device.device_type.to_string();
         let device_id = device.id.to_string();
         let mut form = url::form_urlencoded::Serializer::new(String::new());
@@ -387,26 +382,14 @@ impl ApiClient {
             second.append_to(&mut form);
         }
         // The body holds the password hash: keep it in zeroing memory.
-        let body = Zeroizing::new(form.finish());
-        let resp = self
-            .http
-            .post(url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("Accept", "application/json")
-            .header("Auth-Email", URL_SAFE_NO_PAD.encode(email.as_bytes()))
-            .header("Device-Type", &device_type)
-            .body((*body).clone())
-            .send()
-            .await
-            .map_err(net_err)?;
-        let status = resp.status().as_u16();
-        let text = Zeroizing::new(resp.text().await.map_err(net_err)?);
-        if !(200..300).contains(&status) {
-            return Err(map_error(status, &text));
-        }
-        let raw: RawTokenResponse =
-            serde_json::from_str(&text).map_err(|_| Error::Crypto("invalid token response"))?;
-        TokenResponse::try_from(raw)
+        let auth_email = URL_SAFE_NO_PAD.encode(email.as_bytes());
+        self.post_token_form(
+            Grant::Password,
+            Zeroizing::new(form.finish()),
+            &device_type,
+            Some(("Auth-Email", &auth_email)),
+        )
+        .await
     }
 
     /// API-key grant (`client_credentials`). `client_id` has the form `user.<uuid>`.
@@ -427,9 +410,13 @@ impl ApiClient {
             .append_pair("deviceType", &device_type)
             .append_pair("deviceIdentifier", &device_id)
             .append_pair("deviceName", &device.name);
-        self.post_token_form(Zeroizing::new(form.finish()), &device_type)
-            .await
-            .map_err(api_key_error)
+        self.post_token_form(
+            Grant::ApiKey,
+            Zeroizing::new(form.finish()),
+            &device_type,
+            None,
+        )
+        .await
     }
 
     /// Authorization-code grant after SSO. `redirect_port` is the port of the callback
@@ -471,8 +458,13 @@ impl ApiClient {
         if let Some(second) = second {
             second.append_to(&mut form);
         }
-        self.post_token_form(Zeroizing::new(form.finish()), &device_type)
-            .await
+        self.post_token_form(
+            Grant::SsoCode,
+            Zeroizing::new(form.finish()),
+            &device_type,
+            None,
+        )
+        .await
     }
 
     /// Refresh-token grant. The new answer carries a new refresh token: store it.
@@ -486,30 +478,44 @@ impl ApiClient {
         form.append_pair("grant_type", "refresh_token")
             .append_pair("client_id", device.client_id.as_str())
             .append_pair("refresh_token", refresh_token);
-        self.post_token_form(Zeroizing::new(form.finish()), &device_type)
-            .await
+        self.post_token_form(
+            Grant::Refresh,
+            Zeroizing::new(form.finish()),
+            &device_type,
+            None,
+        )
+        .await
     }
 
+    /// Posts one `connect/token` form. `extra_header` is the `Auth-Email` header of the
+    /// password grant; the other grants send none.
     async fn post_token_form(
         &self,
+        grant: Grant,
         body: Zeroizing<String>,
         device_type: &str,
+        extra_header: Option<(&str, &str)>,
     ) -> Result<TokenResponse> {
         let url = self.env.identity.join("connect/token").map_err(url_err)?;
-        let resp = self
+        // Do NOT add a `Bitwarden-Client-Name` header here or on any other request. The
+        // server reads it to pick the Duo redirect: without it Duo returns to the web vault
+        // (`client=web`, an https callback the user can copy), with it Duo switches to
+        // `bitwarden://`, which this app must not use. See
+        // docs/trials/2026-12-duo-webauthn-research.md.
+        let mut req = self
             .http
             .post(url)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .header("Accept", "application/json")
-            .header("Device-Type", device_type)
-            .body((*body).clone())
-            .send()
-            .await
-            .map_err(net_err)?;
+            .header("Device-Type", device_type);
+        if let Some((name, value)) = extra_header {
+            req = req.header(name, value);
+        }
+        let resp = req.body((*body).clone()).send().await.map_err(net_err)?;
         let status = resp.status().as_u16();
         let text = Zeroizing::new(resp.text().await.map_err(net_err)?);
         if !(200..300).contains(&status) {
-            return Err(map_error(status, &text));
+            return Err(map_error(status, &text, Some(grant)));
         }
         let raw: RawTokenResponse =
             serde_json::from_str(&text).map_err(|_| Error::Crypto("invalid token response"))?;
@@ -539,7 +545,7 @@ impl ApiClient {
             return Ok(());
         }
         let text = resp.text().await.map_err(net_err)?;
-        Err(map_error(status, &text))
+        Err(map_error(status, &text, None))
     }
 
     /// Asks for an email two-factor code after SSO, with the `SsoEmail2faSessionToken` and
@@ -566,32 +572,12 @@ impl ApiClient {
             return Ok(());
         }
         let text = resp.text().await.map_err(net_err)?;
-        Err(map_error(status, &text))
+        Err(map_error(status, &text, None))
     }
 
     async fn post_json(&self, url: Url, body: &serde_json::Value) -> Result<reqwest::Response> {
         self.http.post(url).json(body).send().await.map_err(net_err)
     }
-}
-
-/// A rejected API key is a credentials problem. Bitwarden answers `invalid_client`; Vaultwarden
-/// answers 400 with "Invalid client_id" or "Incorrect client_secret" and an empty `error`.
-fn api_key_error(e: Error) -> Error {
-    if let Error::Server {
-        status: 400,
-        ref message,
-    } = e
-    {
-        let m = message.to_lowercase();
-        if m.contains("invalid_client")
-            || m.contains("invalid client_id")
-            || m.contains("invalid client_secret")
-            || m.contains("incorrect client_secret")
-        {
-            return Error::InvalidCredentials;
-        }
-    }
-    e
 }
 
 pub(crate) fn net_err(e: reqwest::Error) -> Error {
@@ -801,6 +787,17 @@ mod tests {
         assert_eq!(format!("{t:?}"), "TokenResponse(..)");
     }
 
+    #[test]
+    fn token_response_with_cose_key_reports_unsupported_type() {
+        let raw: RawTokenResponse =
+            serde_json::from_str(r#"{"access_token":"a","Key":"7.AAAA"}"#).unwrap();
+        let e = TokenResponse::try_from(raw).unwrap_err();
+        assert!(matches!(e, Error::UnsupportedEncType(7)), "{e:?}");
+        let raw: RawTokenResponse =
+            serde_json::from_str(r#"{"access_token":"a","PrivateKey":"7.AAAA"}"#).unwrap();
+        assert!(TokenResponse::try_from(raw).unwrap().private_key.is_none());
+    }
+
     /// One-shot listener. Returns the raw request (head and body) it received.
     async fn capture(
         status: &'static str,
@@ -1005,6 +1002,23 @@ mod tests {
             let r = client.login_api_key("user.x", "fake", &device).await;
             assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn sso_code_and_refresh_invalid_grant_are_not_invalid_credentials() {
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+        let (base, _h) = capture("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let r = client.login_sso_code("c", "v", 8065, &device).await;
+        assert!(matches!(r, Err(Error::Server { status: 400, .. })), "{r:?}");
+        let (base, _h) = capture("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let r = client.refresh("fake-refresh", &device).await;
+        assert!(matches!(r, Err(Error::Server { status: 400, .. })), "{r:?}");
+        let (base, _h) = capture("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let r = client.login_password("a@b.c", "h", &device, None).await;
+        assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");
     }
 
     #[tokio::test]

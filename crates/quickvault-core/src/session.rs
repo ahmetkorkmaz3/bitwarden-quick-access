@@ -25,7 +25,7 @@ impl std::fmt::Debug for KeyChain {
 
 impl KeyChain {
     /// Decrypts the account private key with `user_key`, then every organization key.
-    /// An org whose key fails is skipped and listed in `failed_orgs`; if the private key
+    /// An org whose key is missing or fails is skipped and listed in `failed_orgs`; if the private key
     /// is missing or fails, all orgs fail. The personal vault always works.
     pub fn build(user_key: SymmetricKey, profile: &Profile) -> Result<KeyChain> {
         let mut orgs = HashMap::new();
@@ -37,7 +37,7 @@ impl KeyChain {
                 .and_then(|p| decrypt_private_key(p, &user_key).ok());
             for org in &profile.organizations {
                 let key = private.as_ref().and_then(|private| {
-                    let bytes = org.key.decrypt_rsa(private).ok()?;
+                    let bytes = org.key.as_ref()?.decrypt_rsa(private).ok()?;
                     SymmetricKey::from_bytes(&bytes).ok()
                 });
                 match key {
@@ -273,5 +273,30 @@ mod tests {
         let p = profile(&f, Some(junk), &[(ORG_A, wrap(&f, &org_key))]);
         let chain = KeyChain::build(f.user_key.clone(), &p).unwrap();
         assert_eq!(chain.failed_orgs().len(), 1);
+    }
+
+    #[test]
+    fn org_with_null_or_bad_key_fails_alone() {
+        let f = fixture();
+        let good = SymmetricKey::generate();
+        let p: Profile = serde_json::from_value(serde_json::json!({
+            "id": "11111111-2222-3333-4444-555555555555",
+            "email": "a@b.c",
+            "key": EncString::encrypt(b"x", &f.user_key).to_string(),
+            "privateKey": protected_private(&f),
+            "organizations": [
+                {"id": ORG_A, "name": "a", "key": null},
+                {"id": "cccccccc-0000-0000-0000-000000000003", "name": "c", "key": "not an encstring"},
+                {"id": ORG_B, "name": "b", "key": wrap(&f, &good)},
+            ],
+        }))
+        .unwrap();
+        let chain = KeyChain::build(f.user_key.clone(), &p).unwrap();
+        assert_eq!(chain.failed_orgs().len(), 2);
+        assert!(chain
+            .failed_orgs()
+            .contains(&ORG_A.parse::<Uuid>().unwrap()));
+        let b = cipher("b", Some(ORG_B), None, &good);
+        assert_eq!(name(&b, &chain.key_for(&b).unwrap()), "b");
     }
 }

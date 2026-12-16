@@ -12,25 +12,102 @@ use crate::{Error, Result};
 pub struct ProfileOrg {
     #[serde(rename = "id", alias = "Id")]
     pub id: Uuid,
-    #[serde(rename = "name", alias = "Name")]
+    #[serde(rename = "name", alias = "Name", default)]
     pub name: String,
-    /// Organization key, type 4 (RSA) EncString.
-    #[serde(rename = "key", alias = "Key")]
-    pub key: EncString,
+    /// Organization key, type 4 (RSA) EncString. `None` when the server sent no key or one
+    /// that does not parse: that org then fails on its own (see `KeyChain::build`).
+    #[serde(
+        rename = "key",
+        alias = "Key",
+        default,
+        deserialize_with = "lenient_enc_string"
+    )]
+    pub key: Option<EncString>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Reads an optional EncString; a value that does not parse becomes `None`.
+fn lenient_enc_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<EncString>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| v.as_str().and_then(|s| s.parse().ok())))
+}
+
+/// The account profile of a sync. `Debug` hides the email.
+#[derive(Clone, Deserialize)]
+#[serde(try_from = "RawProfile")]
 pub struct Profile {
-    #[serde(rename = "id", alias = "Id")]
     pub id: Uuid,
-    #[serde(rename = "email", alias = "Email")]
     pub email: String,
-    #[serde(rename = "key", alias = "Key")]
-    pub key: EncString,
-    #[serde(rename = "privateKey", alias = "PrivateKey", default)]
+    /// The user key, encrypted with the stretched master key. `None` for accounts without a
+    /// master password (trusted device encryption, Key Connector).
+    pub key: Option<EncString>,
     pub private_key: Option<EncString>,
-    #[serde(rename = "organizations", alias = "Organizations", default)]
     pub organizations: Vec<ProfileOrg>,
+    /// Organization entries that did not parse at all (for example no valid id).
+    pub skipped_orgs: usize,
+}
+
+impl std::fmt::Debug for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Profile")
+            .field("id", &self.id)
+            .field("organizations", &self.organizations.len())
+            .field("skipped_orgs", &self.skipped_orgs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Profile {
+    /// The protected user key from the profile, or `Error::NoMasterPasswordKey` when the
+    /// account has none.
+    pub fn protected_user_key(&self) -> Result<&EncString> {
+        self.key.as_ref().ok_or(Error::NoMasterPasswordKey)
+    }
+}
+
+#[derive(Deserialize)]
+struct RawProfile {
+    #[serde(rename = "id", alias = "Id")]
+    id: Uuid,
+    #[serde(rename = "email", alias = "Email")]
+    email: String,
+    #[serde(rename = "key", alias = "Key", default)]
+    key: Option<String>,
+    #[serde(
+        rename = "privateKey",
+        alias = "PrivateKey",
+        default,
+        deserialize_with = "lenient_enc_string"
+    )]
+    private_key: Option<EncString>,
+    #[serde(rename = "organizations", alias = "Organizations", default)]
+    organizations: Option<Vec<serde_json::Value>>,
+}
+
+impl TryFrom<RawProfile> for Profile {
+    type Error = Error;
+
+    /// Parses the orgs one by one, like the ciphers: one bad entry cannot fail the sync.
+    /// A private key that does not parse becomes `None` (all orgs fail, the personal vault
+    /// works). A user key that does not parse fails, and keeps `UnsupportedEncType`.
+    fn try_from(r: RawProfile) -> Result<Profile> {
+        let key = r.key.as_deref().map(str::parse::<EncString>).transpose()?;
+        let raw_orgs = r.organizations.unwrap_or_default();
+        let total = raw_orgs.len();
+        let organizations: Vec<ProfileOrg> = raw_orgs
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect();
+        Ok(Profile {
+            id: r.id,
+            email: r.email,
+            key,
+            private_key: r.private_key,
+            skipped_orgs: total - organizations.len(),
+            organizations,
+        })
+    }
 }
 
 /// A cipher as the server sends it. Encrypted fields stay encrypted.
@@ -122,7 +199,7 @@ pub struct SyncResponse {
 #[derive(Deserialize)]
 struct RawSync {
     #[serde(rename = "profile", alias = "Profile")]
-    profile: Profile,
+    profile: RawProfile,
     #[serde(rename = "ciphers", alias = "Ciphers", default)]
     ciphers: Vec<serde_json::Value>,
     #[serde(rename = "folders", alias = "Folders", default)]
@@ -147,7 +224,7 @@ impl SyncResponse {
             .collect();
         Ok(SyncResponse {
             skipped_ciphers: total - ciphers.len(),
-            profile: raw.profile,
+            profile: Profile::try_from(raw.profile)?,
             ciphers,
             folders: raw.folders,
             collections: raw.collections,
@@ -172,7 +249,7 @@ impl ApiClient {
         let status = resp.status().as_u16();
         let text = resp.text().await.map_err(net_err)?;
         if !(200..300).contains(&status) {
-            return Err(map_error(status, &text));
+            return Err(map_error(status, &text, None));
         }
         SyncResponse::from_json(&text)
     }
@@ -255,5 +332,65 @@ mod tests {
     fn bad_profile_still_fails_sync() {
         let bad = body(false).replace(r#""email":"a@b.c","#, "");
         assert!(SyncResponse::from_json(&bad).is_err());
+    }
+
+    fn with_profile(profile: serde_json::Value) -> String {
+        serde_json::json!({ "profile": profile, "ciphers": [] }).to_string()
+    }
+
+    #[test]
+    fn null_or_missing_user_key_parses_and_reports_clear_error() {
+        for key in [Some(serde_json::Value::Null), None] {
+            let mut p = serde_json::json!({ "id": UUID, "email": "a@b.c", "organizations": [] });
+            if let Some(k) = key {
+                p["key"] = k;
+            }
+            let s = SyncResponse::from_json(&with_profile(p)).unwrap();
+            assert!(s.profile.key.is_none());
+            let e = s.profile.protected_user_key().unwrap_err();
+            assert!(matches!(e, Error::NoMasterPasswordKey), "{e:?}");
+            assert_eq!(
+                e.to_string(),
+                "account has no master-password key (TDE / Key Connector not supported)"
+            );
+        }
+        let s = SyncResponse::from_json(&body(false)).unwrap();
+        assert!(s.profile.protected_user_key().is_ok());
+    }
+
+    #[test]
+    fn bad_org_entries_do_not_fail_sync() {
+        let p = serde_json::json!({
+            "id": UUID, "email": "a@b.c", "key": enc(),
+            "organizations": [
+                { "id": "aaaaaaaa-0000-0000-0000-000000000001", "name": "a", "key": null },
+                { "id": "aaaaaaaa-0000-0000-0000-000000000002", "name": "b", "key": "SECRET-VALUE" },
+                { "id": "aaaaaaaa-0000-0000-0000-000000000003", "key": format!("4.{}", "A".repeat(8)) },
+                { "id": "not-a-uuid", "name": "d", "key": enc() },
+                42,
+            ],
+        });
+        let s = SyncResponse::from_json(&with_profile(p)).unwrap();
+        let orgs = &s.profile.organizations;
+        assert_eq!(orgs.len(), 3);
+        assert!(orgs[0].key.is_none() && orgs[1].key.is_none() && orgs[2].key.is_some());
+        assert_eq!(s.profile.skipped_orgs, 2);
+    }
+
+    #[test]
+    fn profile_debug_hides_email() {
+        let s = SyncResponse::from_json(&body(false)).unwrap();
+        assert!(!format!("{:?}", s.profile).contains("a@b.c"));
+        assert!(!format!("{s:?}").contains("a@b.c"));
+    }
+
+    #[test]
+    fn cose_user_key_reports_unsupported_type_and_cose_private_key_only_fails_orgs() {
+        let p = serde_json::json!({ "id": UUID, "email": "a@b.c", "key": "7.AAAA" });
+        let e = SyncResponse::from_json(&with_profile(p)).unwrap_err();
+        assert!(matches!(e, Error::UnsupportedEncType(7)), "{e:?}");
+        let p = serde_json::json!({ "id": UUID, "email": "a@b.c", "key": enc(), "privateKey": "7.AAAA" });
+        let s = SyncResponse::from_json(&with_profile(p)).unwrap();
+        assert!(s.profile.private_key.is_none());
     }
 }

@@ -185,7 +185,7 @@ impl SsoListener {
             };
             return Ok(SsoListener { v4, v6, port });
         }
-        Err(Error::Sso("no free callback port".into()))
+        Err(Error::Sso("no free callback port"))
     }
 
     pub fn port(&self) -> u16 {
@@ -198,7 +198,7 @@ impl SsoListener {
         let port = self.port;
         match tokio::time::timeout(timeout, self.accept_loop(&state)).await {
             Ok(r) => r.map(|code| (port, code)),
-            Err(_) => Err(Error::Sso("timeout".into())),
+            Err(_) => Err(Error::Sso("timeout")),
         }
     }
 
@@ -226,7 +226,7 @@ impl SsoListener {
                     }
                     Verdict::Fail(reason) => {
                         respond(&mut sock, "400 Bad Request", FAILURE_PAGE).await;
-                        return Err(Error::Sso(reason.into()));
+                        return Err(Error::Sso(reason));
                     }
                     Verdict::Ignore(status) => respond(&mut sock, status, FAILURE_PAGE).await,
                 },
