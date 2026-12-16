@@ -1015,7 +1015,11 @@ mod tests {
         let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
         let r = client.refresh("fake-refresh", &device).await;
         assert!(matches!(r, Err(Error::Server { status: 400, .. })), "{r:?}");
-        let (base, _h) = capture("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
+        let (base, _h) = capture(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","ErrorModel":{"Message":"Username or password is incorrect. Try again."}}"#,
+        )
+        .await;
         let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
         let r = client.login_password("a@b.c", "h", &device, None).await;
         assert!(matches!(r, Err(Error::InvalidCredentials)), "{r:?}");

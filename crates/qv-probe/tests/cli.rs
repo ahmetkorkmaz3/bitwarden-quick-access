@@ -138,6 +138,69 @@ fn http_non_loopback_server_warns() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
+/// A password-grant refusal that is not a wrong password prints `error: Server(400)` and
+/// the server message on stderr. Fake server: prelogin, then the token refusal.
+#[test]
+fn password_refusal_prints_server_message() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let bodies = [
+            r#"{"kdf":0,"kdfIterations":5000}"#,
+            r#"{"error":"invalid_grant","ErrorModel":{"Message":"Encryption key migration is required.\u001b[31m","Object":"error"}}"#,
+        ];
+        let statuses = ["200 OK", "400 Bad Request"];
+        for (status, body) in statuses.iter().zip(bodies) {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let len = text[..h]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= h + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+    let dir = tempdir();
+    let out = probe(&base, &dir.join("device.json"))
+        .args(["login-password", "--email", "x@y.z"])
+        .write_stdin("pw\n")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stdout.trim(), "error: Server(400)", "stderr: {stderr}");
+    assert!(
+        stderr.contains("server message: Encryption key migration is required.[31m"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains('\u{1b}'));
+}
+
 #[test]
 fn bad_server_value_is_rejected() {
     Command::cargo_bin("qv-probe")

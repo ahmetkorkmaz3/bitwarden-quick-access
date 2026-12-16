@@ -65,26 +65,29 @@ pub(crate) fn map_error(status: u16, body: &str, grant: Option<Grant>) -> Error 
             }
             let error = field("error");
             let lower = message.to_lowercase();
+            // The wrong-password answer. Bitwarden: `ErrorModel.Message` "Username or
+            // password is incorrect. Try again." (bitwarden/server
+            // src/Identity/IdentityServer/RequestValidators/BaseRequestValidator.cs,
+            // `ValidateGrantSpecificContext`); older servers also send `error_description`
+            // `invalid_username_or_password`. Vaultwarden 1.37.5: "Username or password is
+            // incorrect. Try again" with an empty `error`.
+            let wrong_password = field("error_description") == "invalid_username_or_password"
+                || lower.contains("username or password is incorrect");
             match grant {
+                // Only a wrong password is `InvalidCredentials`. Bitwarden sends
+                // `invalid_grant` for many refusals (SSO required, key migration required,
+                // other policies); those stay `Server` so the message reaches the user.
                 Some(Grant::Password) => {
-                    // Bitwarden refuses a password login with `invalid_grant` also when the
-                    // organization requires SSO. That is not a wrong password.
-                    let sso = lower.contains("sso")
-                        || field("error_description").to_lowercase().contains("sso");
-                    if error == "invalid_grant" && !sso {
-                        return Error::InvalidCredentials;
-                    }
-                    // Vaultwarden sends an empty `error` and only this message.
-                    if lower.contains("username or password is incorrect") {
+                    if wrong_password {
                         return Error::InvalidCredentials;
                     }
                 }
                 Some(Grant::ApiKey) => {
-                    // Bitwarden answers `invalid_client` (or `invalid_grant`); Vaultwarden
-                    // answers "Invalid client_id" or "Incorrect client_secret" with an empty
-                    // `error`.
+                    // Bitwarden rejects a wrong client id or secret with `invalid_client`;
+                    // Vaultwarden answers "Invalid client_id" or "Incorrect client_secret"
+                    // with an empty `error`. `invalid_grant` here is a refusal like above.
                     if error == "invalid_client"
-                        || error == "invalid_grant"
+                        || wrong_password
                         || lower.contains("invalid client_id")
                         || lower.contains("invalid client_secret")
                         || lower.contains("incorrect client_secret")
@@ -163,6 +166,47 @@ mod tests {
             let e = map_error(400, INVALID_GRANT, Some(grant));
             assert!(matches!(e, Error::InvalidCredentials), "{grant:?}: {e:?}");
         }
+    }
+
+    /// bitwarden/server BaseRequestValidator.cs (`ValidateGrantSpecificContext` ->
+    /// `BuildErrorResultAsync`): `error` is `invalid_grant`, the text is in `ErrorModel`.
+    const BITWARDEN_WRONG_PASSWORD: &str = r#"{"error":"invalid_grant","ErrorModel":{"Message":"Username or password is incorrect. Try again.","Object":"error"}}"#;
+    const VAULTWARDEN_WRONG_PASSWORD: &str = r#"{"message":"Username or password is incorrect. Try again","errorModel":{"message":"Username or password is incorrect. Try again","object":"error"},"error":"","error_description":""}"#;
+    const MIGRATION_REFUSAL: &str = r#"{"error":"invalid_grant","ErrorModel":{"Message":"Encryption key migration is required. Please log in to the web vault at https://vault.example.test","Object":"error"}}"#;
+
+    #[test]
+    fn wrong_password_bodies_are_invalid_credentials() {
+        for body in [
+            BITWARDEN_WRONG_PASSWORD,
+            VAULTWARDEN_WRONG_PASSWORD,
+            INVALID_GRANT,
+        ] {
+            let e = map_error(400, body, Some(Grant::Password));
+            assert!(matches!(e, Error::InvalidCredentials), "{body}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn other_password_refusals_are_server_errors_with_message() {
+        match map_error(400, MIGRATION_REFUSAL, Some(Grant::Password)) {
+            Error::Server {
+                status: 400,
+                message,
+            } => {
+                assert!(message.starts_with("Encryption key migration is required"))
+            }
+            e => panic!("{e:?}"),
+        }
+        // A bare `invalid_grant` with no wrong-password marker is not a wrong password.
+        assert!(matches!(
+            map_error(400, r#"{"error":"invalid_grant"}"#, Some(Grant::Password)),
+            Error::Server { status: 400, .. }
+        ));
+        // Same rule for the API-key grant: `invalid_grant` there is a policy refusal.
+        assert!(matches!(
+            map_error(400, MIGRATION_REFUSAL, Some(Grant::ApiKey)),
+            Error::Server { status: 400, .. }
+        ));
     }
 
     #[test]
