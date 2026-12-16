@@ -357,7 +357,13 @@ mod tests {
             re.as_ref()
         ));
         // No compiled regex: no match, whatever the text says.
-        assert!(!uri_matches_compiled(".*", Some(RegularExpression), Domain, &page, None));
+        assert!(!uri_matches_compiled(
+            ".*",
+            Some(RegularExpression),
+            Domain,
+            &page,
+            None
+        ));
         assert!(compile_uri_regex("(").is_none());
         assert!(compile_uri_regex("(a{1000}){1000}").is_none());
     }

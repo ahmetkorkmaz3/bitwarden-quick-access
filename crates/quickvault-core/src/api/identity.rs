@@ -434,13 +434,8 @@ impl ApiClient {
                 .append_pair("deviceName", &device.name);
             Zeroizing::new(form.finish())
         };
-        self.post_token_form(
-            Grant::ApiKey,
-            body,
-            &device_type,
-            None,
-        )
-        .await
+        self.post_token_form(Grant::ApiKey, body, &device_type, None)
+            .await
     }
 
     /// Authorization-code grant after SSO. `redirect_port` is the port of the callback
@@ -486,13 +481,8 @@ impl ApiClient {
             }
             Zeroizing::new(form.finish())
         };
-        self.post_token_form(
-            Grant::SsoCode,
-            body,
-            &device_type,
-            None,
-        )
-        .await
+        self.post_token_form(Grant::SsoCode, body, &device_type, None)
+            .await
     }
 
     /// Refresh-token grant. The new answer carries a new refresh token: store it.
@@ -510,13 +500,8 @@ impl ApiClient {
                 .append_pair("refresh_token", refresh_token);
             Zeroizing::new(form.finish())
         };
-        self.post_token_form(
-            Grant::Refresh,
-            body,
-            &device_type,
-            None,
-        )
-        .await
+        self.post_token_form(Grant::Refresh, body, &device_type, None)
+            .await
     }
 
     /// Posts one `connect/token` form. `extra_header` is the `Auth-Email` header of the

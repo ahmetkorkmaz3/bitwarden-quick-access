@@ -139,7 +139,9 @@ impl AccountManager {
         if let Ok(items) = account.summaries() {
             // Index first: nothing is half-added if this panics or later steps change.
             self.index.replace_account(id, items.iter().cloned());
-            self.last_activity.entry(id).or_insert(self.clock.now_unix());
+            self.last_activity
+                .entry(id)
+                .or_insert(self.clock.now_unix());
         }
         self.accounts.push(account);
         self.accounts.sort_by_key(sort_key);

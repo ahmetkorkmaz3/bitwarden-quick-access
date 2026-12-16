@@ -1031,9 +1031,7 @@ mod tests {
             json!({ "deletedDate": "2026-02-01T00:00:00Z" }),
         ));
         let sync = sync_json(&f.protected, ciphers, json!([]));
-        f.store
-            .save_vault(a.id(), &sync, &f.user_key)
-            .unwrap();
+        f.store.save_vault(a.id(), &sync, &f.user_key).unwrap();
         let mut a = a;
         a.unlock_with_password(&f.store, Zeroizing::new(PASSWORD.into()))
             .await

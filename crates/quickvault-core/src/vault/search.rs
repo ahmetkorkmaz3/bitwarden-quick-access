@@ -929,7 +929,10 @@ mod tests {
         assert_eq!(hits.iter().filter(|h| h.context_match).count(), 1);
         // A page with userinfo never matches, regex or not.
         let evil = ctx_url("https://x.corp.com@evil.com/");
-        assert!(ix.search("", Some(&evil), &u, 0, 5).iter().all(|h| !h.context_match));
+        assert!(ix
+            .search("", Some(&evil), &u, 0, 5)
+            .iter()
+            .all(|h| !h.context_match));
         ix.remove_account(ACC);
         assert_eq!(ix.compiled_regexes(), 1);
         ix.remove_account(other);

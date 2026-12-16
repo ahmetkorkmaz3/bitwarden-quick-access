@@ -856,7 +856,10 @@ mod tests {
         let mut checked = 0;
         for (c, fields) in &cases {
             for &f in fields {
-                assert_ne!(sensitivity(f, Some(FieldKind::Hidden)), FieldSensitivity::Plain);
+                assert_ne!(
+                    sensitivity(f, Some(FieldKind::Hidden)),
+                    FieldSensitivity::Plain
+                );
                 for p in [
                     RevealPurpose::Display,
                     RevealPurpose::Copy,
