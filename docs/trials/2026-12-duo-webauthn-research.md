@@ -47,12 +47,36 @@ other check, **needs live test in Task 9**. The source shows no other check.
 - The callback reads `code` and `state` from the query. On a bad request it answers
   400 and stops (`callbackServer.close(() => reject())`).
 
-QuickVault deviates on purpose, as the controller asked:
+QuickVault deviates on purpose:
 
-- It binds `127.0.0.1` only.
+- It binds the loopback addresses only, never a wildcard. See 1.2.1.
 - It answers 404 or 405 to other paths and methods. It answers 400 to `GET /` without a
-  code. It keeps waiting until a valid callback, a state mismatch, an IdP `error`, or the
-  timeout.
+  code, and to a request with a foreign state. It keeps waiting until a valid callback,
+  an IdP `error` with our state, or the timeout. A foreign state does not end the login.
+
+### 1.2.1 Found in review: IPv6 loopback and `SO_REUSEADDR`
+
+The first version bound only `127.0.0.1:P` with tokio's `TcpListener::bind`. This had two
+problems:
+
+- The redirect is `http://localhost:<port>`, and Chrome and Safari try `::1` first. A
+  process on `[::1]:P`, or on a dual-stack `[::]:P` (Mattermost listens on `:8065` by
+  default), gets the browser's callback. The login then hangs until the timeout.
+- tokio and std set `SO_REUSEADDR` on Unix. With it, a bind to `127.0.0.1:P` succeeds
+  while another socket holds `[::]:P` or `0.0.0.0:P`. So the busy-port check did not see
+  these ports. Before the fix, the new unit tests showed this: the listener took the held
+  port in the `[::1]`, `[::]` and `0.0.0.0` cases.
+
+The fix (`SsoListener::bind` in `crates/quickvault-core/src/api/sso.rs`):
+
+- Bind `127.0.0.1:P` and `[::1]:P`, both without `SO_REUSEADDR`, and accept on both.
+- A port is busy if either bind fails.
+- Skip `[::1]` only when the machine cannot bind `[::1]:0` (IPv6 off). The code detects
+  this and does not guess.
+
+Unit tests cover the held `[::1]:P`, `[::]:P` and `0.0.0.0:P` cases and a callback over
+`[::1]`. They use free high ports, not 8065-8070. Browser behaviour on a machine with a
+real Mattermost on 8065 **needs live test in Task 9**.
 
 The port range is the same as the brief (8065 to 8070). There is no deviation.
 
@@ -258,7 +282,9 @@ Costs and open points:
   It is bound to a one-time server challenge, so a replay later fails. For a self-hosted
   vault, the assertion still goes to `bitwarden.com`, because `appLinkHost` falls back to
   `bitwarden.com`. The product must tell the user this, or must not offer this path for
-  self-hosted servers.
+  self-hosted servers. The probe does the first: for a self-hosted server it prints a
+  warning and goes on only after the user types `yes`. Any other answer gives
+  `error: webauthn declined` (`webauthn_consent` in `crates/qv-probe/src/main.rs`).
 - This mode is meant for mobile apps. Bitwarden can change it without notice.
 - Does the server accept this assertion from a `cli` or `desktop` token request? **Needs
   live test in Task 9.**

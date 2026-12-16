@@ -13,8 +13,9 @@ use std::time::Duration;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::Rng;
 use sha2::{Digest, Sha256};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -134,20 +135,55 @@ pub fn state_matches(received: &str, expected: &str) -> bool {
     !expected.is_empty() && base == expected
 }
 
-/// A bound callback listener on `127.0.0.1`. Bind first, build the SSO URL with
-/// [`SsoListener::port`], open the browser, then [`SsoListener::wait`].
+/// True when this machine can bind the IPv6 loopback. Port 0 never conflicts, so a
+/// failure here means IPv6 is off, not that a port is taken.
+pub(crate) fn ipv6_loopback_available() -> bool {
+    std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok()
+}
+
+/// Binds one loopback address without `SO_REUSEADDR`. With it (tokio and std set it on
+/// Unix), a bind to `127.0.0.1:P` or `[::1]:P` succeeds while another process holds the
+/// wildcard `[::]:P` or `0.0.0.0:P`, and that process can then get the callback.
+fn bind_exclusive(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(false)?;
+    socket.bind(addr)?;
+    socket.listen(64)
+}
+
+/// A bound callback listener on the loopback addresses. Bind first, build the SSO URL
+/// with [`SsoListener::port`], open the browser, then [`SsoListener::wait`].
+///
+/// The redirect URI names `localhost`, and browsers try `::1` before `127.0.0.1`. So the
+/// listener holds the port on both `127.0.0.1` and `[::1]`. It skips `[::1]` only when the
+/// machine cannot bind the IPv6 loopback at all.
 pub struct SsoListener {
-    listener: TcpListener,
+    v4: TcpListener,
+    v6: Option<TcpListener>,
     port: u16,
 }
 
 impl SsoListener {
-    /// Binds the first free port of `ports` on `127.0.0.1`.
+    /// Binds the first port of `ports` that is free on `127.0.0.1` and on `[::1]`.
     pub async fn bind(ports: RangeInclusive<u16>) -> Result<SsoListener> {
+        let ipv6 = ipv6_loopback_available();
         for port in ports {
-            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
-                return Ok(SsoListener { listener, port });
-            }
+            let Ok(v4) = bind_exclusive((Ipv4Addr::LOCALHOST, port).into()) else {
+                continue;
+            };
+            let v6 = if ipv6 {
+                match bind_exclusive((Ipv6Addr::LOCALHOST, port).into()) {
+                    Ok(l) => Some(l),
+                    Err(_) => continue,
+                }
+            } else {
+                None
+            };
+            return Ok(SsoListener { v4, v6, port });
         }
         Err(Error::Sso("no free callback port".into()))
     }
@@ -156,8 +192,8 @@ impl SsoListener {
         self.port
     }
 
-    /// Waits for `GET /?code=..&state=..`. Other paths, other methods and requests
-    /// without a code get an error page and the wait goes on. Returns `(port, code)`.
+    /// Waits for `GET /?code=..&state=..`. Other paths, other methods, requests without
+    /// a code and requests with a foreign state get an error page and the wait goes on. Returns `(port, code)`.
     pub async fn wait(self, state: String, timeout: Duration) -> Result<(u16, String)> {
         let port = self.port;
         match tokio::time::timeout(timeout, self.accept_loop(&state)).await {
@@ -172,7 +208,7 @@ impl SsoListener {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, TcpStream)>(8);
         loop {
             tokio::select! {
-                accepted = self.listener.accept() => {
+                accepted = accept_any(&self.v4, self.v6.as_ref()) => {
                     let Ok((mut sock, _)) = accepted else { continue };
                     let tx = tx.clone();
                     tokio::spawn(async move {
@@ -196,6 +232,19 @@ impl SsoListener {
                 },
             }
         }
+    }
+}
+
+async fn accept_any(
+    v4: &TcpListener,
+    v6: Option<&TcpListener>,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match v6 {
+        Some(v6) => tokio::select! {
+            r = v4.accept() => r,
+            r = v6.accept() => r,
+        },
+        None => v4.accept().await,
     }
 }
 
@@ -241,7 +290,9 @@ fn judge(head: &str, state: &str) -> Verdict {
         }
     }
     match (code, got_state, error) {
-        (_, Some(s), _) if !state_matches(&s, state) => Verdict::Fail("state mismatch"),
+        // A foreign state is answered and ignored: the wait goes on (stray or forged
+        // requests must not end the login).
+        (_, Some(s), _) if !state_matches(&s, state) => Verdict::Ignore("400 Bad Request"),
         (_, Some(_), true) => Verdict::Fail("authorization failed"),
         (Some(c), Some(_), false) if !c.is_empty() => Verdict::Code(c),
         _ => Verdict::Ignore("400 Bad Request"),
@@ -284,21 +335,56 @@ mod tests {
     use crate::api::{Environment, Region};
     use crate::device::ClientId;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use rand::Rng;
     use sha2::{Digest, Sha256};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// The listener tests share the fixed port range 8065-8070: run them one at a time.
+    /// Listener tests bind real ports: run them one at a time.
     static PORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    async fn send(port: u16, request: &str) -> String {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
+    /// True when `port` binds on 127.0.0.1 and, if IPv6 works, on [::1], without
+    /// SO_REUSEADDR.
+    fn port_free(port: u16) -> bool {
+        let try_bind = |addr: std::net::SocketAddr| {
+            let s = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            };
+            s.and_then(|s| {
+                s.set_reuseaddr(false)?;
+                s.bind(addr)
+            })
+            .is_ok()
+        };
+        try_bind(([127, 0, 0, 1], port).into())
+            && (!ipv6_loopback_available()
+                || try_bind((std::net::Ipv6Addr::LOCALHOST, port).into()))
+    }
+
+    /// A range of `n` free high ports. Tests never touch 8065-8070: another service
+    /// (Mattermost, a running qv-probe) may use them.
+    fn free_range(n: u16) -> RangeInclusive<u16> {
+        let mut base: u16 = 40000 + (rand::rng().next_u32() % 20000) as u16;
+        loop {
+            if (base..base + n).all(port_free) {
+                return base..=base + n - 1;
+            }
+            base = if base > 60000 { 40000 } else { base + n };
+        }
+    }
+
+    async fn send_to(addr: std::net::SocketAddr, request: &str) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
         s.write_all(request.as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    async fn send(port: u16, request: &str) -> String {
+        send_to(([127, 0, 0, 1], port).into(), request).await
     }
 
     fn get(path: &str) -> String {
@@ -357,83 +443,106 @@ mod tests {
         );
     }
 
+    /// The brief's listener test. A bad state gets 400 and the wait goes on (R19).
     #[tokio::test]
     async fn listener_returns_code_and_rejects_bad_state() {
         let _guard = PORTS.lock().await;
-        let task = tokio::spawn(listen_for_code(8065..=8070, "s1", Duration::from_secs(5)));
-        // The listener binds the first free port; find it by trying them in order.
-        let port = loop {
-            let mut found = None;
-            for p in 8065..=8070 {
-                if tokio::net::TcpStream::connect(("127.0.0.1", p))
-                    .await
-                    .is_ok()
-                {
-                    found = Some(p);
-                    break;
-                }
-            }
-            if let Some(p) = found {
-                break p;
-            }
+        let range = free_range(1);
+        let port = *range.start();
+        let task = tokio::spawn(listen_for_code(range, "s1", Duration::from_secs(5)));
+        // Wait for the bind. The empty probe connection must not end the wait.
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        // The probe connection above is closed without a request: the listener must
-        // survive it.
+        }
+        let resp = send(port, &get("/?code=abc&state=wrong")).await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        assert!(!task.is_finished());
         let resp = send(port, &get("/?code=abc&state=s1")).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("QuickVault: giriş tamamlandı, bu sekmeyi kapatabilirsiniz."));
         assert!(resp.contains("charset=utf-8"));
         assert_eq!(task.await.unwrap().unwrap(), (port, "abc".to_string()));
-
-        let task = tokio::spawn(listen_for_code(8065..=8070, "s1", Duration::from_secs(5)));
-        let listener_port = wait_for_any(8065..=8070).await;
-        let resp = send(listener_port, &get("/?code=abc&state=wrong")).await;
-        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
-        match task.await.unwrap() {
-            Err(Error::Sso(m)) => assert_eq!(m, "state mismatch"),
-            other => panic!("expected state mismatch, got {other:?}"),
-        }
-    }
-
-    async fn wait_for_any(ports: std::ops::RangeInclusive<u16>) -> u16 {
-        loop {
-            for p in ports.clone() {
-                if tokio::net::TcpStream::connect(("127.0.0.1", p))
-                    .await
-                    .is_ok()
-                {
-                    return p;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
     }
 
     #[tokio::test]
     async fn listener_skips_busy_port() {
         let _guard = PORTS.lock().await;
-        let first = SsoListener::bind(8065..=8070).await.unwrap();
-        let second = SsoListener::bind(8065..=8070).await.unwrap();
-        assert!(second.port() > first.port());
-        if first.port() == 8065 {
-            assert_eq!(second.port(), 8066);
+        let range = free_range(3);
+        let start = *range.start();
+        let first = SsoListener::bind(range.clone()).await.unwrap();
+        assert_eq!(first.port(), start);
+        let second = SsoListener::bind(range.clone()).await.unwrap();
+        assert_eq!(second.port(), start + 1);
+        let third = SsoListener::bind(range.clone()).await.unwrap();
+        assert_eq!(third.port(), start + 2);
+        assert!(matches!(SsoListener::bind(range).await, Err(Error::Sso(_))));
+    }
+
+    /// Another process on `[::1]:P` would get the browser's `localhost` callback.
+    #[tokio::test]
+    async fn listener_skips_port_held_on_ipv6_loopback() {
+        if !ipv6_loopback_available() {
+            return;
         }
-        // Every port taken: binding fails.
-        let mut held = vec![first, second];
-        while let Ok(l) = SsoListener::bind(8065..=8070).await {
-            held.push(l);
+        let _guard = PORTS.lock().await;
+        let range = free_range(2);
+        let start = *range.start();
+        // std sets SO_REUSEADDR, like most servers.
+        let _other = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, start)).unwrap();
+        let l = SsoListener::bind(range).await.unwrap();
+        assert_eq!(l.port(), start + 1);
+    }
+
+    /// A dual-stack server on `[::]:P` (Mattermost's default on 8065).
+    #[tokio::test]
+    async fn listener_skips_port_held_on_ipv6_wildcard() {
+        if !ipv6_loopback_available() {
+            return;
         }
-        assert!(matches!(
-            SsoListener::bind(8065..=8070).await,
-            Err(Error::Sso(_))
-        ));
+        let _guard = PORTS.lock().await;
+        let range = free_range(2);
+        let start = *range.start();
+        let _other = std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, start)).unwrap();
+        let l = SsoListener::bind(range).await.unwrap();
+        assert_eq!(l.port(), start + 1);
+    }
+
+    /// The same for a server on `0.0.0.0:P`.
+    #[tokio::test]
+    async fn listener_skips_port_held_on_ipv4_wildcard() {
+        let _guard = PORTS.lock().await;
+        let range = free_range(2);
+        let start = *range.start();
+        let _other = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, start)).unwrap();
+        let l = SsoListener::bind(range).await.unwrap();
+        assert_eq!(l.port(), start + 1);
+    }
+
+    #[tokio::test]
+    async fn listener_accepts_on_ipv6_loopback() {
+        if !ipv6_loopback_available() {
+            return;
+        }
+        let _guard = PORTS.lock().await;
+        let listener = SsoListener::bind(free_range(1)).await.unwrap();
+        let port = listener.port();
+        let task = tokio::spawn(listener.wait("s1".to_string(), Duration::from_secs(5)));
+        let r = send_to(
+            (std::net::Ipv6Addr::LOCALHOST, port).into(),
+            &get("/?code=v6&state=s1"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(task.await.unwrap().unwrap(), (port, "v6".to_string()));
     }
 
     #[tokio::test]
     async fn listener_ignores_other_paths_and_methods() {
         let _guard = PORTS.lock().await;
-        let listener = SsoListener::bind(8065..=8070).await.unwrap();
+        let listener = SsoListener::bind(free_range(1)).await.unwrap();
         let port = listener.port();
         let task = tokio::spawn(listener.wait("s1".to_string(), Duration::from_secs(5)));
         let r = send(port, &get("/favicon.ico")).await;
@@ -445,6 +554,8 @@ mod tests {
         .await;
         assert!(r.starts_with("HTTP/1.1 405"), "{r}");
         let r = send(port, &get("/")).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        let r = send(port, &get("/?error=access_denied&state=other")).await;
         assert!(r.starts_with("HTTP/1.1 400"), "{r}");
         assert!(!task.is_finished());
         // The web vault appends `_identifier=<org>` to the state (bitwarden/clients
@@ -458,18 +569,20 @@ mod tests {
     #[tokio::test]
     async fn listener_reports_idp_error_and_timeout() {
         let _guard = PORTS.lock().await;
-        let listener = SsoListener::bind(8065..=8070).await.unwrap();
+        let listener = SsoListener::bind(free_range(1)).await.unwrap();
         let port = listener.port();
         let task = tokio::spawn(listener.wait("s1".to_string(), Duration::from_secs(5)));
         let r = send(port, &get("/?error=access_denied&state=s1")).await;
         assert!(r.starts_with("HTTP/1.1 400"), "{r}");
         assert!(matches!(task.await.unwrap(), Err(Error::Sso(_))));
 
-        let listener = SsoListener::bind(8065..=8070).await.unwrap();
-        let r = listener
-            .wait("s1".to_string(), Duration::from_millis(200))
-            .await;
-        match r {
+        let listener = SsoListener::bind(free_range(1)).await.unwrap();
+        let port = listener.port();
+        let task = tokio::spawn(listener.wait("s1".to_string(), Duration::from_millis(300)));
+        // A bad state does not end the wait: the timeout does.
+        let r = send(port, &get("/?code=x&state=wrong")).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        match task.await.unwrap() {
             Err(Error::Sso(m)) => assert_eq!(m, "timeout"),
             other => panic!("expected timeout, got {other:?}"),
         }
@@ -479,7 +592,7 @@ mod tests {
     async fn idle_connection_does_not_block_callback() {
         // Browsers open spare connections that send nothing.
         let _guard = PORTS.lock().await;
-        let listener = SsoListener::bind(8065..=8070).await.unwrap();
+        let listener = SsoListener::bind(free_range(1)).await.unwrap();
         let port = listener.port();
         let task = tokio::spawn(listener.wait("s1".to_string(), Duration::from_secs(10)));
         let _idle = tokio::net::TcpStream::connect(("127.0.0.1", port))

@@ -446,6 +446,25 @@ fn webauthn_connector_url(env: &Environment, raw: &serde_json::Value) -> Result<
     Ok(url)
 }
 
+/// True unless `env` is the US or EU cloud (`--server us|eu`).
+fn is_self_hosted(env: &Environment) -> bool {
+    *env != Environment::from_region(&Region::Us) && *env != Environment::from_region(&Region::Eu)
+}
+
+/// On a self-hosted server the WebAuthn result passes through bitwarden.com (the
+/// connector's `https` callback host). Ask before that; only a typed `yes` goes on.
+fn webauthn_consent(input: &Input, env: &Environment) -> Result<(), Fail> {
+    if !is_self_hosted(env) {
+        return Ok(());
+    }
+    eprintln!("warning: on a self-hosted server, the security-key result passes through");
+    eprintln!("warning: bitwarden.com in your browser (in the page address).");
+    match input.line("Type yes to go on: ") {
+        Ok(answer) if answer == "yes" => Ok(()),
+        _ => Err(fail("error: webauthn declined")),
+    }
+}
+
 /// Reads the assertion JSON from the pasted callback address.
 fn parse_webauthn_result(pasted: &str) -> Result<Zeroizing<String>, Fail> {
     let bad = || fail("error: invalid WebAuthn result");
@@ -561,6 +580,7 @@ async fn second_factor_token(
         }
         TwoFactorProvider::WebAuthn => {
             let url = webauthn_connector_url(env, &challenge.raw)?;
+            webauthn_consent(input, env)?;
             open_in_browser(&url)?;
             eprintln!("webauthn: click the button and use the security key in the browser.");
             eprintln!("webauthn: then copy the full address of the page it lands on.");
@@ -978,6 +998,26 @@ mod tests {
         }
         assert!(obj.get("mobile").is_none() && obj.get("callbackUri").is_none());
         assert!(webauthn_connector_url(&env, &serde_json::json!({"0": null})).is_err());
+    }
+
+    #[test]
+    fn webauthn_on_self_hosted_needs_typed_yes() {
+        let cloud = Environment::from_region(&Region::Us);
+        let eu = Environment::from_region(&Region::Eu);
+        let own = Environment::from_region(&Region::SelfHosted(
+            "https://vw.example.test".parse().unwrap(),
+        ));
+        assert!(!is_self_hosted(&cloud) && !is_self_hosted(&eu) && is_self_hosted(&own));
+        // Cloud: no question.
+        assert!(webauthn_consent(&Input::scripted(&[]), &cloud).is_ok());
+        // Self-hosted: only an exact `yes` goes on.
+        assert!(webauthn_consent(&Input::scripted(&["yes"]), &own).is_ok());
+        for answer in [&["no"][..], &["y"], &["YES please"], &[]] {
+            assert_eq!(
+                msg(webauthn_consent(&Input::scripted(answer), &own)),
+                "error: webauthn declined"
+            );
+        }
     }
 
     #[test]
