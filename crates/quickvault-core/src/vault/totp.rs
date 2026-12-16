@@ -93,11 +93,21 @@ fn spec_from_base32(secret: &str, steam: bool) -> Result<TotpSpec> {
 
 pub fn parse_totp(seed: &str) -> Result<TotpSpec> {
     let seed = seed.trim();
-    let lower_prefix = |p: &str| seed.len() >= p.len() && seed[..p.len()].eq_ignore_ascii_case(p);
-    if lower_prefix("steam://") {
-        return spec_from_base32(&seed["steam://".len()..], true);
+    // Seeds are ASCII. Reject anything else up front.
+    if !seed.is_ascii() {
+        return Err(invalid());
     }
-    if !lower_prefix("otpauth://") {
+    // Accepted transient secret copies: the Url query string and the HMAC state. Only the
+    // decoded secret is held in `Zeroizing`.
+    let has_prefix_ci = |p: &str| {
+        seed.as_bytes()
+            .get(..p.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
+    };
+    if has_prefix_ci("steam://") {
+        return spec_from_base32(seed.get("steam://".len()..).ok_or_else(invalid)?, true);
+    }
+    if !has_prefix_ci("otpauth://") {
         return spec_from_base32(seed, false);
     }
     let url = Url::parse(seed).map_err(|_| invalid())?;
@@ -294,6 +304,15 @@ mod tests {
         assert_eq!(seconds_remaining(&s, 1), 29);
         assert_eq!(seconds_remaining(&s, 29), 1);
         assert_eq!(seconds_remaining(&s, 30), 30);
+    }
+
+    #[test]
+    fn non_ascii_seed_is_error_not_panic() {
+        // Byte 8 and byte 10 fall inside a multi-byte character.
+        assert!(parse_totp("abcdefg\u{e9}").is_err());
+        assert!(parse_totp("abcdefghi\u{e9}").is_err());
+        assert!(parse_totp("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").is_err());
+        assert!(parse_totp("steam://\u{e9}").is_err());
     }
 
     #[test]
