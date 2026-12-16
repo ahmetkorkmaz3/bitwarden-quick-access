@@ -56,7 +56,10 @@ fn invalid() -> Error {
 
 /// Decode base32 (RFC 4648 alphabet). Like the Bitwarden clients, characters outside the
 /// alphabet (spaces, `=`, `-`) are skipped and trailing partial bits are dropped.
-fn decode_base32(input: &str) -> Zeroizing<Vec<u8>> {
+fn decode_base32(input: &str) -> Result<Zeroizing<Vec<u8>>> {
+    if !input.is_ascii() {
+        return Err(invalid());
+    }
     let mut out = Zeroizing::new(Vec::with_capacity(input.len() * 5 / 8));
     let mut buffer: u32 = 0;
     let mut bits = 0u32;
@@ -74,11 +77,11 @@ fn decode_base32(input: &str) -> Zeroizing<Vec<u8>> {
             buffer &= (1 << bits) - 1;
         }
     }
-    out
+    Ok(out)
 }
 
 fn spec_from_base32(secret: &str, steam: bool) -> Result<TotpSpec> {
-    let secret = decode_base32(secret);
+    let secret = decode_base32(secret)?;
     if secret.is_empty() {
         return Err(invalid());
     }
@@ -93,10 +96,6 @@ fn spec_from_base32(secret: &str, steam: bool) -> Result<TotpSpec> {
 
 pub fn parse_totp(seed: &str) -> Result<TotpSpec> {
     let seed = seed.trim();
-    // Seeds are ASCII. Reject anything else up front.
-    if !seed.is_ascii() {
-        return Err(invalid());
-    }
     // Accepted transient secret copies: the Url query string and the HMAC state. Only the
     // decoded secret is held in `Zeroizing`.
     let has_prefix_ci = |p: &str| {
@@ -124,7 +123,7 @@ pub fn parse_totp(seed: &str) -> Result<TotpSpec> {
     let mut period = DEFAULT_PERIOD;
     for (key, value) in url.query_pairs() {
         match key.to_ascii_lowercase().as_str() {
-            "secret" => spec = Some(decode_base32(&value)),
+            "secret" => spec = Some(decode_base32(&value)?),
             "algorithm" => {
                 algorithm = match value.to_ascii_uppercase().as_str() {
                     "SHA1" => TotpAlgorithm::Sha1,
@@ -313,6 +312,23 @@ mod tests {
         assert!(parse_totp("abcdefghi\u{e9}").is_err());
         assert!(parse_totp("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").is_err());
         assert!(parse_totp("steam://\u{e9}").is_err());
+    }
+
+    #[test]
+    fn unicode_label_and_issuer_are_ignored() {
+        let uri = "otpauth://totp/\u{15e}irket:ali@example.com?secret=JBSWY3DPEHPK3PXP&issuer=\u{15e}irket";
+        let a = parse_totp(uri).unwrap();
+        let b = parse_totp("JBSWY3DPEHPK3PXP").unwrap();
+        assert_eq!(totp_code(&a, 1_700_000_000), totp_code(&b, 1_700_000_000));
+        assert_eq!(&**a.secret, &**b.secret);
+    }
+
+    #[test]
+    fn non_ascii_in_plain_secret_is_error() {
+        assert!(parse_totp("abcdefg\u{e9}").is_err());
+        assert!(parse_totp("JBSWY3DP\u{e9}EHPK3PXP").is_err());
+        assert!(parse_totp("steam://JBSW\u{e9}Y3DP").is_err());
+        assert!(parse_totp("otpauth://totp/x?secret=JBSW\u{e9}Y3DP").is_err());
     }
 
     #[test]
