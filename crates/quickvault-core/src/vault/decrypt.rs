@@ -812,6 +812,67 @@ mod tests {
     }
 
     #[test]
+    fn every_secret_field_of_a_reprompt_item_needs_a_grant() {
+        use IdentityFieldName as N;
+        let k = SymmetricKey::generate();
+        let keys = chain(&k);
+        let grant = RepromptGrant::new_for_tests();
+        let mut card = card(&k, Some("Visa"), Some(CARD_NUMBER));
+        card.reprompt = 1;
+        let cases: Vec<(CipherRaw, Vec<FieldRef>)> = vec![
+            (
+                login(&k, json!({ "reprompt": 1 })),
+                vec![
+                    FieldRef::Password,
+                    FieldRef::Totp,
+                    FieldRef::Notes,
+                    FieldRef::Custom(1), // Hidden custom field
+                ],
+            ),
+            (card, vec![FieldRef::CardNumber, FieldRef::CardCode]),
+            (
+                cipher(
+                    &k,
+                    5,
+                    json!({ "reprompt": 1, "sshKey": { "privateKey": e(&k, SSH_PRIVATE),
+                        "publicKey": e(&k, "ssh-ed25519 AAA") } }),
+                ),
+                vec![FieldRef::SshPrivateKey],
+            ),
+            (
+                cipher(
+                    &k,
+                    4,
+                    json!({ "reprompt": 1, "identity": { "ssn": e(&k, SSN),
+                        "passportNumber": e(&k, "P123"), "licenseNumber": e(&k, "L456") } }),
+                ),
+                vec![
+                    FieldRef::IdentityField(N::Ssn),
+                    FieldRef::IdentityField(N::PassportNumber),
+                    FieldRef::IdentityField(N::LicenseNumber),
+                ],
+            ),
+        ];
+        let mut checked = 0;
+        for (c, fields) in &cases {
+            for &f in fields {
+                assert_ne!(sensitivity(f, Some(FieldKind::Hidden)), FieldSensitivity::Plain);
+                for p in [
+                    RevealPurpose::Display,
+                    RevealPurpose::Copy,
+                    RevealPurpose::Fill,
+                ] {
+                    let e = reveal(c, &keys, f, p, None).unwrap_err();
+                    assert!(matches!(e, Error::RepromptRequired), "{f:?} {p:?}: {e:?}");
+                    assert!(reveal(c, &keys, f, p, Some(&grant)).is_ok(), "{f:?} {p:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 10 * 3);
+    }
+
+    #[test]
     fn reprompt_non_secret_field_needs_no_grant() {
         let k = SymmetricKey::generate();
         let keys = chain(&k);
