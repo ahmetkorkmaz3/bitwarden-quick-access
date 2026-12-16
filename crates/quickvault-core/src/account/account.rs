@@ -75,12 +75,7 @@ struct Unlocked {
 impl Drop for Unlocked {
     fn drop(&mut self) {
         for s in &mut self.summaries {
-            s.name.zeroize();
-            s.subtitle.zeroize();
-            s.uris.zeroize();
-            for (_, name, _) in &mut s.field_names {
-                name.zeroize();
-            }
+            s.zeroize();
         }
     }
 }
@@ -1618,6 +1613,92 @@ mod tests {
         assert_eq!(seen, [(REV.to_string(), "Bearer at-2".to_string())]);
         let on_disk = f.store.load_state(a.id(), &f.user_key).unwrap();
         assert_eq!(&*on_disk.refresh_token, "rt-2");
+    }
+
+    /// An unlocked account whose rotated refresh token ("rt-2") is in memory only.
+    async fn dirty_account(f: &Fixture) -> Account {
+        use std::os::unix::fs::PermissionsExt;
+        let (client, base, _h) = serve(vec![("200 OK", token_json("at-2", "rt-2"))]).await;
+        let mut a = unlocked(f, Region::SelfHosted(base)).await;
+        let dir = f
+            ._dir
+            .path()
+            .join("qv/accounts")
+            .join(a.id().hyphenated().to_string());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(a.sync(&f.store, &client).await.is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        a
+    }
+
+    fn disk_token(f: &Fixture, id: Uuid) -> String {
+        f.store
+            .load_state(id, &f.user_key)
+            .unwrap()
+            .refresh_token
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn flush_writes_dirty_state_and_is_a_no_op_when_clean() {
+        let f = fixture();
+        let mut a = dirty_account(&f).await;
+        assert_eq!(disk_token(&f, a.id()), "rt-old");
+        a.flush(&f.store).unwrap();
+        assert_eq!(disk_token(&f, a.id()), "rt-2");
+        // Clean now: a second flush writes nothing (the sealed file stays byte-identical).
+        let path = f
+            ._dir
+            .path()
+            .join("qv/accounts")
+            .join(a.id().hyphenated().to_string())
+            .join("state.bin");
+        let before = std::fs::read(&path).unwrap();
+        a.flush(&f.store).unwrap();
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        // A locked account is a no-op too.
+        a.lock();
+        a.flush(&f.store).unwrap();
+        assert_eq!(before, std::fs::read(&path).unwrap());
+    }
+
+    #[tokio::test]
+    async fn manager_lock_lock_all_and_tick_flush_dirty_state() {
+        use crate::account::AccountManager;
+        struct Shared(Arc<FakeClock>);
+        impl Clock for Shared {
+            fn now_unix(&self) -> u64 {
+                self.0.now_unix()
+            }
+        }
+        for how in ["lock", "lock_all", "tick"] {
+            let f = fixture();
+            // The manager loads the still empty store; the account is added afterwards.
+            let store = AccountStore::open(f._dir.path().join("qv")).unwrap();
+            let mut m = AccountManager::load(store, Box::new(Shared(f.clock.clone()))).unwrap();
+            let a = dirty_account(&f).await;
+            let id = a.id();
+            m.add(a).await.unwrap();
+            assert_eq!(disk_token(&f, id), "rt-old", "{how}");
+            match how {
+                "lock" => m.lock(id),
+                "lock_all" => m.lock_all(),
+                _ => {
+                    f.clock.advance(15 * 60);
+                    assert_eq!(m.tick(), vec![id]);
+                }
+            }
+            assert!(!m.accounts()[0].unlocked, "{how}");
+            assert_eq!(disk_token(&f, id), "rt-2", "{how}");
+            // Re-unlock: the new token is what the sealed state holds.
+            let acc = m.account_mut(id).unwrap();
+            acc.unlock_with_user_key(&f.store, f.user_key.clone())
+                .unwrap();
+            assert_eq!(
+                &*f.store.load_state(id, &f.user_key).unwrap().refresh_token,
+                "rt-2"
+            );
+        }
     }
 
     #[test]

@@ -62,6 +62,18 @@ pub struct ItemSummary {
     pub field_names: Vec<(usize, String, FieldKind)>,
 }
 
+/// Wipes the decrypted text (name, subtitle, URIs, custom field names).
+impl zeroize::Zeroize for ItemSummary {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.subtitle.zeroize();
+        self.uris.zeroize();
+        for (_, name, _) in &mut self.field_names {
+            name.zeroize();
+        }
+    }
+}
+
 /// Debug shows the flags and counts only, not the user's text.
 impl fmt::Debug for ItemSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

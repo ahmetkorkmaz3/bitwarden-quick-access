@@ -40,6 +40,8 @@ use unicode_normalization::UnicodeNormalization;
 use url::Url;
 use uuid::Uuid;
 
+use zeroize::Zeroize;
+
 use super::decrypt::{ItemId, ItemSummary};
 use super::model::UriMatchType;
 use super::uri_match::{base_domain, uri_matches};
@@ -179,6 +181,27 @@ struct Entry {
     host_masks: Vec<u64>,
 }
 
+/// Wipes every decrypted string of the entry when it is dropped: the summary and the
+/// folded copies made from it.
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.summary.zeroize();
+        self.name.zeroize();
+        self.subtitle.zeroize();
+        self.hosts.zeroize();
+        self.name_words.zeroize();
+        self.host_words.zeroize();
+        #[cfg(test)]
+        WIPED.with(|c| c.set(c.get() + 1));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Entries wiped on this thread (test hook).
+    static WIPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Default)]
 pub struct SearchIndex {
     entries: Vec<Entry>,
@@ -210,21 +233,34 @@ fn parse_item_uri(uri: &str) -> Option<Url> {
     }
 }
 
+impl Drop for SearchIndex {
+    fn drop(&mut self) {
+        self.wipe_maps();
+    }
+}
+
 impl SearchIndex {
     pub fn build(items: Vec<ItemSummary>) -> SearchIndex {
-        let mut idx = SearchIndex {
-            entries: items.into_iter().map(make_entry).collect(),
-            ..Default::default()
-        };
+        let mut idx = SearchIndex::default();
+        idx.entries = items.into_iter().map(make_entry).collect();
         idx.reindex();
         idx
     }
 
-    fn reindex(&mut self) {
-        self.by_id.clear();
-        self.domain_map.clear();
+    /// Wipes the keys of the maps (they are folded copies of decrypted text) and empties them.
+    fn wipe_maps(&mut self) {
+        for (mut k, _) in self.domain_map.drain() {
+            k.zeroize();
+        }
+        for (mut k, _) in self.name_word_map.drain() {
+            k.zeroize();
+        }
         self.complex_uris.clear();
-        self.name_word_map.clear();
+        self.by_id.clear();
+    }
+
+    fn reindex(&mut self) {
+        self.wipe_maps();
         for (i, e) in self.entries.iter().enumerate() {
             let i = i as u32;
             self.by_id.insert(e.summary.id, i as usize);
@@ -255,7 +291,7 @@ impl SearchIndex {
         }
     }
 
-    pub fn replace_account(&mut self, account: Uuid, items: Vec<ItemSummary>) {
+    pub fn replace_account(&mut self, account: Uuid, items: impl IntoIterator<Item = ItemSummary>) {
         self.entries.retain(|e| e.summary.id.account != account);
         self.entries.extend(items.into_iter().map(make_entry));
         self.reindex();
@@ -871,6 +907,32 @@ mod tests {
                 s
             })
             .collect()
+    }
+
+    #[test]
+    fn removed_and_replaced_entries_are_wiped() {
+        let before = WIPED.with(|c| c.get());
+        let mut ix = SearchIndex::build(synthetic(5));
+        let acc = ix.entries[0].summary.id.account;
+        let n = ix
+            .entries
+            .iter()
+            .filter(|e| e.summary.id.account == acc)
+            .count();
+        ix.remove_account(acc);
+        assert_eq!(WIPED.with(|c| c.get()) - before, n);
+        let rest = ix.len();
+        let mid = WIPED.with(|c| c.get());
+        drop(ix);
+        assert_eq!(WIPED.with(|c| c.get()) - mid, rest);
+    }
+
+    #[test]
+    fn item_summary_zeroize_clears_text() {
+        let mut s = synthetic(1).remove(0);
+        s.subtitle = Some("sub".into());
+        Zeroize::zeroize(&mut s);
+        assert!(s.name.is_empty() && s.subtitle.is_none() && s.uris.is_empty());
     }
 
     #[test]

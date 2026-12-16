@@ -136,12 +136,13 @@ impl AccountManager {
             return Err(Error::AccountExists);
         }
         let account = account.with_clock(self.clock.clone());
-        let unlocked = account.is_unlocked();
+        if let Ok(items) = account.summaries() {
+            // Index first: nothing is half-added if this panics or later steps change.
+            self.index.replace_account(id, items.iter().cloned());
+            self.last_activity.insert(id, self.clock.now_unix());
+        }
         self.accounts.push(account);
         self.accounts.sort_by_key(sort_key);
-        if unlocked {
-            self.refresh_index(id)?;
-        }
         Ok(id)
     }
 
@@ -167,15 +168,15 @@ impl AccountManager {
     /// has no items in the index afterwards.
     pub fn refresh_index(&mut self, id: Uuid) -> Result<()> {
         let pos = self.position(id)?;
-        let items = match self.accounts[pos].summaries() {
-            Ok(s) => s.to_vec(),
+        match self.accounts[pos].summaries() {
+            // The index keeps its own copies (wiped when it drops them); no temporary Vec.
+            Ok(s) => self.index.replace_account(id, s.iter().cloned()),
             Err(e) => {
                 self.index.remove_account(id);
                 self.last_activity.remove(&id);
                 return Err(e);
             }
-        };
-        self.index.replace_account(id, items);
+        }
         self.last_activity.insert(id, self.clock.now_unix());
         Ok(())
     }
