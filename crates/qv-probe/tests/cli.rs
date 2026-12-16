@@ -143,3 +143,67 @@ fn tempdir() -> std::path::PathBuf {
     std::fs::create_dir_all(&d).unwrap();
     d
 }
+
+/// `login-sso` end to end up to the token request, with a fake browser: a script that
+/// reads the state and port from the SSO URL and calls the callback like the identity
+/// server would. The server address refuses connections, so the token request fails
+/// with `error: Network` after the callback was accepted.
+#[test]
+fn login_sso_accepts_callback_then_requests_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir();
+    let browser = dir.join("browser.sh");
+    std::fs::write(
+        &browser,
+        r#"#!/bin/sh
+d=$(dirname "$0")
+printf '%s\n' "$1" > "$d/url.txt"
+state=$(printf '%s' "$1" | sed -n 's/.*[?&]state=\([^&]*\).*/\1/p')
+port=$(printf '%s' "$1" | sed -n 's/.*redirectUri=http%3A%2F%2Flocalhost%3A\([0-9]*\).*/\1/p')
+curl -s "http://127.0.0.1:$port/?code=fake-code&state=${state}_identifier%3DMyOrg" > "$d/page.tmp" && mv "$d/page.tmp" "$d/page.html" &
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = probe("http://127.0.0.1:1", &dir.join("device.json"))
+        .env("QV_PROBE_BROWSER", &browser)
+        .args([
+            "login-sso",
+            "--org",
+            "MyOrg",
+            "--email",
+            "sso-user@example.test",
+        ])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(stdout.trim(), "error: Network", "stderr: {stderr}");
+    assert!(stderr.contains("sso: callback received"));
+    let url = std::fs::read_to_string(dir.join("url.txt")).unwrap();
+    assert!(url.starts_with(
+        "http://127.0.0.1:1/#/sso?clientId=cli&redirectUri=http%3A%2F%2Flocalhost%3A80"
+    ));
+    assert!(url.contains("&email=sso-user%40example.test&identifier=MyOrg"));
+    let state = url
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    assert!(state.len() >= 43);
+    let all = stdout + &stderr;
+    assert!(!all.contains(state) && !all.contains("sso-user") && !all.contains("fake-code"));
+    let mut page = String::new();
+    for _ in 0..50 {
+        if let Ok(p) = std::fs::read_to_string(dir.join("page.html")) {
+            page = p;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(page.contains("QuickVault: giriş tamamlandı, bu sekmeyi kapatabilirsiniz."));
+}
