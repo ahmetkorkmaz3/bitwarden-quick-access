@@ -1,7 +1,8 @@
 use uuid::Uuid;
 
 /// Official open-source Bitwarden client id used for login requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ClientId {
     #[default]
     Cli,

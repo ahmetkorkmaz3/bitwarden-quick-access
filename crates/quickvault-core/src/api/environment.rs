@@ -3,11 +3,41 @@ use url::{Host, Url};
 use crate::{Error, Result};
 
 /// Which Bitwarden server the user chose.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "RegionRepr", into = "RegionRepr")]
 pub enum Region {
     Us,
     Eu,
     SelfHosted(Url),
+}
+
+/// Stable on-disk shape of `Region`: `{"kind":"us"}`, `{"kind":"self_hosted","url":"..."}`.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RegionRepr {
+    Us,
+    Eu,
+    SelfHosted { url: Url },
+}
+
+impl From<RegionRepr> for Region {
+    fn from(r: RegionRepr) -> Region {
+        match r {
+            RegionRepr::Us => Region::Us,
+            RegionRepr::Eu => Region::Eu,
+            RegionRepr::SelfHosted { url } => Region::SelfHosted(url),
+        }
+    }
+}
+
+impl From<Region> for RegionRepr {
+    fn from(r: Region) -> RegionRepr {
+        match r {
+            Region::Us => RegionRepr::Us,
+            Region::Eu => RegionRepr::Eu,
+            Region::SelfHosted(url) => RegionRepr::SelfHosted { url },
+        }
+    }
 }
 
 /// Base URLs of one Bitwarden server. All URLs end with `/` so `Url::join` appends.

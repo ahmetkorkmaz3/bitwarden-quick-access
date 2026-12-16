@@ -8,7 +8,8 @@ use crate::crypto::{EncString, SymmetricKey};
 use crate::{Error, Result};
 
 /// Account KDF settings as stored on the Bitwarden server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Kdf {
     Pbkdf2 {
         iterations: u32,
