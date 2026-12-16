@@ -140,10 +140,25 @@ impl TwoFactorProvider {
 
 /// The server asked for a second factor. `raw` is the `TwoFactorProviders2` object
 /// (Duo and WebAuthn data is read from it later).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// When Email is offered, the server also sends `SsoEmail2faSessionToken` and the account
+/// `Email` (bitwarden/server src/Identity/IdentityServer/RequestValidators/
+/// TwoFactorAuthenticationValidator.cs). An SSO login has no password hash, so it needs
+/// them to ask for the email code. `Debug` hides both.
+#[derive(Clone, PartialEq)]
 pub struct TwoFactorChallenge {
     pub providers: Vec<TwoFactorProvider>,
     pub raw: serde_json::Value,
+    pub sso_email_session_token: Option<Zeroizing<String>>,
+    pub email: Option<String>,
+}
+
+impl std::fmt::Debug for TwoFactorChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TwoFactorChallenge")
+            .field("providers", &self.providers)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TwoFactorChallenge {
@@ -157,9 +172,16 @@ impl TwoFactorChallenge {
             .map(TwoFactorProvider::from_id)
             .collect();
         providers.sort_by_key(TwoFactorProvider::id);
+        let text = |key: &str| {
+            body.get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
         Some(TwoFactorChallenge {
             providers,
             raw: raw.clone(),
+            sso_email_session_token: text("SsoEmail2faSessionToken").map(Zeroizing::new),
+            email: text("Email"),
         })
     }
 }
@@ -173,6 +195,46 @@ pub enum SecondFactor {
         remember: bool,
     },
     NewDeviceOtp(String),
+    /// A two-factor token and a new-device code in one request: the server can ask for
+    /// the new-device code after the two-factor step, and the repeat needs both.
+    Combined {
+        provider: TwoFactorProvider,
+        token: String,
+        remember: bool,
+        new_device_otp: String,
+    },
+}
+
+impl SecondFactor {
+    fn append_to(&self, form: &mut url::form_urlencoded::Serializer<'_, String>) {
+        let two_factor = |form: &mut url::form_urlencoded::Serializer<'_, String>,
+                          provider: &TwoFactorProvider,
+                          token: &str,
+                          remember: bool| {
+            form.append_pair("twoFactorToken", token)
+                .append_pair("twoFactorProvider", &provider.id().to_string())
+                .append_pair("twoFactorRemember", if remember { "1" } else { "0" });
+        };
+        match self {
+            SecondFactor::TwoFactor {
+                provider,
+                token,
+                remember,
+            } => two_factor(form, provider, token, *remember),
+            SecondFactor::NewDeviceOtp(otp) => {
+                form.append_pair("newDeviceOtp", otp);
+            }
+            SecondFactor::Combined {
+                provider,
+                token,
+                remember,
+                new_device_otp,
+            } => {
+                two_factor(form, provider, token, *remember);
+                form.append_pair("newDeviceOtp", new_device_otp);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for SecondFactor {
@@ -186,6 +248,13 @@ impl std::fmt::Debug for SecondFactor {
                 .field("remember", remember)
                 .finish_non_exhaustive(),
             SecondFactor::NewDeviceOtp(_) => f.write_str("NewDeviceOtp(..)"),
+            SecondFactor::Combined {
+                provider, remember, ..
+            } => f
+                .debug_struct("Combined")
+                .field("provider", provider)
+                .field("remember", remember)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -314,20 +383,8 @@ impl ApiClient {
             .append_pair("deviceType", &device_type)
             .append_pair("deviceIdentifier", &device_id)
             .append_pair("deviceName", &device.name);
-        match second {
-            Some(SecondFactor::TwoFactor {
-                provider,
-                token,
-                remember,
-            }) => {
-                form.append_pair("twoFactorToken", token)
-                    .append_pair("twoFactorProvider", &provider.id().to_string())
-                    .append_pair("twoFactorRemember", if *remember { "1" } else { "0" });
-            }
-            Some(SecondFactor::NewDeviceOtp(otp)) => {
-                form.append_pair("newDeviceOtp", otp);
-            }
-            None => {}
+        if let Some(second) = second {
+            second.append_to(&mut form);
         }
         // The body holds the password hash: keep it in zeroing memory.
         let body = Zeroizing::new(form.finish());
@@ -373,6 +430,49 @@ impl ApiClient {
         self.post_token_form(Zeroizing::new(form.finish()), &device_type)
             .await
             .map_err(api_key_error)
+    }
+
+    /// Authorization-code grant after SSO. `redirect_port` is the port of the callback
+    /// listener: the server checks that `redirect_uri` matches the one used to get `code`.
+    pub async fn login_sso_code(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect_port: u16,
+        device: &DeviceIdentity,
+    ) -> Result<TokenResponse> {
+        self.login_sso_code_with(code, verifier, redirect_port, device, None)
+            .await
+    }
+
+    /// [`ApiClient::login_sso_code`] with a second factor, for the repeat request after
+    /// `Error::TwoFactorRequired` or `Error::NewDeviceVerificationRequired`. The official
+    /// clients send the same code again in the repeat request.
+    pub async fn login_sso_code_with(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect_port: u16,
+        device: &DeviceIdentity,
+        second: Option<&SecondFactor>,
+    ) -> Result<TokenResponse> {
+        let device_type = device.device_type.to_string();
+        let device_id = device.id.to_string();
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("grant_type", "authorization_code")
+            .append_pair("code", code)
+            .append_pair("code_verifier", verifier)
+            .append_pair("redirect_uri", &super::sso::redirect_uri(redirect_port))
+            .append_pair("scope", "api offline_access")
+            .append_pair("client_id", device.client_id.as_str())
+            .append_pair("deviceType", &device_type)
+            .append_pair("deviceIdentifier", &device_id)
+            .append_pair("deviceName", &device.name);
+        if let Some(second) = second {
+            second.append_to(&mut form);
+        }
+        self.post_token_form(Zeroizing::new(form.finish()), &device_type)
+            .await
     }
 
     /// Refresh-token grant. The new answer carries a new refresh token: store it.
@@ -431,6 +531,33 @@ impl ApiClient {
         let body = serde_json::json!({
             "email": email,
             "masterPasswordHash": password_hash,
+            "deviceIdentifier": device.id.to_string(),
+        });
+        let resp = self.post_json(url, &body).await?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let text = resp.text().await.map_err(net_err)?;
+        Err(map_error(status, &text))
+    }
+
+    /// Asks for an email two-factor code after SSO, with the `SsoEmail2faSessionToken` and
+    /// `Email` of the challenge instead of a password hash.
+    pub async fn send_email_login_code_sso(
+        &self,
+        email: &str,
+        session_token: &str,
+        device: &DeviceIdentity,
+    ) -> Result<()> {
+        let url = self
+            .env
+            .api
+            .join("two-factor/send-email-login")
+            .map_err(url_err)?;
+        let body = serde_json::json!({
+            "email": email,
+            "ssoEmail2FaSessionToken": session_token,
             "deviceIdentifier": device.id.to_string(),
         });
         let resp = self.post_json(url, &body).await?;
@@ -937,5 +1064,132 @@ mod tests {
             client.send_email_login_code("a@b.c", "h", &device).await,
             Err(Error::RateLimited)
         ));
+    }
+
+    #[tokio::test]
+    async fn login_password_sends_combined_second_factor() {
+        let (base, h) = capture("200 OK", TOKEN_OK).await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+        let second = SecondFactor::Combined {
+            provider: TwoFactorProvider::Authenticator,
+            token: "111222".to_string(),
+            remember: false,
+            new_device_otp: "654321".to_string(),
+        };
+        client
+            .login_password("a@b.c", "fake-hash", &device, Some(&second))
+            .await
+            .unwrap();
+        let f = form_of(&h.await.unwrap());
+        assert_eq!(get(&f, "twoFactorToken"), Some("111222"));
+        assert_eq!(get(&f, "twoFactorProvider"), Some("0"));
+        assert_eq!(get(&f, "twoFactorRemember"), Some("0"));
+        assert_eq!(get(&f, "newDeviceOtp"), Some("654321"));
+        assert!(!format!("{second:?}").contains("111222"));
+        assert!(!format!("{second:?}").contains("654321"));
+    }
+
+    #[tokio::test]
+    async fn login_sso_code_sends_authorization_code_form() {
+        let (base, h) = capture("200 OK", TOKEN_OK).await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Desktop);
+        client
+            .login_sso_code("fake-code+/=", "fake-verifier", 8067, &device)
+            .await
+            .unwrap();
+        let req = h.await.unwrap();
+        assert!(req.starts_with("POST /identity/connect/token "));
+        assert_eq!(
+            header_of(&req, "content-type").as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(header_of(&req, "device-type").as_deref(), Some("7"));
+        let f = form_of(&req);
+        assert_eq!(get(&f, "grant_type"), Some("authorization_code"));
+        assert_eq!(get(&f, "code"), Some("fake-code+/="));
+        assert_eq!(get(&f, "code_verifier"), Some("fake-verifier"));
+        assert_eq!(get(&f, "redirect_uri"), Some("http://localhost:8067"));
+        assert_eq!(get(&f, "scope"), Some("api offline_access"));
+        assert_eq!(get(&f, "client_id"), Some("desktop"));
+        assert_eq!(get(&f, "deviceType"), Some("7"));
+        assert_eq!(
+            get(&f, "deviceIdentifier"),
+            Some(device.id.to_string().as_str())
+        );
+        assert_eq!(get(&f, "deviceName"), Some("QuickVault"));
+        for absent in ["username", "password", "twoFactorToken", "newDeviceOtp"] {
+            assert!(get(&f, absent).is_none(), "{absent} must be absent");
+        }
+    }
+
+    #[tokio::test]
+    async fn login_sso_code_with_second_factor() {
+        let (base, h) = capture("200 OK", TOKEN_OK).await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+        let second = SecondFactor::TwoFactor {
+            provider: TwoFactorProvider::Duo,
+            token: "code|state".to_string(),
+            remember: false,
+        };
+        client
+            .login_sso_code_with("c", "v", 8065, &device, Some(&second))
+            .await
+            .unwrap();
+        let f = form_of(&h.await.unwrap());
+        assert_eq!(get(&f, "grant_type"), Some("authorization_code"));
+        assert_eq!(get(&f, "client_id"), Some("cli"));
+        assert_eq!(get(&f, "twoFactorToken"), Some("code|state"));
+        assert_eq!(get(&f, "twoFactorProvider"), Some("2"));
+    }
+
+    #[test]
+    fn challenge_reads_sso_email_session_token() {
+        let body = serde_json::json!({
+            "TwoFactorProviders2": {"1": {"Email": "a***@b.c"}, "0": null},
+            "SsoEmail2faSessionToken": "fake-session",
+            "Email": "a@b.c"
+        });
+        let c = TwoFactorChallenge::from_body(&body).unwrap();
+        assert_eq!(
+            c.providers,
+            vec![TwoFactorProvider::Authenticator, TwoFactorProvider::Email]
+        );
+        assert_eq!(
+            c.sso_email_session_token.as_deref().map(String::as_str),
+            Some("fake-session")
+        );
+        assert_eq!(c.email.as_deref(), Some("a@b.c"));
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("fake-session") && !shown.contains("a@b.c"));
+        let plain =
+            TwoFactorChallenge::from_body(&serde_json::json!({"TwoFactorProviders2": {"0": null}}))
+                .unwrap();
+        assert!(plain.sso_email_session_token.is_none() && plain.email.is_none());
+    }
+
+    #[tokio::test]
+    async fn send_email_login_code_sso_posts_session_token() {
+        let (base, h) = capture("200 OK", "").await;
+        let client = ApiClient::new(Environment::from_region(&Region::SelfHosted(base)));
+        let device = DeviceIdentity::new_random(crate::device::ClientId::Cli);
+        client
+            .send_email_login_code_sso("a@b.c", "fake-session", &device)
+            .await
+            .unwrap();
+        let req = h.await.unwrap();
+        assert!(req.starts_with("POST /api/two-factor/send-email-login "));
+        let body: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "email": "a@b.c",
+                "ssoEmail2FaSessionToken": "fake-session",
+                "deviceIdentifier": device.id.to_string(),
+            })
+        );
     }
 }
