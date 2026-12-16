@@ -8,6 +8,7 @@ use std::time::Duration;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::login::LoginDone;
 use super::sync_job::{SyncDone, SyncJob};
 use super::{Account, Clock, ItemCounts, SyncOutcome, TimeoutAction};
 use crate::api::environment::Region;
@@ -366,6 +367,32 @@ impl AccountManager {
         self.accounts.sort_by_key(sort_key);
         self.refresh_usage();
         Ok(id)
+    }
+
+    /// Takes the session of a new login of the same user, for example after
+    /// `SessionExpired` (`LoginFlow::into_done`; create the flow with the account's own
+    /// device id). Runs `Account::resume_session` with the flow's master key, so the KDF
+    /// does not run again: the token must be of this account's user (`InvalidCredentials`
+    /// otherwise), and its key must open to the user key in memory (`KeyRotated` when it
+    /// holds another one). The account must be unlocked (`Locked`). On success a pending
+    /// log out of the account is over: the new refresh token replaced the old one on disk.
+    pub fn resume_session_with(&mut self, account: Uuid, done: LoginDone) -> Result<()> {
+        let pos = self.position(account)?;
+        let LoginDone {
+            email,
+            kdf,
+            master_key,
+            token,
+        } = done;
+        self.accounts[pos].resume_session_with_master_key(
+            &self.store,
+            &email,
+            kdf,
+            &master_key,
+            token,
+        )?;
+        self.pending_log_out.remove(&account);
+        Ok(())
     }
 
     /// Locks the account, removes its items from the index, then deletes its files. If the
@@ -1164,6 +1191,77 @@ mod tests {
         assert!(matches!(m.sync_apply(done), Err(Error::SessionExpired)));
         assert!(handle.await.unwrap().is_empty());
         assert_eq!(disk_token(&f, &a), "");
+    }
+
+    /// A login result of the seeded account's user (or of `sub`), with its key.
+    fn login_done(s: &Seed, sub: Uuid) -> LoginDone {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let claims = URL_SAFE_NO_PAD.encode(json!({ "sub": sub.to_string() }).to_string());
+        LoginDone {
+            email: s.header.email.clone(),
+            kdf: kdf(),
+            master_key: s.master_key(PASSWORD),
+            token: crate::api::identity::TokenResponse {
+                access_token: Zeroizing::new(format!("h.{claims}.s")),
+                refresh_token: Zeroizing::new("rt-new".into()),
+                expires_in: 3600,
+                key: Some(s.header.protected_user_key.clone()),
+                private_key: None,
+                kdf: None,
+                two_factor_remember_token: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_session_with_ends_a_pending_log_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let store = f.store();
+        let a = seed_with_action(
+            &store,
+            "a@example.test",
+            1,
+            Region::Us,
+            &[(0xa1, "Github")],
+            Some((5, "logOut")),
+        );
+        let mut m = f.manager();
+        // Locked: refused.
+        assert!(matches!(
+            m.resume_session_with(a.id(), login_done(&a, a.header.user_id)),
+            Err(Error::Locked)
+        ));
+        unlock(&mut m, &store, &a);
+        let dir = f
+            .dir
+            .path()
+            .join("qv/accounts")
+            .join(a.id().hyphenated().to_string());
+        let mode =
+            |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        f.advance(5 * 60);
+        assert_eq!(m.tick(), vec![(a.id(), TimeoutAction::LogOut)]);
+        unlock(&mut m, &store, &a);
+        assert!(matches!(m.sync_begin(a.id()), Err(Error::SessionExpired)));
+        mode(0o700);
+        // Another user's token is refused and the log out stays pending.
+        assert!(matches!(
+            m.resume_session_with(a.id(), login_done(&a, Uuid::from_u128(0x9999))),
+            Err(Error::InvalidCredentials)
+        ));
+        assert!(m.pending_log_out.contains(&a.id()));
+        assert!(matches!(
+            m.resume_session_with(Uuid::new_v4(), login_done(&a, a.header.user_id)),
+            Err(Error::UnknownAccount)
+        ));
+        // The user's own new login: the new refresh token is on disk, the mark is gone.
+        m.resume_session_with(a.id(), login_done(&a, a.header.user_id))
+            .unwrap();
+        assert!(!m.pending_log_out.contains(&a.id()));
+        assert_eq!(disk_token(&f, &a), "rt-new");
+        assert!(m.sync_begin(a.id()).is_ok());
     }
 
     #[tokio::test]

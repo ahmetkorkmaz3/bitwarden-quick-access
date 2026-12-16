@@ -8,31 +8,23 @@ use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use base64::Engine;
 use clap::{Parser, Subcommand, ValueEnum};
-use quickvault_core::account::{Account, AccountManager, SystemClock};
-use quickvault_core::api::identity::{
-    SecondFactor, TokenResponse, TwoFactorChallenge, TwoFactorProvider,
+use quickvault_core::account::{
+    Account, AccountManager, LoginDone, LoginFlow, LoginStep, SystemClock,
 };
-use quickvault_core::api::sso::{new_state, sso_url, Pkce, SsoListener, SSO_PORTS};
+use quickvault_core::api::identity::{TokenResponse, TwoFactorProvider};
 use quickvault_core::api::sync::CipherRaw;
 use quickvault_core::api::{ApiClient, Environment, Region};
 use quickvault_core::crypto::{derive_master_key_async, Kdf, MasterKey};
 use quickvault_core::device::{ClientId, DeviceIdentity};
 use quickvault_core::session::KeyChain;
-use quickvault_core::store::AccountStore;
+use quickvault_core::store::{load_or_create_device_at, AccountStore};
 use quickvault_core::vault::Context;
 use quickvault_core::Error;
 use url::Url;
-use uuid::Uuid;
 use zeroize::Zeroizing;
-
-/// How long `login-sso` waits for the browser to come back.
-const SSO_TIMEOUT: Duration = Duration::from_secs(300);
-/// Login requests per login, counting the first one.
-const MAX_SECOND_FACTOR_ROUNDS: usize = 4;
 
 #[derive(Parser)]
 #[command(name = "qv-probe", about = "Try Bitwarden logins; prints no secrets")]
@@ -286,53 +278,30 @@ fn client_id_of(c: ClientArg) -> ClientId {
     }
 }
 
-/// Loads the stored device id (keeping it when `--client` changes) or creates one.
-/// The file holds only `id` and `client_id`. It is written with mode 0600.
+/// The probe's own device file (`QV_PROBE_DEVICE_FILE` or `probe-device.json`, not the
+/// app's `device.json`), read and written by the core's `load_or_create_device_at`: the
+/// stored id is kept when `--client` changes, the file holds only `id` and `client_id`,
+/// mode 0600. A file that cannot be written gives a random id for this run.
 fn load_device_at(path: Option<&Path>, client: ClientId) -> DeviceIdentity {
-    let mut device = DeviceIdentity::new_random(client);
     let Some(path) = path else {
-        return device;
+        return DeviceIdentity::new_random(client);
     };
-    let stored = std::fs::read_to_string(path)
+    let stored_client = std::fs::read_to_string(path)
         .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    let stored_id = stored
-        .as_ref()
-        .and_then(|v| v["id"].as_str())
-        .and_then(|s| Uuid::parse_str(s).ok());
-    let stored_client = stored
-        .as_ref()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v["client_id"].as_str().map(str::to_owned));
-    if let Some(id) = stored_id {
-        device.id = id;
+    match load_or_create_device_at(path, client) {
+        Ok(device) => {
+            if stored_client.is_some_and(|c| c != client.as_str()) {
+                eprintln!("device: same device id, client id now {}", client.as_str());
+            }
+            device
+        }
+        Err(e) => {
+            eprintln!("warning: could not save device file: {e}");
+            DeviceIdentity::new_random(client)
+        }
     }
-    if let Err(e) = save_device(path, &device) {
-        eprintln!("warning: could not save device file: {e}");
-    }
-    if stored_id.is_some() && stored_client.as_deref() != Some(client.as_str()) {
-        eprintln!("device: same device id, client id now {}", client.as_str());
-    }
-    device
-}
-
-fn save_device(path: &Path, device: &DeviceIdentity) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let body = serde_json::json!({
-        "id": device.id.to_string(),
-        "client_id": device.client_id.as_str(),
-    });
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    // `mode` applies only to new files.
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    f.write_all(body.to_string().as_bytes())
 }
 
 // ---- browser ----
@@ -364,38 +333,11 @@ fn provider_name(p: &TwoFactorProvider) -> String {
     }
 }
 
-/// The offered providers the probe can handle, in server order.
-fn supported_providers(providers: &[TwoFactorProvider]) -> Result<Vec<TwoFactorProvider>, Fail> {
-    let supported: Vec<TwoFactorProvider> = providers
-        .iter()
-        .copied()
-        .filter(|p| {
-            matches!(
-                p,
-                TwoFactorProvider::Authenticator
-                    | TwoFactorProvider::Email
-                    | TwoFactorProvider::Duo
-                    | TwoFactorProvider::OrganizationDuo
-                    | TwoFactorProvider::WebAuthn
-            )
-        })
-        .collect();
-    if supported.is_empty() {
-        let names: Vec<String> = providers.iter().map(provider_name).collect();
-        return Err(Fail::Message(format!(
-            "error: unsupported two-factor provider(s): {}",
-            names.join(", ")
-        )));
-    }
-    Ok(supported)
-}
-
-/// Fails with a printable message when the probe cannot handle any offered provider.
+/// Picks one of the supported providers of the step (the core filtered them already).
 fn pick_provider(
     input: &Input,
-    providers: &[TwoFactorProvider],
+    supported: &[TwoFactorProvider],
 ) -> Result<TwoFactorProvider, Fail> {
-    let supported = supported_providers(providers)?;
     if supported.len() == 1 {
         eprintln!("two-factor: using {}", provider_name(&supported[0]));
         return Ok(supported[0]);
@@ -412,100 +354,12 @@ fn pick_provider(
         .ok_or_else(|| fail("error: invalid choice"))
 }
 
-/// The Duo `AuthUrl` of the challenge, checked like the web vault's
-/// `duo-redirect.ts` (`redirectToDuoFrameless`): https, no credentials, no port,
-/// host `api-<x>.duosecurity.com` or `api-<x>.duofederal.com`, path `/oauth/v1/authorize`.
-fn duo_auth_url(raw: &serde_json::Value, provider: TwoFactorProvider) -> Result<Url, Fail> {
-    let bad = || fail("error: invalid Duo data");
-    let text = raw
-        .get(provider.id().to_string())
-        .and_then(|v| v.get("AuthUrl"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(bad)?;
-    let url: Url = text.parse().map_err(|_| bad())?;
-    let host = url.host_str().unwrap_or("");
-    let label_ok = |rest: &str| {
-        rest.strip_prefix("api-")
-            .is_some_and(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric()))
-    };
-    let host_ok = [".duosecurity.com", ".duofederal.com"]
-        .iter()
-        .any(|suffix| host.strip_suffix(suffix).is_some_and(label_ok));
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || url.path() != "/oauth/v1/authorize"
-        || !host_ok
-    {
-        return Err(bad());
-    }
-    Ok(url)
-}
-
-/// Duo returns the browser to `{vault}/duo-redirect-connector.html?client=..&code=..&state=..`.
-/// The server expects the token `code|state` (bitwarden/server
-/// DuoUniversalTokenService.cs, `ValidateDuoUniversalTokenAsync` splits on `|`).
-fn parse_duo_result(pasted: &str) -> Result<Zeroizing<String>, Fail> {
-    let bad = || fail("error: invalid Duo result");
-    let url: Url = pasted.trim().parse().map_err(|_| bad())?;
-    let mut code = None;
-    let mut state = None;
-    for (k, v) in url.query_pairs() {
-        match &*k {
-            "code" => code = Some(Zeroizing::new(v.into_owned())),
-            "state" => state = Some(Zeroizing::new(v.into_owned())),
-            _ => {}
-        }
-    }
-    match (code, state) {
-        (Some(c), Some(s)) if !c.is_empty() && !s.is_empty() && !c.contains('|') => {
-            Ok(Zeroizing::new(format!("{}|{}", *c, *s)))
-        }
-        _ => Err(bad()),
-    }
-}
-
-/// The web vault WebAuthn connector in its v2 form with `deeplinkScheme=https`: after the
-/// key is read it navigates to `https://<appLinkHost>/webauthn-callback?data=<assertion>`
-/// (bitwarden/clients apps/web/src/connectors/webauthn.ts and common.ts,
-/// `buildMobileDeeplinkUriFromParam`). `appLinkHost` follows the vault host
-/// (bitwarden.com, bitwarden.eu, ...), with bitwarden.com as the fallback for any other
-/// host. No `bitwarden://` link is involved.
-fn webauthn_connector_url(env: &Environment, raw: &serde_json::Value) -> Result<Url, Fail> {
-    let provider = raw
-        .get(TwoFactorProvider::WebAuthn.id().to_string())
-        .filter(|v| v.is_object())
-        .ok_or_else(|| fail("error: invalid WebAuthn data"))?;
-    let payload = serde_json::json!({
-        "data": provider.to_string(),
-        "headerText": "QuickVault",
-        "btnText": "Read security key",
-        "btnReturnText": "Continue",
-    });
-    let encoded = base64::engine::general_purpose::STANDARD.encode(payload.to_string());
-    let mut url = env
-        .web_vault
-        .join("webauthn-connector.html")
-        .map_err(|_| fail("error: invalid server URL"))?;
-    url.query_pairs_mut()
-        .append_pair("data", &encoded)
-        .append_pair("deeplinkScheme", "https");
-    Ok(url)
-}
-
-/// True unless `env` is the US or EU cloud (`--server us|eu`).
-fn is_self_hosted(env: &Environment) -> bool {
-    *env != Environment::from_region(&Region::Us).unwrap()
-        && *env != Environment::from_region(&Region::Eu).unwrap()
-}
-
 /// On a self-hosted server the WebAuthn result passes through bitwarden.com: the
 /// connector's `https` callback host (`appLinkHost`) follows the vault host, and a host
 /// that is not a Bitwarden cloud host falls back to bitwarden.com. Ask before that; only
 /// a typed `yes` goes on.
-fn webauthn_consent(input: &Input, env: &Environment) -> Result<(), Fail> {
-    if !is_self_hosted(env) {
+fn webauthn_consent(input: &Input, self_hosted: bool) -> Result<(), Fail> {
+    if !self_hosted {
         return Ok(());
     }
     eprintln!("warning: on a self-hosted server, the security-key result passes through");
@@ -516,196 +370,89 @@ fn webauthn_consent(input: &Input, env: &Environment) -> Result<(), Fail> {
     }
 }
 
-/// Reads the assertion JSON from the pasted callback address.
-fn parse_webauthn_result(pasted: &str) -> Result<Zeroizing<String>, Fail> {
-    let bad = || fail("error: invalid WebAuthn result");
-    let url: Url = pasted.trim().parse().map_err(|_| bad())?;
-    let mut data = None;
-    for (k, v) in url.query_pairs() {
-        match &*k {
-            "error" => return Err(fail("error: WebAuthn connector reported an error")),
-            "data" => data = Some(Zeroizing::new(v.into_owned())),
-            _ => {}
-        }
-    }
-    let data = data.ok_or_else(bad)?;
-    let v: serde_json::Value = serde_json::from_str(&data).map_err(|_| bad())?;
-    if v.get("id").and_then(serde_json::Value::as_str).is_none()
-        || !v.get("response").is_some_and(serde_json::Value::is_object)
-    {
-        return Err(bad());
-    }
-    Ok(data)
-}
-
 // ---- login flow ----
-
-/// The first login request; the second-factor rounds repeat it.
-enum Grant<'a> {
-    Password {
-        email: &'a str,
-        hash: &'a str,
-    },
-    Sso {
-        code: &'a str,
-        verifier: &'a str,
-        port: u16,
-    },
-}
-
-async fn attempt(
-    api: &ApiClient,
-    grant: &Grant<'_>,
-    device: &DeviceIdentity,
-    second: Option<&SecondFactor>,
-) -> Result<TokenResponse, Error> {
-    match grant {
-        Grant::Password { email, hash } => api.login_password(email, hash, device, second).await,
-        Grant::Sso {
-            code,
-            verifier,
-            port,
-        } => {
-            api.login_sso_code_with(code, verifier, *port, device, second)
-                .await
-        }
-    }
-}
-
-/// Combines what the user gave so far: a repeat request keeps the two-factor token when a
-/// new-device code is asked for next, and the other way round.
-fn build_second(
-    two_factor: &Option<(TwoFactorProvider, Zeroizing<String>)>,
-    otp: &Option<Zeroizing<String>>,
-) -> Option<SecondFactor> {
-    match (two_factor, otp) {
-        (Some((provider, token)), Some(otp)) => Some(SecondFactor::Combined {
-            provider: *provider,
-            token: token.clone(),
-            remember: false,
-            new_device_otp: otp.clone(),
-        }),
-        (Some((provider, token)), None) => Some(SecondFactor::TwoFactor {
-            provider: *provider,
-            token: token.clone(),
-            remember: false,
-        }),
-        (None, Some(otp)) => Some(SecondFactor::NewDeviceOtp(otp.clone())),
-        (None, None) => None,
-    }
-}
-
-/// Asks the server to mail an email two-factor code.
-async fn request_email_code(
-    api: &ApiClient,
-    grant: &Grant<'_>,
-    device: &DeviceIdentity,
-    challenge: &TwoFactorChallenge,
-) -> Result<(), Fail> {
-    match grant {
-        Grant::Password { email, hash } => api.send_email_login_code(email, hash, device).await?,
-        Grant::Sso { .. } => match (&challenge.email, &challenge.sso_email_session_token) {
-            (Some(email), Some(token)) => {
-                api.send_email_login_code_sso(email, token, device).await?
-            }
-            _ => return Err(fail("error: no SSO email session token")),
-        },
-    }
-    Ok(())
-}
 
 /// Gets the token for the chosen provider: a typed code, or for Duo and WebAuthn the
 /// address the browser ends on, pasted back (read without echo: it holds the code).
 /// `email_prompts` counts earlier email-code prompts of this login.
-#[allow(clippy::too_many_arguments)]
 async fn second_factor_token(
-    api: &ApiClient,
-    env: &Environment,
+    flow: &mut LoginFlow,
     input: &Input,
-    grant: &Grant<'_>,
-    device: &DeviceIdentity,
     provider: TwoFactorProvider,
-    challenge: &TwoFactorChallenge,
+    step: &LoginStep,
     email_prompts: usize,
 ) -> Result<Zeroizing<String>, Fail> {
+    let LoginStep::NeedsTwoFactor {
+        email_sent_by_server,
+        self_hosted_webauthn,
+        ..
+    } = *step
+    else {
+        return Err(fail("error: unexpected login step"));
+    };
     match provider {
         TwoFactorProvider::Email => {
             // When Email is the only provider, the server mails a code together with the
             // challenge (Bitwarden and Vaultwarden). Asking again would send a second
             // code, so the first prompt only waits for it. Later rounds offer a resend.
-            let server_sent = challenge.providers == [TwoFactorProvider::Email];
-            if email_prompts == 0 && server_sent {
+            if email_prompts == 0 && email_sent_by_server {
                 eprintln!("two-factor: the server sent a code to your email.");
             } else if email_prompts == 0 {
-                request_email_code(api, grant, device, challenge).await?;
+                flow.send_email_code().await?;
                 eprintln!("two-factor: a code was sent to your email.");
             } else if input.line("Send a new email code? (yes/no): ")? == "yes" {
-                request_email_code(api, grant, device, challenge).await?;
+                flow.send_email_code().await?;
                 eprintln!("two-factor: a new code was sent to your email.");
             }
             input.secret("Two-factor code: ")
         }
         TwoFactorProvider::Duo | TwoFactorProvider::OrganizationDuo => {
-            let url = duo_auth_url(&challenge.raw, provider)?;
+            let url = flow.duo_url(provider)?;
             open_in_browser(&url)?;
             eprintln!("duo: finish the Duo prompt in the browser.");
             eprintln!("duo: then copy the full address of the page it lands on.");
             let pasted = input.secret("Paste the address (not echoed): ")?;
-            parse_duo_result(&pasted)
+            Ok(LoginFlow::parse_duo_result(&pasted)?)
         }
         TwoFactorProvider::WebAuthn => {
-            let url = webauthn_connector_url(env, &challenge.raw)?;
-            webauthn_consent(input, env)?;
+            let url = flow.webauthn_url()?;
+            webauthn_consent(input, self_hosted_webauthn)?;
             open_in_browser(&url)?;
             eprintln!("webauthn: click the button and use the security key in the browser.");
             eprintln!("webauthn: then copy the full address of the page it lands on.");
             let pasted = input.secret("Paste the address (not echoed): ")?;
-            parse_webauthn_result(&pasted)
+            Ok(LoginFlow::parse_webauthn_result(&pasted)?)
         }
         _ => input.secret("Two-factor code: "),
     }
 }
 
-/// Runs the grant with the 2FA and new-device retries.
-async fn login_with_second_factor(
-    api: &ApiClient,
-    env: &Environment,
-    input: &Input,
-    grant: &Grant<'_>,
-    device: &DeviceIdentity,
-) -> Result<TokenResponse, Fail> {
-    let mut two_factor: Option<(TwoFactorProvider, Zeroizing<String>)> = None;
-    let mut otp: Option<Zeroizing<String>> = None;
+/// Answers the steps of the core login flow from the terminal until it is done.
+async fn drive(flow: &mut LoginFlow, input: &Input, first: LoginStep) -> Result<(), Fail> {
+    let mut step = first;
     let mut email_prompts = 0;
-    for _ in 0..MAX_SECOND_FACTOR_ROUNDS {
-        let second = build_second(&two_factor, &otp);
-        match attempt(api, grant, device, second.as_ref()).await {
-            Ok(t) => return Ok(t),
-            Err(Error::TwoFactorRequired(challenge)) => {
-                let provider = pick_provider(input, &challenge.providers)?;
-                let token = second_factor_token(
-                    api,
-                    env,
-                    input,
-                    grant,
-                    device,
-                    provider,
-                    &challenge,
-                    email_prompts,
-                )
-                .await?;
+    loop {
+        step = match step {
+            LoginStep::Done => return Ok(()),
+            LoginStep::NeedsTwoFactor { ref providers, .. } => {
+                let provider = pick_provider(input, providers)?;
+                let token =
+                    second_factor_token(flow, input, provider, &step, email_prompts).await?;
                 if provider == TwoFactorProvider::Email {
                     email_prompts += 1;
                 }
-                two_factor = Some((provider, token));
+                flow.submit_two_factor(provider, token).await?
             }
-            Err(Error::NewDeviceVerificationRequired) => {
-                otp = Some(input.secret("New device verification code (from email): ")?);
+            LoginStep::NeedsNewDeviceCode => {
+                let code = input.secret("New device verification code (from email): ")?;
+                flow.submit_new_device_code(code).await?
             }
-            Err(e) => return Err(e.into()),
-        }
+            LoginStep::NeedsMasterPassword => {
+                let password = input.secret("Master password (to decrypt): ")?;
+                flow.submit_master_password(password).await?
+            }
+        };
     }
-    Err(fail("error: too many second-factor rounds"))
 }
 
 fn describe_kdf(kdf: &Kdf) -> String {
@@ -927,6 +674,33 @@ async fn search_saved(
     Ok(())
 }
 
+/// Prints the result lines and, with `--save`, writes the account into the store.
+async fn report_and_save(
+    api: &ApiClient,
+    region: &Region,
+    device: &DeviceIdentity,
+    root: Option<PathBuf>,
+    done: LoginDone,
+) -> Result<(), Fail> {
+    finish(api, &done.token, &done.master_key, &done.kdf).await?;
+    match root {
+        Some(root) => {
+            save_account(
+                root,
+                api,
+                region,
+                device,
+                &done.email,
+                done.kdf,
+                &done.master_key,
+                done.token,
+            )
+            .await
+        }
+        None => Ok(()),
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), Fail> {
     let input = Input::new();
     if let Command::Search { query, url } = cli.command {
@@ -937,102 +711,48 @@ async fn run(cli: Cli) -> Result<(), Fail> {
         .clone()
         .ok_or_else(|| fail("error: --server is required for login commands"))?;
     let env = Environment::from_region(&region)?;
-    let api = ApiClient::new(env.clone());
+    let api = ApiClient::new(env);
     let device = load_device_at(device_file_path().as_deref(), client_id_of(cli.client));
+    let mut flow = LoginFlow::new(region.clone(), device.clone())?;
     let save_root = |save: bool| -> Result<Option<PathBuf>, Fail> {
         save.then(|| store_root(cli.store.as_deref())).transpose()
     };
 
-    match cli.command {
+    let root = match cli.command {
         Command::Search { .. } => unreachable!("handled above"),
         Command::LoginPassword { email, save } => {
             let root = save_root(save)?;
             let password = input.secret("Master password: ")?;
-            let kdf = api.prelogin(&email).await?;
-            let mk = derive_master_key_async(password.clone(), email.clone(), kdf.clone()).await?;
-            let hash = mk.password_hash(&password);
-            let grant = Grant::Password {
-                email: &email,
-                hash: &hash,
-            };
-            let token = login_with_second_factor(&api, &env, &input, &grant, &device).await?;
-            let kdf = token.kdf.clone().unwrap_or(kdf);
-            finish(&api, &token, &mk, &kdf).await?;
-            match root {
-                Some(root) => {
-                    save_account(root, &api, &region, &device, &email, kdf, &mk, token).await
-                }
-                None => Ok(()),
-            }
+            let step = flow.start_password(&email, password).await?;
+            drive(&mut flow, &input, step).await?;
+            root
         }
         Command::LoginApikey { save } => {
             let root = save_root(save)?;
             let client_id = input.line("API key client_id (user.<uuid>): ")?;
             let secret = input.secret("API key client_secret: ")?;
-            let password = input.secret("Master password (to decrypt): ")?;
-            let token = api.login_api_key(&client_id, &secret, &device).await?;
-            let sync = api.sync(&token.access_token).await?;
-            let email = sync.profile.email.clone();
-            let kdf = api.prelogin(&email).await?;
-            let mk = derive_master_key_async(password, email.clone(), kdf.clone()).await?;
-            finish(&api, &token, &mk, &kdf).await?;
-            match root {
-                Some(root) => {
-                    save_account(root, &api, &region, &device, &email, kdf, &mk, token).await
-                }
-                None => Ok(()),
-            }
+            let step = flow.start_api_key(&client_id, secret).await?;
+            drive(&mut flow, &input, step).await?;
+            root
         }
         Command::LoginSso { org, email, save } => {
             let root = save_root(save)?;
-            let pkce = Pkce::new();
-            let state = new_state();
-            let listener = SsoListener::bind(SSO_PORTS).await?;
-            let url = sso_url(
-                &env,
-                device.client_id,
-                listener.port(),
-                &state,
-                &pkce.challenge,
-                email.as_deref().unwrap_or(""),
-                &org,
-            );
+            let url = flow.start_sso(&org, email.as_deref()).await?;
             eprintln!(
                 "sso: opening the web vault; waiting on http://localhost:{}",
-                listener.port()
+                flow.sso_port().unwrap_or_default()
             );
             open_in_browser(&url)?;
-            let (port, code) = listener.wait(state, SSO_TIMEOUT).await?;
-            let code = Zeroizing::new(code);
-            eprintln!("sso: callback received");
-            let grant = Grant::Sso {
-                code: &code,
-                verifier: &pkce.verifier,
-                port,
-            };
-            let token = login_with_second_factor(&api, &env, &input, &grant, &device).await?;
-            let sync = api.sync(&token.access_token).await?;
-            // TDE / Key Connector accounts have no master-password key: say so before
-            // asking for a password that does not exist.
-            if token.key.is_none() {
-                sync.profile.protected_user_key()?;
+            let step = flow.wait_sso().await;
+            if flow.sso_callback_received() {
+                eprintln!("sso: callback received");
             }
-            let email = sync.profile.email.clone();
-            let kdf = match token.kdf.clone() {
-                Some(kdf) => kdf,
-                None => api.prelogin(&email).await?,
-            };
-            let password = input.secret("Master password (to decrypt): ")?;
-            let mk = derive_master_key_async(password, email.clone(), kdf.clone()).await?;
-            finish(&api, &token, &mk, &kdf).await?;
-            match root {
-                Some(root) => {
-                    save_account(root, &api, &region, &device, &email, kdf, &mk, token).await
-                }
-                None => Ok(()),
-            }
+            let step = step?;
+            drive(&mut flow, &input, step).await?;
+            root
         }
-    }
+    };
+    report_and_save(&api, &region, &device, root, flow.into_done()?).await
 }
 
 #[tokio::main]
@@ -1193,42 +913,23 @@ mod tests {
     }
 
     #[test]
-    fn supported_providers_filters_and_orders() {
-        use TwoFactorProvider::*;
-        assert_eq!(
-            supported_providers(&[Authenticator, Email]).unwrap(),
-            vec![Authenticator, Email]
-        );
-        assert_eq!(
-            supported_providers(&[YubiKey, Duo, WebAuthn, OrganizationDuo]).unwrap(),
-            vec![Duo, WebAuthn, OrganizationDuo]
-        );
-        assert_eq!(
-            msg(supported_providers(&[YubiKey, Other(5)])),
-            "error: unsupported two-factor provider(s): YubiKey, Other(5)"
-        );
-    }
-
-    #[test]
     fn pick_provider_cases() {
         use TwoFactorProvider::*;
         // One supported provider: no question asked.
         let input = Input::scripted(&[]);
         assert_eq!(
-            pick_provider(&input, &[YubiKey, Authenticator]).unwrap(),
+            pick_provider(&input, &[Authenticator]).unwrap(),
             Authenticator
         );
-        // Unsupported only.
-        assert!(msg(pick_provider(&input, &[YubiKey])).starts_with("error: unsupported"));
-        // Mixed: the menu lists only the supported ones.
+        // Several: a menu.
         let input = Input::scripted(&["2"]);
         assert_eq!(
-            pick_provider(&input, &[Authenticator, YubiKey, Email]).unwrap(),
+            pick_provider(&input, &[Authenticator, Email]).unwrap(),
             Email
         );
         let input = Input::scripted(&["3"]);
         assert_eq!(
-            msg(pick_provider(&input, &[Authenticator, YubiKey, Email])),
+            msg(pick_provider(&input, &[Authenticator, Email])),
             "error: invalid choice"
         );
         let input = Input::scripted(&[]);
@@ -1286,157 +987,20 @@ mod tests {
     }
 
     #[test]
-    fn second_factor_keeps_both_parts() {
-        use TwoFactorProvider::*;
-        let tf = Some((Authenticator, Zeroizing::new("111".to_string())));
-        let otp = Some(Zeroizing::new("222".to_string()));
-        assert!(build_second(&None, &None).is_none());
-        assert!(matches!(
-            build_second(&tf, &None),
-            Some(SecondFactor::TwoFactor { token, .. }) if *token == "111"
-        ));
-        assert!(matches!(
-            build_second(&None, &otp),
-            Some(SecondFactor::NewDeviceOtp(o)) if *o == "222"
-        ));
-        assert!(matches!(
-            build_second(&tf, &otp),
-            Some(SecondFactor::Combined { token, new_device_otp, provider: Authenticator, .. })
-                if *token == "111" && *new_device_otp == "222"
-        ));
-    }
-
-    #[test]
-    fn duo_auth_url_is_validated() {
-        let raw =
-            |u: &str| serde_json::json!({"2": {"Host": "api-x.duosecurity.com", "AuthUrl": u}});
-        let ok = "https://api-1a2b.duosecurity.com/oauth/v1/authorize?response_type=code&request=x";
-        assert_eq!(
-            duo_auth_url(&raw(ok), TwoFactorProvider::Duo)
-                .unwrap()
-                .as_str(),
-            ok
-        );
-        for bad in [
-            "http://api-1a2b.duosecurity.com/oauth/v1/authorize",
-            "https://evil.example/oauth/v1/authorize",
-            "https://api-1a2b.duosecurity.com.evil.example/oauth/v1/authorize",
-            "https://api-1a2b.duosecurity.com/other",
-            "https://u:p@api-1a2b.duosecurity.com/oauth/v1/authorize",
-            "https://api-1a2b.duosecurity.com:8443/oauth/v1/authorize",
-        ] {
-            assert!(
-                duo_auth_url(&raw(bad), TwoFactorProvider::Duo).is_err(),
-                "{bad}"
-            );
-        }
-        // OrganizationDuo reads its own entry.
-        assert!(duo_auth_url(&raw(ok), TwoFactorProvider::OrganizationDuo).is_err());
-        let org = serde_json::json!({"6": {"AuthUrl": ok}});
-        assert!(duo_auth_url(&org, TwoFactorProvider::OrganizationDuo).is_ok());
-    }
-
-    #[test]
-    fn duo_result_from_pasted_address() {
-        let t = parse_duo_result(
-            "https://vault.bitwarden.com/duo-redirect-connector.html?client=web&code=C0de%2B&state=St.1",
-        )
-        .unwrap();
-        assert_eq!(t.as_str(), "C0de+|St.1");
-        assert_eq!(
-            parse_duo_result("  https://x/y?state=s&code=c \n")
-                .unwrap()
-                .as_str(),
-            "c|s"
-        );
-        assert_eq!(
-            msg(parse_duo_result("https://x/y?code=c")),
-            "error: invalid Duo result"
-        );
-        assert_eq!(
-            msg(parse_duo_result("not a url")),
-            "error: invalid Duo result"
-        );
-    }
-
-    #[test]
-    fn webauthn_connector_url_carries_challenge() {
-        use base64::Engine;
-        let env = Environment::from_region(&Region::Us).unwrap();
-        let provider = serde_json::json!({"challenge": "Y2g", "allowCredentials": [], "rpId": "bitwarden.com"});
-        let raw = serde_json::json!({"7": provider});
-        let url = webauthn_connector_url(&env, &raw).unwrap();
-        assert_eq!(
-            url.origin().ascii_serialization(),
-            "https://vault.bitwarden.com"
-        );
-        assert_eq!(url.path(), "/webauthn-connector.html");
-        let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
-        assert_eq!(q.get("deeplinkScheme").map(String::as_str), Some("https"));
-        assert!(!q.contains_key("parent") && !q.contains_key("v"));
-        // `+` must be percent-encoded: the connector turns a literal `+` into a space.
-        assert!(!url.query().unwrap().contains('+'));
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(q["data"].as_bytes())
-            .unwrap();
-        let obj: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
-        let inner: serde_json::Value = serde_json::from_str(obj["data"].as_str().unwrap()).unwrap();
-        assert_eq!(inner, provider);
-        for key in ["headerText", "btnText", "btnReturnText"] {
-            assert!(obj[key]
-                .as_str()
-                .is_some_and(|s| !s.is_empty() && !s.contains('%')));
-        }
-        assert!(obj.get("mobile").is_none() && obj.get("callbackUri").is_none());
-        assert!(webauthn_connector_url(&env, &serde_json::json!({"0": null})).is_err());
-    }
-
-    #[test]
     fn webauthn_on_self_hosted_needs_typed_yes() {
-        let cloud = Environment::from_region(&Region::Us).unwrap();
-        let eu = Environment::from_region(&Region::Eu).unwrap();
-        let own = Environment::from_region(&Region::SelfHosted(
-            "https://vw.example.test".parse().unwrap(),
-        ))
-        .unwrap();
-        assert!(!is_self_hosted(&cloud) && !is_self_hosted(&eu) && is_self_hosted(&own));
         // Cloud: no question.
-        assert!(webauthn_consent(&Input::scripted(&[]), &cloud).is_ok());
+        assert!(webauthn_consent(&Input::scripted(&[]), false).is_ok());
         // Self-hosted: only an exact `yes` goes on.
-        assert!(webauthn_consent(&Input::scripted(&["yes"]), &own).is_ok());
+        assert!(webauthn_consent(&Input::scripted(&["yes"]), true).is_ok());
         for answer in [&["no"][..], &["y"], &["YES please"], &[]] {
             assert_eq!(
-                msg(webauthn_consent(&Input::scripted(answer), &own)),
+                msg(webauthn_consent(&Input::scripted(answer), true)),
                 "error: webauthn declined"
             );
         }
     }
 
-    #[test]
-    fn webauthn_result_from_pasted_address() {
-        let data = r#"{"id":"abc","rawId":"abc","type":"public-key","extensions":{},"response":{"authenticatorData":"a","clientDataJson":"b","signature":"c"}}"#;
-        let mut u: Url = "https://bitwarden.com/webauthn-callback".parse().unwrap();
-        u.query_pairs_mut().append_pair("data", data);
-        assert_eq!(parse_webauthn_result(u.as_str()).unwrap().as_str(), data);
-        assert_eq!(
-            msg(parse_webauthn_result(
-                "https://bitwarden.com/webauthn-callback?error=No%20data."
-            )),
-            "error: WebAuthn connector reported an error"
-        );
-        assert_eq!(
-            msg(parse_webauthn_result(
-                "https://bitwarden.com/webauthn-callback?data=%7B%7D"
-            )),
-            "error: invalid WebAuthn result"
-        );
-        assert_eq!(
-            msg(parse_webauthn_result("nonsense")),
-            "error: invalid WebAuthn result"
-        );
-    }
-
-    // ---- second-factor loop against a scripted local server ----
+    // ---- the prompts of the core login flow, against a scripted local server ----
 
     async fn fake_identity(
         responses: Vec<(&'static str, String)>,
@@ -1491,6 +1055,7 @@ mod tests {
             .collect()
     }
 
+    const PRELOGIN: &str = r#"{"kdf":0,"kdfIterations":5000}"#;
     const TWO_FACTOR: &str = r#"{"error":"invalid_grant","error_description":"Two factor required.","TwoFactorProviders2":{"0":null}}"#;
     const NEW_DEVICE: &str =
         r#"{"error":"invalid_grant","error_description":"New device verification required."}"#;
@@ -1500,27 +1065,41 @@ mod tests {
     const EMAIL_OR_TOTP: &str =
         r#"{"error":"invalid_grant","TwoFactorProviders2":{"0":null,"1":{"Email":"a***@b.c"}}}"#;
 
-    fn password_grant() -> Grant<'static> {
-        Grant::Password {
-            email: "a@b.c",
-            hash: "h",
-        }
+    /// Runs a password login through the probe prompts. `responses` follow the prelogin.
+    async fn password_login(
+        responses: Vec<(&'static str, String)>,
+        answers: &[&str],
+    ) -> (Result<(), Fail>, Vec<String>) {
+        let mut all = vec![("200 OK", PRELOGIN.to_string())];
+        all.extend(responses);
+        let (base, h) = fake_identity(all).await;
+        let device = DeviceIdentity::new_random(ClientId::Cli);
+        let mut flow = LoginFlow::new(Region::SelfHosted(base), device).unwrap();
+        let input = Input::scripted(answers);
+        let r = match flow
+            .start_password("a@b.c", Zeroizing::new("pw".into()))
+            .await
+        {
+            Ok(step) => drive(&mut flow, &input, step).await,
+            Err(e) => Err(e.into()),
+        };
+        // The prelogin body is dropped: indexes match the login requests.
+        let mut bodies = h.await.unwrap();
+        bodies.remove(0);
+        (r, bodies)
     }
 
     #[tokio::test]
     async fn email_only_challenge_does_not_request_a_second_code() {
-        let (base, h) = fake_identity(vec![
-            ("400 Bad Request", EMAIL_ONLY.into()),
-            ("200 OK", TOKEN.into()),
-        ])
+        let (r, bodies) = password_login(
+            vec![
+                ("400 Bad Request", EMAIL_ONLY.into()),
+                ("200 OK", TOKEN.into()),
+            ],
+            &["123456"],
+        )
         .await;
-        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
-        let api = ApiClient::new(env.clone());
-        let device = DeviceIdentity::new_random(ClientId::Cli);
-        let input = Input::scripted(&["123456"]);
-        let r = login_with_second_factor(&api, &env, &input, &password_grant(), &device).await;
         assert!(r.is_ok(), "{}", msg(r));
-        let bodies = h.await.unwrap();
         assert_eq!(bodies.len(), 2);
         let last = form(&bodies[1]);
         assert_eq!(
@@ -1532,20 +1111,17 @@ mod tests {
 
     #[tokio::test]
     async fn email_resend_is_offered_on_a_later_round() {
-        let (base, h) = fake_identity(vec![
-            ("400 Bad Request", EMAIL_ONLY.into()),
-            ("400 Bad Request", EMAIL_ONLY.into()),
-            ("200 OK", String::new()),
-            ("200 OK", TOKEN.into()),
-        ])
+        let (r, bodies) = password_login(
+            vec![
+                ("400 Bad Request", EMAIL_ONLY.into()),
+                ("400 Bad Request", EMAIL_ONLY.into()),
+                ("200 OK", String::new()),
+                ("200 OK", TOKEN.into()),
+            ],
+            &["111111", "yes", "222222"],
+        )
         .await;
-        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
-        let api = ApiClient::new(env.clone());
-        let device = DeviceIdentity::new_random(ClientId::Cli);
-        let input = Input::scripted(&["111111", "yes", "222222"]);
-        let r = login_with_second_factor(&api, &env, &input, &password_grant(), &device).await;
         assert!(r.is_ok(), "{}", msg(r));
-        let bodies = h.await.unwrap();
         assert!(
             bodies[2].contains("masterPasswordHash"),
             "resend request expected"
@@ -1558,19 +1134,16 @@ mod tests {
 
     #[tokio::test]
     async fn email_picked_among_several_requests_the_code() {
-        let (base, h) = fake_identity(vec![
-            ("400 Bad Request", EMAIL_OR_TOTP.into()),
-            ("200 OK", String::new()),
-            ("200 OK", TOKEN.into()),
-        ])
+        let (r, bodies) = password_login(
+            vec![
+                ("400 Bad Request", EMAIL_OR_TOTP.into()),
+                ("200 OK", String::new()),
+                ("200 OK", TOKEN.into()),
+            ],
+            &["2", "123456"],
+        )
         .await;
-        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
-        let api = ApiClient::new(env.clone());
-        let device = DeviceIdentity::new_random(ClientId::Cli);
-        let input = Input::scripted(&["2", "123456"]);
-        let r = login_with_second_factor(&api, &env, &input, &password_grant(), &device).await;
         assert!(r.is_ok(), "{}", msg(r));
-        let bodies = h.await.unwrap();
         assert!(
             bodies[1].contains("masterPasswordHash"),
             "send request expected"
@@ -1583,24 +1156,16 @@ mod tests {
 
     #[tokio::test]
     async fn two_factor_token_is_kept_for_new_device_round() {
-        let (base, h) = fake_identity(vec![
-            ("400 Bad Request", TWO_FACTOR.into()),
-            ("400 Bad Request", NEW_DEVICE.into()),
-            ("200 OK", TOKEN.into()),
-        ])
+        let (r, bodies) = password_login(
+            vec![
+                ("400 Bad Request", TWO_FACTOR.into()),
+                ("400 Bad Request", NEW_DEVICE.into()),
+                ("200 OK", TOKEN.into()),
+            ],
+            &["123456", "999888"],
+        )
         .await;
-        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
-        let api = ApiClient::new(env.clone());
-        let device = DeviceIdentity::new_random(ClientId::Cli);
-        let input = Input::scripted(&["123456", "999888"]);
-        let grant = Grant::Password {
-            email: "a@b.c",
-            hash: "h",
-        };
-        login_with_second_factor(&api, &env, &input, &grant, &device)
-            .await
-            .unwrap_or_else(|_| panic!("login failed"));
-        let bodies = h.await.unwrap();
+        assert!(r.is_ok(), "{}", msg(r));
         let last = form(&bodies[2]);
         assert_eq!(
             last.get("twoFactorToken").map(String::as_str),
@@ -1611,54 +1176,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_device_otp_is_kept_for_two_factor_round() {
-        let (base, h) = fake_identity(vec![
-            ("400 Bad Request", NEW_DEVICE.into()),
-            ("400 Bad Request", TWO_FACTOR.into()),
-            ("200 OK", TOKEN.into()),
-        ])
-        .await;
-        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
-        let api = ApiClient::new(env.clone());
-        let device = DeviceIdentity::new_random(ClientId::Cli);
-        let input = Input::scripted(&["999888", "123456"]);
-        let grant = Grant::Sso {
-            code: "c",
-            verifier: "v",
-            port: 8065,
-        };
-        login_with_second_factor(&api, &env, &input, &grant, &device)
-            .await
-            .unwrap_or_else(|_| panic!("login failed"));
-        let bodies = h.await.unwrap();
-        let last = form(&bodies[2]);
-        assert_eq!(
-            last.get("grant_type").map(String::as_str),
-            Some("authorization_code")
-        );
-        assert_eq!(
-            last.get("twoFactorToken").map(String::as_str),
-            Some("123456")
-        );
-        assert_eq!(last.get("newDeviceOtp").map(String::as_str), Some("999888"));
-    }
-
-    #[tokio::test]
     async fn rounds_are_limited() {
-        let responses = (0..MAX_SECOND_FACTOR_ROUNDS)
+        let rounds = quickvault_core::account::login::MAX_SECOND_FACTOR_ROUNDS;
+        let responses = (0..rounds)
             .map(|_| ("400 Bad Request", NEW_DEVICE.to_string()))
             .collect();
-        let (base, _h) = fake_identity(responses).await;
-        let env = Environment::from_region(&Region::SelfHosted(base)).unwrap();
-        let api = ApiClient::new(env.clone());
-        let device = DeviceIdentity::new_random(ClientId::Cli);
-        let answers = vec!["1"; MAX_SECOND_FACTOR_ROUNDS];
-        let input = Input::scripted(&answers);
-        let grant = Grant::Password {
-            email: "a@b.c",
-            hash: "h",
-        };
-        let r = login_with_second_factor(&api, &env, &input, &grant, &device).await;
-        assert_eq!(msg(r), "error: too many second-factor rounds");
+        let answers = vec!["1"; rounds];
+        let (r, bodies) = password_login(responses, &answers).await;
+        assert_eq!(msg(r), "error: Protocol(too many second-factor rounds)");
+        assert_eq!(bodies.len(), rounds);
     }
 }

@@ -3,7 +3,9 @@
 
 mod common;
 
-use quickvault_core::account::{Account, AccountManager, SyncOutcome, SystemClock};
+use quickvault_core::account::{
+    Account, AccountManager, LoginFlow, LoginStep, SyncOutcome, SystemClock,
+};
 use quickvault_core::api::{ApiClient, Environment, Region};
 use quickvault_core::crypto::{derive_master_key, derive_master_key_async, Kdf};
 use quickvault_core::device::{ClientId, DeviceIdentity};
@@ -247,43 +249,21 @@ async fn password_change_on_server_updates_header() {
     assert!(m.accounts()[0].unlocked);
     assert_eq!(names(&m), ["First item"]);
     assert_eq!(stored_header(&root).protected_user_key, old_key);
-    drop(m);
 
-    // A new login with the new password, on the same device, resumes the session. The
-    // manager has no resume API yet (Plan 3 Task 3): an `Account` of the stored header
-    // does it, then a fresh manager takes over.
+    // A new login with the new password, on the account's own device, resumes the
+    // session through the manager (the flow ran the KDF already).
     let header = stored_header(&root);
-    let store = AccountStore::open(root.clone()).unwrap();
     let device = DeviceIdentity::with_id(header.device_id, header.client_id);
-    let kdf = api.prelogin(&header.email).await.unwrap();
-    let mk = derive_master_key(new_password, &header.email, &kdf).unwrap();
-    let token = api
-        .login_password(
-            &header.email,
-            &mk.password_hash(new_password),
-            &device,
-            None,
-        )
+    let mut flow = LoginFlow::new(Region::SelfHosted(base.clone()), device).unwrap();
+    let step = flow
+        .start_password(&header.email, Zeroizing::new(new_password.into()))
         .await
         .unwrap();
-    let mut a = Account::locked(header.clone());
-    a.unlock_with_password(&store, Zeroizing::new(user.password.clone()))
-        .await
+    assert_eq!(step, LoginStep::Done);
+    m.resume_session_with(id, flow.into_done().unwrap())
         .unwrap();
-    a.resume_session(
-        &store,
-        &header.email,
-        Zeroizing::new(new_password.into()),
-        kdf,
-        token,
-    )
-    .await
-    .unwrap();
-    drop(a);
 
     // The sync runs and the header carries the new key.
-    let mut m = manager(&root);
-    unlock(&mut m, id, new_password).await.unwrap();
     let out = sync(&mut m, id, &api).await.unwrap();
     assert!(out.changed);
     assert_ne!(stored_header(&root).protected_user_key, old_key);

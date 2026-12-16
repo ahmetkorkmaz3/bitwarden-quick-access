@@ -12,7 +12,7 @@ use crate::api::environment::Region;
 use crate::api::identity::TokenResponse;
 use crate::api::sync::SyncResponse;
 use crate::api::ApiClient;
-use crate::crypto::{derive_master_key_async, Kdf, MasterKey, SymmetricKey};
+use crate::crypto::{derive_master_key_async, EncString, Kdf, MasterKey, SymmetricKey};
 use crate::device::DeviceIdentity;
 use crate::session::KeyChain;
 use crate::store::{AccountHeader, AccountStore, SealedState};
@@ -410,13 +410,35 @@ impl Account {
         kdf: Kdf,
         token: TokenResponse,
     ) -> Result<()> {
+        self.check_resume_token(&token)?;
+        let master_key =
+            derive_master_key_async(password, normalize_email(email), kdf.clone()).await?;
+        self.resume_session_with_master_key(store, email, kdf, &master_key, token)
+    }
+
+    /// The checks of `resume_session` that come before the KDF: unlocked, the token's
+    /// user, and a master-password key in the token. Returns that key.
+    fn check_resume_token(&self, token: &TokenResponse) -> Result<EncString> {
         self.state()?;
         if token_user_id(&token.access_token)? != self.header.user_id {
             return Err(Error::InvalidCredentials);
         }
+        token.key.clone().ok_or(Error::NoMasterPasswordKey)
+    }
+
+    /// [`Account::resume_session`] with the master key of the new login (derived by the
+    /// login flow from `email` and `kdf`): the KDF does not run again. Same checks, same
+    /// errors, same writes.
+    pub(crate) fn resume_session_with_master_key(
+        &mut self,
+        store: &AccountStore,
+        email: &str,
+        kdf: Kdf,
+        master_key: &MasterKey,
+        token: TokenResponse,
+    ) -> Result<()> {
+        let protected = self.check_resume_token(&token)?;
         let email = normalize_email(email);
-        let protected = token.key.clone().ok_or(Error::NoMasterPasswordKey)?;
-        let master_key = derive_master_key_async(password, email.clone(), kdf.clone()).await?;
         let candidate = master_key
             .decrypt_user_key(&protected)
             .map_err(|e| match e {

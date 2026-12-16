@@ -2,6 +2,7 @@
 
 #[allow(clippy::module_inception)]
 mod account;
+pub mod login;
 pub mod manager;
 pub mod policy;
 mod sync_job;
@@ -9,6 +10,7 @@ mod sync_job;
 mod test_support;
 
 pub use account::{Account, ItemCounts, SyncOutcome};
+pub use login::{LoginDone, LoginFlow, LoginStep};
 pub use manager::{AccountInfo, AccountManager, UnlockParams};
 pub use policy::{max_vault_timeout, timeout_action, TimeoutAction};
 pub use sync_job::{SyncDone, SyncJob};
