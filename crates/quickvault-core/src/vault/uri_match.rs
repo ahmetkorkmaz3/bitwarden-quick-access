@@ -45,6 +45,11 @@ pub fn uri_matches(
     };
     let item = Url::parse(raw).ok();
 
+    // A page URL with userinfo (`https://github.com@evil.com/`) is never trusted.
+    if has_userinfo(page) {
+        return false;
+    }
+
     match match_type {
         UriMatchType::Domain => {
             let Some(item) = item.as_ref() else {
@@ -61,26 +66,40 @@ pub fn uri_matches(
                 _ => false,
             }
         }
-        UriMatchType::Host => {
-            let Some(item) = item.as_ref() else {
-                return false;
-            };
-            item.host_str().is_some()
-                && item.host_str() == page.host_str()
-                && item.port_or_known_default() == page.port_or_known_default()
-        }
-        // Official client: case-sensitive string compare. We also accept the
-        // normalized form of the item URI (lowercase host, "/" path).
-        UriMatchType::StartsWith => {
-            let p = page.as_str();
-            p.starts_with(raw) || item.as_ref().is_some_and(|i| p.starts_with(i.as_str()))
-        }
+        UriMatchType::Host => item.as_ref().is_some_and(|i| same_origin_host(i, page)),
+        // Security over parity with the official client: a raw string prefix is not
+        // enough (`https://github.com` is a prefix of `https://github.com.evil.com/`).
+        // Scheme, host and effective port must be equal too, and the normalized page
+        // URL must start with the normalized item URL.
+        UriMatchType::StartsWith => item.as_ref().is_some_and(|i| {
+            i.scheme() == page.scheme()
+                && same_origin_host(i, page)
+                && page.as_str().starts_with(i.as_str())
+        }),
         UriMatchType::Exact => {
             let p = page.as_str();
             p == raw || item.as_ref().is_some_and(|i| p == i.as_str())
         }
         UriMatchType::RegularExpression | UriMatchType::Never => false,
     }
+}
+
+fn has_userinfo(u: &Url) -> bool {
+    !u.username().is_empty() || u.password().is_some()
+}
+
+fn norm_host(u: &Url) -> Option<&str> {
+    u.host_str()
+        .map(|h| h.trim_end_matches('.'))
+        .filter(|h| !h.is_empty())
+}
+
+/// Host (trailing dot stripped; the url crate already lowercases and punycodes)
+/// and effective port are equal.
+fn same_origin_host(a: &Url, b: &Url) -> bool {
+    norm_host(a).is_some()
+        && norm_host(a) == norm_host(b)
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 fn is_web(u: &Url) -> bool {
@@ -118,7 +137,10 @@ fn regex_matches(pattern: &str, text: &str) -> bool {
         let mut c = c.borrow_mut();
         if !c.contains_key(pattern) {
             if c.len() >= REGEX_CACHE_MAX {
-                c.clear();
+                // Evict one entry, keep the rest warm.
+                if let Some(k) = c.keys().next().cloned() {
+                    c.remove(&k);
+                }
             }
             let re = RegexBuilder::new(pattern)
                 .case_insensitive(true)
@@ -246,6 +268,74 @@ mod tests {
     #[test]
     fn huge_regex_does_not_panic() {
         assert!(!m("(a{1000}){1000}", RegularExpression, "https://x.com"));
+    }
+
+    #[test]
+    fn startswith_is_not_fooled_by_string_prefix() {
+        for page in [
+            "https://github.com.evil.com/",
+            "https://github.com@evil.com/",
+        ] {
+            assert!(!m("https://github.com", StartsWith, page), "{page}");
+        }
+        assert!(m(
+            "https://github.com",
+            StartsWith,
+            "https://github.com/login"
+        ));
+        assert!(m(
+            "https://GitHub.com/a",
+            StartsWith,
+            "https://github.com/a/b"
+        ));
+        assert!(!m("https://github.com", StartsWith, "http://github.com/"));
+        assert!(!m(
+            "https://github.com",
+            StartsWith,
+            "https://github.com:8443/"
+        ));
+    }
+
+    #[test]
+    fn userinfo_page_never_matches() {
+        let p = "https://user:pw@github.com/";
+        for t in [Domain, Host, StartsWith, Exact] {
+            assert!(!m("https://github.com/", t, p), "{t:?}");
+        }
+        assert!(!m(
+            "https://github.com",
+            Domain,
+            "https://github.com@evil.com/"
+        ));
+    }
+
+    #[test]
+    fn host_edge_cases() {
+        assert!(m("https://a.com.", Host, "https://a.com/"));
+        assert!(m("https://a.com", Host, "https://a.com./"));
+        assert!(m("https://a.com", Host, "https://A.COM/"));
+        assert!(!m("https://co.uk", Domain, "https://x.co.uk"));
+        assert!(m("https://bücher.de", Domain, "https://xn--bcher-kva.de/"));
+        assert!(m(
+            "https://xn--bcher-kva.de",
+            Domain,
+            "https://www.bücher.de/"
+        ));
+        assert!(m("https://example.com", Domain, "https://WWW.Example.COM/"));
+    }
+
+    #[test]
+    fn regex_case_insensitive_and_cache_eviction() {
+        assert!(m("^HTTPS://X\\.COM/", RegularExpression, "https://x.com/"));
+        for i in 0..(REGEX_CACHE_MAX + 20) {
+            assert!(m(
+                &format!("x{i}\\.com"),
+                RegularExpression,
+                &format!("https://x{i}.com/")
+            ));
+        }
+        REGEX_CACHE.with(|c| assert!(c.borrow().len() <= REGEX_CACHE_MAX));
+        assert!(m("x0\\.com", RegularExpression, "https://x0.com/"));
     }
 
     #[test]
