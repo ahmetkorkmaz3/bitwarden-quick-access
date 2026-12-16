@@ -827,7 +827,7 @@ async fn save_account(
     let account =
         Account::create_from_login(&store, api, region.clone(), device, email, kdf, mk, token)
             .await?;
-    manager.add(account).await?;
+    manager.add(account)?;
     println!("saved: ok");
     Ok(())
 }
@@ -850,7 +850,6 @@ async fn search_saved(
     query: &str,
     url: Option<Url>,
 ) -> Result<(), Fail> {
-    let store = AccountStore::open(root.clone())?;
     let mut manager = AccountManager::load(AccountStore::open(root)?, Box::new(SystemClock))?;
     let infos = manager.accounts();
     if infos.is_empty() {
@@ -869,13 +868,13 @@ async fn search_saved(
     let mut items = 0;
     let mut counts = Vec::new();
     for (info, password) in infos.iter().zip(passwords) {
-        manager
-            .account_mut(info.id)?
-            .unlock_with_password(&store, password)
-            .await?;
-        manager.refresh_index(info.id)?;
-        items += manager.account_mut(info.id)?.summaries()?.len();
-        counts.push(manager.account_mut(info.id)?.item_counts()?);
+        // The KDF runs without a borrow of the manager, as the app does it.
+        let params = manager.unlock_params(info.id)?;
+        let mk = derive_master_key_async(password, params.email, params.kdf).await?;
+        manager.unlock_with_master_key(info.id, &mk)?;
+        let c = manager.item_counts(info.id)?;
+        items += c.usable;
+        counts.push(c);
     }
     let unlock_ms = started.elapsed().as_millis();
 
@@ -897,21 +896,19 @@ async fn search_saved(
     // Names, subtitles and the first URI host are printed on purpose: seeing the hits is
     // the point of this command. Nothing secret is ever part of a summary.
     for hit in &hits {
-        let account = manager.account_mut(hit.id.account)?;
-        if let Some(item) = account.summaries()?.iter().find(|s| s.id == hit.id) {
-            let host = item
-                .uris
-                .first()
-                .and_then(|u| Url::parse(&u.uri).ok())
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_default();
-            println!(
-                "{}  |  {}  |  {}",
-                item.name,
-                item.subtitle.as_deref().unwrap_or(""),
-                host
-            );
-        }
+        let item = manager.item(hit.id)?;
+        let host = item
+            .uris
+            .first()
+            .and_then(|u| Url::parse(&u.uri).ok())
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        println!(
+            "{}  |  {}  |  {}",
+            item.name,
+            item.subtitle.as_deref().unwrap_or(""),
+            host
+        );
     }
     println!("unlock ms: {unlock_ms}");
     println!("index items: {items}");

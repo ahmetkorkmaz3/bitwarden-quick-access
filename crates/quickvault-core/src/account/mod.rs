@@ -4,10 +4,14 @@
 mod account;
 pub mod manager;
 pub mod policy;
+mod sync_job;
+#[cfg(test)]
+mod test_support;
 
 pub use account::{Account, ItemCounts, SyncOutcome};
-pub use manager::{AccountInfo, AccountManager};
+pub use manager::{AccountInfo, AccountManager, UnlockParams};
 pub use policy::max_vault_timeout;
+pub use sync_job::{SyncDone, SyncJob};
 
 /// Source of the current time. Injected so tests can move time (grant expiry, and the
 /// lock timer of the account manager).

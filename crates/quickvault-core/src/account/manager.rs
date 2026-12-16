@@ -6,10 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-use super::{Account, Clock};
+use super::sync_job::{SyncDone, SyncJob};
+use super::{Account, Clock, ItemCounts, SyncOutcome};
 use crate::api::environment::Region;
+use crate::crypto::{Kdf, MasterKey, SymmetricKey};
 use crate::store::AccountStore;
+use crate::vault::decrypt::{FieldRef, ItemId, ItemSummary, RepromptGrant, RevealPurpose};
 use crate::vault::search::{Context, SearchHit, SearchIndex, UsageStats};
 use crate::{Error, Result};
 
@@ -36,10 +40,30 @@ impl fmt::Debug for AccountInfo {
     }
 }
 
-/// Owns the accounts, the merged search index and the idle timers.
+/// The KDF input of one account: no secret. The caller derives the master key with it
+/// (`derive_master_key_async`) without the manager's lock, then calls
+/// `unlock_with_master_key`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UnlockParams {
+    pub email: String,
+    pub kdf: Kdf,
+}
+
+impl fmt::Debug for UnlockParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnlockParams")
+            .field("email", &"<hidden>")
+            .field("kdf", &self.kdf)
+            .finish()
+    }
+}
+
+/// Owns the accounts, the merged search index, the idle timers and the reprompt grants.
 ///
-/// Every account starts locked. The caller unlocks one with `account_mut(id)` and then
-/// calls `refresh_index(id)`; after a sync it calls `refresh_index` again.
+/// Every account starts locked. The caller unlocks one with `unlock_with_master_key` or
+/// `unlock_with_user_key`; both put its items into the index. Long work runs without a
+/// borrow of the manager: the KDF (with `unlock_params`) and the network part of a sync
+/// (`sync_begin`, `SyncJob::run`, `sync_apply`).
 pub struct AccountManager {
     store: AccountStore,
     clock: Arc<dyn Clock>,
@@ -49,6 +73,14 @@ pub struct AccountManager {
     timeout_minutes: u32,
     /// Last activity (unix seconds) of each account that is unlocked.
     last_activity: HashMap<Uuid, u64>,
+    /// The reprompt grant of each account, if any. A lock drops it.
+    grants: HashMap<Uuid, RepromptGrant>,
+    /// The usage counters of all unlocked accounts, merged (ranks the search hits).
+    usage: UsageStats,
+    /// The unlock epoch of each account: a new value on every unlock, so a sync job that
+    /// began before a lock and an unlock is not applied.
+    epochs: HashMap<Uuid, u64>,
+    last_epoch: u64,
 }
 
 /// Lets accounts share the one boxed clock of the manager.
@@ -94,6 +126,10 @@ impl AccountManager {
             index: SearchIndex::default(),
             timeout_minutes: DEFAULT_TIMEOUT_MINUTES,
             last_activity: HashMap::new(),
+            grants: HashMap::new(),
+            usage: UsageStats::new(),
+            epochs: HashMap::new(),
+            last_epoch: 0,
         })
     }
 
@@ -116,12 +152,155 @@ impl AccountManager {
             .ok_or(Error::UnknownAccount)
     }
 
+    fn account(&self, id: Uuid) -> Result<&Account> {
+        Ok(&self.accounts[self.position(id)?])
+    }
+
+    /// The account of an item. An item of an account that is not listed is `UnknownItem`.
+    fn account_of(&self, item: ItemId) -> Result<&Account> {
+        self.account(item.account).map_err(|_| Error::UnknownItem)
+    }
+
+    /// Merges the usage counters of the unlocked accounts again.
+    fn refresh_usage(&mut self) {
+        let mut usage = UsageStats::new();
+        for a in &self.accounts {
+            if let Ok(u) = a.usage() {
+                usage.merge(u);
+            }
+        }
+        self.usage = usage;
+    }
+
+    /// After an unlock: a new epoch, a fresh idle timer, the items in the index.
+    fn unlocked(&mut self, id: Uuid) -> Result<()> {
+        self.last_epoch += 1;
+        self.epochs.insert(id, self.last_epoch);
+        self.last_activity.insert(id, self.clock.now_unix());
+        let r = self.refresh_index(id);
+        self.refresh_usage();
+        r
+    }
+
+    /// The KDF input of an account, to derive the master key without the manager's lock.
+    pub fn unlock_params(&self, id: Uuid) -> Result<UnlockParams> {
+        let h = self.account(id)?.header();
+        Ok(UnlockParams {
+            email: h.email.clone(),
+            kdf: h.kdf.clone(),
+        })
+    }
+
+    /// Unlocks with a master key from `unlock_params` and indexes the items. A wrong key
+    /// is `InvalidCredentials` and the account stays as it was.
+    pub fn unlock_with_master_key(&mut self, id: Uuid, key: &MasterKey) -> Result<()> {
+        let pos = self.position(id)?;
+        self.accounts[pos].unlock_with_master_key(&self.store, key)?;
+        self.unlocked(id)
+    }
+
+    /// Unlocks with the user key itself (the Touch ID path), with the same rules.
+    pub fn unlock_with_user_key(&mut self, id: Uuid, key: SymmetricKey) -> Result<()> {
+        let pos = self.position(id)?;
+        self.accounts[pos].unlock_with_user_key(&self.store, key)?;
+        self.unlocked(id)
+    }
+
+    /// The user key bytes, for the Touch ID wrap. `Locked` when locked.
+    pub fn export_user_key(&self, id: Uuid) -> Result<Zeroizing<Vec<u8>>> {
+        self.account(id)?.export_user_key()
+    }
+
+    /// A copy of the summary of one item. `Locked` when its account is locked.
+    pub fn item(&self, id: ItemId) -> Result<ItemSummary> {
+        self.account_of(id)?
+            .summaries()?
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .ok_or(Error::UnknownItem)
+    }
+
+    /// How the stored items of an account split up. `Locked` when locked.
+    pub fn item_counts(&self, id: Uuid) -> Result<ItemCounts> {
+        self.account(id)?.item_counts()
+    }
+
+    /// Decrypts one field of one item. A reprompt item needs a grant from
+    /// `verify_master_key` or `verify_user_key` of its account first.
+    pub fn reveal(
+        &self,
+        id: ItemId,
+        field: FieldRef,
+        purpose: RevealPurpose,
+    ) -> Result<Zeroizing<String>> {
+        self.account_of(id)?
+            .reveal(id, field, purpose, self.grants.get(&id.account))
+    }
+
+    /// The current TOTP code of an item and the seconds it stays valid (manager's clock).
+    pub fn totp(&self, id: ItemId) -> Result<(Zeroizing<String>, u64)> {
+        self.account_of(id)?
+            .totp(id, self.grants.get(&id.account), self.clock.now_unix())
+    }
+
+    /// Checks the master key again (for reprompt items). On success the account holds a
+    /// grant until it expires or the account locks.
+    pub fn verify_master_key(&mut self, account: Uuid, key: &MasterKey) -> Result<()> {
+        let grant = self.account(account)?.verify_master_key(key)?;
+        self.grants.insert(account, grant);
+        Ok(())
+    }
+
+    /// Checks a user key (the Touch ID path), with the same rules as `verify_master_key`.
+    pub fn verify_user_key(&mut self, account: Uuid, key: &SymmetricKey) -> Result<()> {
+        let grant = self.account(account)?.verify_user_key(key)?;
+        self.grants.insert(account, grant);
+        Ok(())
+    }
+
+    /// Counts one use of an item (manager's clock) and writes it to the sealed state.
+    pub fn record_use(&mut self, id: ItemId) -> Result<()> {
+        let pos = self.position(id.account).map_err(|_| Error::UnknownItem)?;
+        let now = self.clock.now_unix();
+        self.accounts[pos].record_use(&self.store, id, now)?;
+        self.usage.record(id, now);
+        Ok(())
+    }
+
+    /// Starts a sync: copies what the network part needs. Run the job without the
+    /// manager's lock, then give the result to `sync_apply`. `Locked` when locked.
+    pub fn sync_begin(&mut self, id: Uuid) -> Result<SyncJob> {
+        let pos = self.position(id)?;
+        let epoch = self.epochs.get(&id).copied().unwrap_or(0);
+        self.accounts[pos].sync_job(&self.store, epoch)
+    }
+
+    /// Applies a finished sync job:
+    /// 1. An account that is not listed (removed) is `UnknownAccount`; nothing is written.
+    /// 2. A rotated refresh token is written in every other case, also when locked.
+    /// 3. A locked account, or one that was locked and unlocked again while the job ran,
+    ///    does not take the vault: `Locked`.
+    /// 4. Otherwise the vault, the header and the summaries are applied and indexed.
+    pub fn sync_apply(&mut self, mut done: SyncDone) -> Result<SyncOutcome> {
+        let id = done.account;
+        let pos = self.position(id)?;
+        self.accounts[pos].apply_sync_tokens(&self.store, &mut done)?;
+        let epoch = self.epochs.get(&id).copied().unwrap_or(0);
+        if !self.accounts[pos].is_unlocked() || epoch != done.epoch {
+            return Err(Error::Locked);
+        }
+        let outcome = self.accounts[pos].apply_sync_vault(&self.store, done)?;
+        self.refresh_index(id)?;
+        Ok(outcome)
+    }
+
     /// Adds a new account (for example the one `Account::create_from_login` returned).
     ///
     /// The same region and user id, or the same account id, as a listed account is
     /// `AccountExists`. Then nothing of the listed account is touched; only the files of the
     /// rejected new account (a different id) are deleted, so no orphan stays on disk.
-    pub async fn add(&mut self, account: Account) -> Result<Uuid> {
+    pub fn add(&mut self, account: Account) -> Result<Uuid> {
         let id = account.id();
         let dup = self.accounts.iter().any(|a| {
             a.id() == id
@@ -142,9 +321,12 @@ impl AccountManager {
             self.last_activity
                 .entry(id)
                 .or_insert(self.clock.now_unix());
+            self.last_epoch += 1;
+            self.epochs.insert(id, self.last_epoch);
         }
         self.accounts.push(account);
         self.accounts.sort_by_key(sort_key);
+        self.refresh_usage();
         Ok(id)
     }
 
@@ -155,12 +337,17 @@ impl AccountManager {
         self.accounts[pos].lock();
         self.index.remove_account(id);
         self.last_activity.remove(&id);
+        self.grants.remove(&id);
+        self.refresh_usage();
         self.store.remove(id)?;
         self.accounts.remove(pos);
+        self.epochs.remove(&id);
         Ok(())
     }
 
-    pub fn account_mut(&mut self, id: Uuid) -> Result<&mut Account> {
+    /// Direct access for tests (for example a lock behind the manager's back).
+    #[cfg(test)]
+    pub(crate) fn account_mut(&mut self, id: Uuid) -> Result<&mut Account> {
         let pos = self.position(id)?;
         if !self.accounts[pos].is_unlocked() {
             // Locked outside the manager: a later unlock must start a fresh idle timer.
@@ -195,21 +382,22 @@ impl AccountManager {
     /// Searches the unlocked accounts. The usage counters of all of them rank the hits; a
     /// counter belongs to one `ItemId`, which names its account, so it only ranks that item.
     pub fn search(&self, query: &str, ctx: Option<&Context>, limit: usize) -> Vec<SearchHit> {
-        let mut usage = UsageStats::new();
-        for a in &self.accounts {
-            if let Ok(u) = a.usage() {
-                usage.merge(u);
-            }
-        }
+        // An account locked behind the manager's back leaves stale items until the next
+        // tick. They must not take places of the limit: then all hits are ranked first.
+        let stale = self
+            .accounts
+            .iter()
+            .any(|a| !a.is_unlocked() && self.last_activity.contains_key(&a.id()));
+        let ranked = if stale { usize::MAX } else { limit };
         let mut hits = self
             .index
-            .search(query, ctx, &usage, self.clock.now_unix(), limit);
-        // An account locked behind the manager's back leaves stale items until the next tick.
+            .search(query, ctx, &self.usage, self.clock.now_unix(), ranked);
         hits.retain(|h| {
             self.accounts
                 .iter()
                 .any(|a| a.id() == h.id.account && a.is_unlocked())
         });
+        hits.truncate(limit);
         hits
     }
 
@@ -227,6 +415,8 @@ impl AccountManager {
         self.accounts[pos].lock();
         self.index.remove_account(id);
         self.last_activity.remove(&id);
+        self.grants.remove(&id);
+        self.refresh_usage();
     }
 
     /// Locks every account (sleep, screen lock, user switch).
@@ -237,6 +427,8 @@ impl AccountManager {
         }
         self.index = SearchIndex::default();
         self.last_activity.clear();
+        self.grants.clear();
+        self.usage = UsageStats::new();
     }
 
     /// The user's lock timeout in minutes (default 15). A policy may shorten it per account.
@@ -277,9 +469,13 @@ impl AccountManager {
                 expired.push(id);
             }
         }
-        for id in stale {
+        for &id in &stale {
             self.index.remove_account(id);
             self.last_activity.remove(&id);
+            self.grants.remove(&id);
+        }
+        if !stale.is_empty() {
+            self.refresh_usage();
         }
         for &id in &expired {
             self.lock(id);
@@ -292,10 +488,13 @@ impl AccountManager {
 mod tests {
     use super::*;
     use crate::account::policy::POLICY_MAXIMUM_VAULT_TIMEOUT;
+    use crate::account::test_support::{lines, serve, token_json, REV, SYNC, TOKEN};
+    use crate::account::SyncOutcome;
     use crate::crypto::{derive_master_key, EncString, Kdf, SymmetricKey};
     use crate::device::ClientId;
     use crate::store::{AccountHeader, SealedState};
     use crate::vault::decrypt::ItemId;
+    use crate::vault::decrypt::{FieldRef, RevealPurpose};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::TempDir;
@@ -360,24 +559,25 @@ mod tests {
         EncString::encrypt(s.as_bytes(), k).to_string()
     }
 
-    fn seed(
-        store: &AccountStore,
+    /// The sync JSON of a seeded account. An item whose name starts with "Reprompt" asks
+    /// for the master password again.
+    fn vault_json(
+        key: &SymmetricKey,
+        protected: &EncString,
         email: &str,
         user: u128,
-        region: Region,
         items: &[(u128, &str)],
         policy_minutes: Option<u64>,
-    ) -> Seed {
-        let mk = derive_master_key(PASSWORD, email, &kdf()).unwrap();
-        let key = SymmetricKey::generate();
-        let protected = EncString::encrypt(&key.to_bytes(), &mk.stretch());
+    ) -> String {
         let ciphers: Vec<Value> = items
             .iter()
             .map(|(id, name)| {
                 json!({
-                    "id": Uuid::from_u128(*id), "type": 1, "name": enc(&key, name),
+                    "id": Uuid::from_u128(*id), "type": 1, "name": enc(key, name),
                     "revisionDate": "2026-01-01T00:00:00Z",
-                    "login": { "username": enc(&key, "u"), "password": enc(&key, "p") },
+                    "reprompt": u8::from(name.starts_with("Reprompt")),
+                    "login": { "username": enc(key, "u"), "password": enc(key, "p"),
+                               "totp": enc(key, "JBSWY3DPEHPK3PXP") },
                 })
             })
             .collect();
@@ -391,12 +591,26 @@ mod tests {
             })
             .into_iter()
             .collect();
-        let sync = json!({
+        json!({
             "profile": { "id": Uuid::from_u128(user), "email": email,
                          "key": protected.to_string(), "organizations": [] },
             "ciphers": ciphers, "folders": [], "collections": [], "policies": policies,
         })
-        .to_string();
+        .to_string()
+    }
+
+    fn seed(
+        store: &AccountStore,
+        email: &str,
+        user: u128,
+        region: Region,
+        items: &[(u128, &str)],
+        policy_minutes: Option<u64>,
+    ) -> Seed {
+        let mk = derive_master_key(PASSWORD, email, &kdf()).unwrap();
+        let key = SymmetricKey::generate();
+        let protected = EncString::encrypt(&key.to_bytes(), &mk.stretch());
+        let sync = vault_json(&key, &protected, email, user, items, policy_minutes);
         let header = AccountHeader {
             account_id: Uuid::new_v4(),
             user_id: Uuid::from_u128(user),
@@ -418,13 +632,37 @@ mod tests {
         Seed { header, key }
     }
 
-    fn unlock(m: &mut AccountManager, store: &AccountStore, s: &Seed) {
-        let id = s.header.account_id;
-        m.account_mut(id)
-            .unwrap()
-            .unlock_with_user_key(store, s.key.clone())
-            .unwrap();
-        m.refresh_index(id).unwrap();
+    impl Seed {
+        fn id(&self) -> Uuid {
+            self.header.account_id
+        }
+
+        fn item(&self, cipher: u128) -> ItemId {
+            ItemId {
+                account: self.id(),
+                cipher: Uuid::from_u128(cipher),
+            }
+        }
+
+        /// A new sync body of this account with `items`.
+        fn vault(&self, items: &[(u128, &str)]) -> String {
+            vault_json(
+                &self.key,
+                &self.header.protected_user_key,
+                &self.header.email,
+                self.header.user_id.as_u128(),
+                items,
+                None,
+            )
+        }
+
+        fn master_key(&self, password: &str) -> crate::crypto::MasterKey {
+            derive_master_key(password, &self.header.email, &kdf()).unwrap()
+        }
+    }
+
+    fn unlock(m: &mut AccountManager, _store: &AccountStore, s: &Seed) {
+        m.unlock_with_user_key(s.id(), s.key.clone()).unwrap();
     }
 
     fn two_accounts(f: &Fixture) -> (AccountManager, Seed, Seed) {
@@ -493,8 +731,8 @@ mod tests {
         assert!(!s.contains("example.test"));
     }
 
-    #[tokio::test]
-    async fn duplicate_account_is_rejected() {
+    #[test]
+    fn duplicate_account_is_rejected() {
         let f = Fixture::new();
         let (mut m, a, _) = two_accounts(&f);
         let store = f.store();
@@ -516,7 +754,7 @@ mod tests {
             None,
         );
         let dup_id = dup.header.account_id;
-        let err = m.add(Account::locked(dup.header)).await.unwrap_err();
+        let err = m.add(Account::locked(dup.header)).unwrap_err();
         assert!(matches!(err, Error::AccountExists));
         assert_eq!(m.accounts().len(), 2);
         // The existing account is intact; the rejected one leaves no orphan.
@@ -533,17 +771,17 @@ mod tests {
         assert_eq!(before, after);
     }
 
-    #[tokio::test]
-    async fn adding_the_same_account_id_twice_keeps_its_files() {
+    #[test]
+    fn adding_the_same_account_id_twice_keeps_its_files() {
         let f = Fixture::new();
         let (mut m, a, _) = two_accounts(&f);
-        let err = m.add(Account::locked(a.header.clone())).await.unwrap_err();
+        let err = m.add(Account::locked(a.header.clone())).unwrap_err();
         assert!(matches!(err, Error::AccountExists));
         assert!(dir_exists(&f, a.header.account_id));
     }
 
-    #[tokio::test]
-    async fn same_email_on_other_region_is_separate_account() {
+    #[test]
+    fn same_email_on_other_region_is_separate_account() {
         let f = Fixture::new();
         let (mut m, _, _) = two_accounts(&f);
         let store = f.store();
@@ -555,13 +793,13 @@ mod tests {
             &[(0xc1, "Github")],
             None,
         );
-        let id = m.add(Account::locked(other.header)).await.unwrap();
+        let id = m.add(Account::locked(other.header)).unwrap();
         assert_eq!(m.accounts().len(), 3);
         assert!(m.accounts().iter().any(|i| i.id == id));
     }
 
-    #[tokio::test]
-    async fn add_unlocked_account_indexes_it() {
+    #[test]
+    fn add_unlocked_account_indexes_it() {
         let f = Fixture::new();
         let (mut m, _, _) = two_accounts(&f);
         let store = f.store();
@@ -575,7 +813,7 @@ mod tests {
         );
         let mut acc = Account::locked(s.header.clone());
         acc.unlock_with_user_key(&store, s.key.clone()).unwrap();
-        let id = m.add(acc).await.unwrap();
+        let id = m.add(acc).unwrap();
         let hits = m.search("gitlab", None, 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id.account, id);
@@ -628,12 +866,8 @@ mod tests {
             account: b.header.account_id,
             cipher: Uuid::from_u128(0xa1),
         };
-        let now = f.clock.now_unix();
         for _ in 0..10 {
-            m.account_mut(b.header.account_id)
-                .unwrap()
-                .record_use(&store, item_b, now)
-                .unwrap();
+            m.record_use(item_b).unwrap();
         }
         let hits = m.search("mail", None, 10);
         assert_eq!(hits.len(), 2);
@@ -818,5 +1052,426 @@ mod tests {
             m.account_mut(a.header.account_id),
             Err(Error::UnknownAccount)
         ));
+    }
+
+    // ---- manager-level API ----
+
+    const REPROMPT: u128 = 0xa2;
+
+    /// Account A has a plain and a reprompt item, B has a reprompt item.
+    fn reprompt_accounts(f: &Fixture) -> (AccountManager, Seed, Seed) {
+        let store = f.store();
+        let a = seed(
+            &store,
+            "a@example.test",
+            1,
+            Region::Us,
+            &[(0xa1, "Github"), (REPROMPT, "Reprompt bank")],
+            None,
+        );
+        let b = seed(
+            &store,
+            "b@example.test",
+            2,
+            Region::Eu,
+            &[(REPROMPT, "Reprompt mail")],
+            None,
+        );
+        (f.manager(), a, b)
+    }
+
+    fn copy_password(m: &AccountManager, id: ItemId) -> Result<Zeroizing<String>> {
+        m.reveal(id, FieldRef::Password, RevealPurpose::Copy)
+    }
+
+    #[test]
+    fn unlock_with_master_key_indexes_items() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        let params = m.unlock_params(a.id()).unwrap();
+        assert_eq!(params.email, "a@example.test");
+        assert_eq!(params.kdf, kdf());
+        assert!(!format!("{params:?}").contains("example.test"));
+        let mk = derive_master_key(PASSWORD, &params.email, &params.kdf).unwrap();
+        m.unlock_with_master_key(a.id(), &mk).unwrap();
+        assert!(m.accounts()[0].unlocked);
+        let hits = m.search("github", None, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.account, a.id());
+        assert!(matches!(
+            m.unlock_params(Uuid::new_v4()),
+            Err(Error::UnknownAccount)
+        ));
+    }
+
+    #[test]
+    fn wrong_master_key_is_invalid_credentials() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        let e = m
+            .unlock_with_master_key(a.id(), &a.master_key("wrong"))
+            .unwrap_err();
+        assert!(matches!(e, Error::InvalidCredentials), "{e:?}");
+        let e = m
+            .unlock_with_user_key(a.id(), SymmetricKey::generate())
+            .unwrap_err();
+        assert!(matches!(e, Error::InvalidCredentials), "{e:?}");
+        assert!(!m.accounts()[0].unlocked);
+        assert!(m.search("github", None, 10).is_empty());
+        assert!(matches!(m.export_user_key(a.id()), Err(Error::Locked)));
+        // The Touch ID path: the exported key unlocks.
+        unlock(&mut m, &f.store(), &a);
+        let exported = m.export_user_key(a.id()).unwrap();
+        assert_eq!(&exported[..], &a.key.to_bytes()[..]);
+    }
+
+    #[test]
+    fn reveal_reprompt_item_needs_verify() {
+        let f = Fixture::new();
+        let (mut m, a, _) = reprompt_accounts(&f);
+        unlock(&mut m, &f.store(), &a);
+        assert_eq!(&*copy_password(&m, a.item(0xa1)).unwrap(), "p");
+        let rp = a.item(REPROMPT);
+        assert!(matches!(
+            copy_password(&m, rp),
+            Err(Error::RepromptRequired)
+        ));
+        assert!(matches!(m.totp(rp), Err(Error::RepromptRequired)));
+        assert!(matches!(
+            m.verify_master_key(a.id(), &a.master_key("wrong")),
+            Err(Error::InvalidCredentials)
+        ));
+        assert!(matches!(
+            m.verify_user_key(a.id(), &SymmetricKey::generate()),
+            Err(Error::InvalidCredentials)
+        ));
+        assert!(copy_password(&m, rp).is_err());
+        m.verify_master_key(a.id(), &a.master_key(PASSWORD))
+            .unwrap();
+        assert_eq!(&*copy_password(&m, rp).unwrap(), "p");
+        let (code, left) = m.totp(rp).unwrap();
+        assert_eq!(code.len(), 6);
+        assert!((1..=30).contains(&left));
+        // The grant expires after five minutes on the manager's clock.
+        f.advance(5 * 60);
+        assert!(matches!(
+            copy_password(&m, rp),
+            Err(Error::RepromptRequired)
+        ));
+        // The Touch ID path stores a grant too.
+        m.verify_user_key(a.id(), &a.key).unwrap();
+        assert!(copy_password(&m, rp).is_ok());
+    }
+
+    #[test]
+    fn grant_is_dropped_on_lock() {
+        let f = Fixture::new();
+        let (mut m, a, _) = reprompt_accounts(&f);
+        let store = f.store();
+        let rp = a.item(REPROMPT);
+        for how in ["lock", "lock_all", "tick"] {
+            unlock(&mut m, &store, &a);
+            m.verify_user_key(a.id(), &a.key).unwrap();
+            assert!(copy_password(&m, rp).is_ok(), "{how}");
+            match how {
+                "lock" => m.lock(a.id()),
+                "lock_all" => m.lock_all(),
+                _ => {
+                    // The grant lasts 5 minutes: a 1-minute timeout locks first.
+                    m.set_timeout(1);
+                    f.advance(60);
+                    assert_eq!(m.tick(), vec![a.id()]);
+                    m.set_timeout(15);
+                }
+            }
+            unlock(&mut m, &store, &a);
+            assert!(
+                matches!(copy_password(&m, rp), Err(Error::RepromptRequired)),
+                "{how}"
+            );
+            m.lock(a.id());
+        }
+    }
+
+    #[test]
+    fn grant_of_other_account_does_not_count() {
+        let f = Fixture::new();
+        let (mut m, a, b) = reprompt_accounts(&f);
+        let store = f.store();
+        unlock(&mut m, &store, &a);
+        unlock(&mut m, &store, &b);
+        m.verify_master_key(a.id(), &a.master_key(PASSWORD))
+            .unwrap();
+        assert!(copy_password(&m, a.item(REPROMPT)).is_ok());
+        assert!(matches!(
+            copy_password(&m, b.item(REPROMPT)),
+            Err(Error::RepromptRequired)
+        ));
+        // The key of A does not verify B.
+        assert!(matches!(
+            m.verify_user_key(b.id(), &a.key),
+            Err(Error::InvalidCredentials)
+        ));
+        assert!(matches!(
+            copy_password(&m, b.item(REPROMPT)),
+            Err(Error::RepromptRequired)
+        ));
+    }
+
+    #[test]
+    fn item_of_locked_account_is_locked() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        let id = a.item(0xa1);
+        assert!(matches!(m.item(id), Err(Error::Locked)));
+        assert!(matches!(copy_password(&m, id), Err(Error::Locked)));
+        assert!(matches!(m.totp(id), Err(Error::Locked)));
+        assert!(matches!(m.record_use(id), Err(Error::Locked)));
+        assert!(matches!(m.item_counts(a.id()), Err(Error::Locked)));
+        assert!(matches!(
+            m.verify_user_key(a.id(), &a.key),
+            Err(Error::Locked)
+        ));
+        unlock(&mut m, &f.store(), &a);
+        let item = m.item(id).unwrap();
+        assert_eq!(item.name, "Github");
+        assert_eq!(item.id, id);
+        assert_eq!(m.item_counts(a.id()).unwrap().usable, 1);
+        assert!(matches!(m.item(a.item(0xdead)), Err(Error::UnknownItem)));
+        let other = ItemId {
+            account: Uuid::new_v4(),
+            cipher: Uuid::from_u128(0xa1),
+        };
+        assert!(matches!(m.item(other), Err(Error::UnknownItem)));
+        assert!(matches!(copy_password(&m, other), Err(Error::UnknownItem)));
+    }
+
+    #[test]
+    fn search_limit_counts_only_unlocked_hits() {
+        let f = Fixture::new();
+        let store = f.store();
+        let a = seed(
+            &store,
+            "a@example.test",
+            1,
+            Region::Us,
+            &[(0xa1, "Github personal")],
+            None,
+        );
+        let items: Vec<(u128, &str)> = (0..5).map(|i| (0xb0 + i, "Github")).collect();
+        let b = seed(&store, "b@example.test", 2, Region::Eu, &items, None);
+        let mut m = f.manager();
+        unlock(&mut m, &store, &a);
+        unlock(&mut m, &store, &b);
+        for (c, _) in &items {
+            m.record_use(b.item(*c)).unwrap();
+        }
+        // B is locked behind the manager's back: its items stay in the index until a tick.
+        m.account_mut(b.id()).unwrap().lock();
+        let hits = m.search("github", None, 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.account, a.id());
+    }
+
+    #[test]
+    fn record_use_uses_manager_clock() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        let store = f.store();
+        unlock(&mut m, &store, &a);
+        f.advance(1234);
+        let id = a.item(0xa1);
+        m.record_use(id).unwrap();
+        let now = f.clock.now_unix();
+        assert_eq!(m.usage.get(id).unwrap().last_used_unix, now);
+        // It is sealed: after a lock and an unlock the counter is still there.
+        m.lock(a.id());
+        assert!(
+            m.usage.get(id).is_none(),
+            "the cache drops a locked account"
+        );
+        unlock(&mut m, &store, &a);
+        let u = m.usage.get(id).unwrap();
+        assert_eq!((u.count, u.last_used_unix), (1, now));
+        let u = m
+            .account_mut(a.id())
+            .unwrap()
+            .usage()
+            .unwrap()
+            .get(id)
+            .unwrap();
+        assert_eq!(u.last_used_unix, now);
+        assert!(matches!(
+            m.record_use(a.item(0xdead)),
+            Err(Error::UnknownItem)
+        ));
+    }
+
+    // ---- split sync ----
+
+    fn assert_send_static<T: Send + 'static>(_: &T) {}
+
+    fn disk_token(f: &Fixture, s: &Seed) -> String {
+        f.store()
+            .load_state(s.id(), &s.key)
+            .unwrap()
+            .refresh_token
+            .to_string()
+    }
+
+    fn stored_revision(f: &Fixture, s: &Seed) -> Option<i64> {
+        let list = f.store().list().unwrap();
+        list.iter()
+            .find(|h| h.account_id == s.id())
+            .unwrap()
+            .last_sync_revision
+    }
+
+    fn vault_file(f: &Fixture, s: &Seed) -> Vec<u8> {
+        std::fs::read(
+            f.dir
+                .path()
+                .join("qv/accounts")
+                .join(s.id().hyphenated().to_string())
+                .join("vault.bin"),
+        )
+        .unwrap()
+    }
+
+    /// The server rotates the refresh token and has a new item ("Gitlab").
+    fn rotating_server_responses(a: &Seed) -> Vec<(&'static str, String)> {
+        vec![
+            ("200 OK", token_json("at-2", "rt-2")),
+            ("200 OK", "2".into()),
+            ("200 OK", a.vault(&[(0xa1, "Github"), (0xa9, "Gitlab")])),
+        ]
+    }
+
+    #[tokio::test]
+    async fn sync_job_runs_without_manager_borrow() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        unlock(&mut m, &f.store(), &a);
+        let (client, _base, handle) = serve(rotating_server_responses(&a)).await;
+        let job = m.sync_begin(a.id()).unwrap();
+        assert!(!format!("{job:?}").contains("rt"));
+        let fut = async move { job.run(&client).await };
+        assert_send_static(&fut);
+        let task = tokio::spawn(fut);
+        // The manager stays usable while the job runs.
+        m.touch();
+        assert_eq!(m.search("github", None, 10).len(), 1);
+        let done = task.await.unwrap();
+        let out = m.sync_apply(done).unwrap();
+        assert!(out.changed);
+        assert_eq!(lines(&handle.await.unwrap()), [TOKEN, REV, SYNC]);
+        assert!(matches!(
+            m.sync_begin(Uuid::new_v4()),
+            Err(Error::UnknownAccount)
+        ));
+        m.lock(a.id());
+        assert!(matches!(m.sync_begin(a.id()), Err(Error::Locked)));
+    }
+
+    #[tokio::test]
+    async fn sync_apply_updates_index() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        unlock(&mut m, &f.store(), &a);
+        assert!(m.search("gitlab", None, 10).is_empty());
+        let (client, _base, handle) = serve(rotating_server_responses(&a)).await;
+        let job = m.sync_begin(a.id()).unwrap();
+        let done = job.run(&client).await;
+        let out = m.sync_apply(done).unwrap();
+        handle.await.unwrap();
+        assert_eq!(
+            out,
+            SyncOutcome {
+                changed: true,
+                items: 2,
+                skipped: 0,
+                failed_orgs: 0
+            }
+        );
+        let hits = m.search("gitlab", None, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, a.item(0xa9));
+        assert_eq!(disk_token(&f, &a), "rt-2");
+        assert_eq!(stored_revision(&f, &a), Some(2));
+        // Unchanged revision: nothing more is fetched, the new access token is used.
+        let (client, _base, handle) = serve(vec![("200 OK", "2".into())]).await;
+        let done = m.sync_begin(a.id()).unwrap().run(&client).await;
+        assert!(!m.sync_apply(done).unwrap().changed);
+        let seen = handle.await.unwrap();
+        assert_eq!(seen, [(REV.to_string(), "Bearer at-2".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn sync_apply_after_lock_keeps_rotated_token() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        let store = f.store();
+        unlock(&mut m, &store, &a);
+        let before = vault_file(&f, &a);
+        let (client, _base, handle) = serve(rotating_server_responses(&a)).await;
+        let job = m.sync_begin(a.id()).unwrap();
+        let done = job.run(&client).await;
+        handle.await.unwrap();
+        m.lock(a.id());
+        assert!(matches!(m.sync_apply(done), Err(Error::Locked)));
+        assert!(!m.accounts()[0].unlocked);
+        assert_eq!(disk_token(&f, &a), "rt-2");
+        assert_eq!(vault_file(&f, &a), before);
+        assert_eq!(stored_revision(&f, &a), Some(1));
+        unlock(&mut m, &store, &a);
+        assert!(m.search("gitlab", None, 10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_apply_after_remove_is_unknown_account() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        unlock(&mut m, &f.store(), &a);
+        let (client, _base, handle) = serve(rotating_server_responses(&a)).await;
+        let job = m.sync_begin(a.id()).unwrap();
+        let done = job.run(&client).await;
+        handle.await.unwrap();
+        m.remove(a.id()).unwrap();
+        assert!(matches!(m.sync_apply(done), Err(Error::UnknownAccount)));
+        assert!(!dir_exists(&f, a.id()));
+        assert_eq!(m.accounts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_apply_after_relock_and_unlock_drops_stale_vault() {
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        let store = f.store();
+        unlock(&mut m, &store, &a);
+        let before = vault_file(&f, &a);
+        let (client, _base, handle) = serve(rotating_server_responses(&a)).await;
+        let job = m.sync_begin(a.id()).unwrap();
+        let done = job.run(&client).await;
+        handle.await.unwrap();
+        m.lock(a.id());
+        unlock(&mut m, &store, &a);
+        assert!(matches!(m.sync_apply(done), Err(Error::Locked)));
+        // The token is kept, the vault of the old unlock is not applied.
+        assert!(m.accounts()[0].unlocked);
+        assert_eq!(disk_token(&f, &a), "rt-2");
+        assert_eq!(vault_file(&f, &a), before);
+        assert!(m.search("gitlab", None, 10).is_empty());
+        assert_eq!(m.search("github", None, 10).len(), 1);
+        // The next sync uses the new access token and applies.
+        let (client, _base, handle) = serve(vec![
+            ("200 OK", "2".into()),
+            ("200 OK", a.vault(&[(0xa1, "Github"), (0xa9, "Gitlab")])),
+        ])
+        .await;
+        let done = m.sync_begin(a.id()).unwrap().run(&client).await;
+        assert!(m.sync_apply(done).unwrap().changed);
+        let seen = handle.await.unwrap();
+        assert!(seen.iter().all(|(_, auth)| auth == "Bearer at-2"));
+        assert_eq!(m.search("gitlab", None, 10).len(), 1);
     }
 }

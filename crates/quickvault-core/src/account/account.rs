@@ -6,6 +6,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::policy::max_vault_timeout;
+use super::sync_job::{Fetched, SyncDone, SyncJob};
 use super::{Clock, SystemClock};
 use crate::api::environment::Region;
 use crate::api::identity::TokenResponse;
@@ -179,17 +180,6 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// A refresh that the server refuses (400 / 401) means the session is over.
-fn refresh_err(e: Error) -> Error {
-    match e {
-        Error::Server {
-            status: 400 | 401, ..
-        }
-        | Error::InvalidCredentials => Error::SessionExpired,
-        other => other,
-    }
-}
-
 /// The KDF and protected user key the header should hold after a sync, or `None` to keep
 /// the ones it has. `userDecryption.masterPasswordUnlock` wins (it carries the KDF too);
 /// older servers only send the key in the profile, with the KDF unchanged. When the salt
@@ -208,10 +198,6 @@ fn unlock_data(vault: &SyncResponse, email: &str, kdf: &Kdf) -> Option<(Kdf, Enc
             .ok()
             .map(|k| (kdf.clone(), k.clone())),
     }
-}
-
-fn is_unauthorized(e: &Error) -> bool {
-    matches!(e, Error::Server { status: 401, .. })
 }
 
 impl Account {
@@ -321,6 +307,16 @@ impl Account {
         let master_key =
             derive_master_key_async(password, self.header.email.clone(), self.header.kdf.clone())
                 .await?;
+        self.unlock_with_master_key(store, &master_key)
+    }
+
+    /// Unlock with a master key derived outside (the manager runs the KDF without its
+    /// lock). A wrong key is `InvalidCredentials`.
+    pub(crate) fn unlock_with_master_key(
+        &mut self,
+        store: &AccountStore,
+        master_key: &MasterKey,
+    ) -> Result<()> {
         let user_key = master_key
             .decrypt_user_key(&self.header.protected_user_key)
             .map_err(wrong_key)?;
@@ -354,7 +350,7 @@ impl Account {
     }
 
     /// Drops every decrypted value, the keys and the tokens. Only the header stays.
-    pub fn lock(&mut self) {
+    pub(crate) fn lock(&mut self) {
         self.unlocked = None;
     }
 
@@ -415,101 +411,75 @@ impl Account {
         Ok(())
     }
 
-    /// Gets a usable access token: the one in memory, or a new one from the refresh token
-    /// when there is none or `force` is set. A refused refresh is `SessionExpired`; the
-    /// vault stays open. The new refresh token replaces the stored one.
-    async fn access_token(
-        &mut self,
-        store: &AccountStore,
-        client: &ApiClient,
-        force: bool,
-    ) -> Result<Zeroizing<String>> {
+    /// Copies what a sync needs into a `SyncJob` (`Send`, no borrow). A refresh token that
+    /// a previous sync could not write is written first. `Locked` when locked.
+    pub(crate) fn sync_job(&mut self, store: &AccountStore, epoch: u64) -> Result<SyncJob> {
+        self.state()?;
+        self.flush(store)?;
         let device = self.device();
-        let id = self.header.account_id;
-        let state = self.state_mut()?;
-        if !force {
-            if let Some(t) = &state.access_token {
-                return Ok(t.clone());
-            }
-        }
-        state.access_token = None;
-        let t = client
-            .refresh(&state.sealed.refresh_token, &device)
-            .await
-            .map_err(refresh_err)?;
-        // Keep both new tokens in memory first: the server may already have rotated the old
-        // refresh token, so losing the new one would end the session.
-        state.access_token = Some(t.access_token.clone());
-        if !t.refresh_token.is_empty() && t.refresh_token != state.sealed.refresh_token {
-            state.sealed.refresh_token = t.refresh_token.clone();
-            state.sealed_dirty = true;
-        }
-        if state.sealed_dirty {
-            // A failed save is returned; the next sync tries again (see `sync`).
-            store.save_state(id, &state.sealed, state.keys.user_key())?;
-            state.sealed_dirty = false;
-        }
-        Ok(t.access_token.clone())
+        let state = self.state()?;
+        Ok(SyncJob::new(
+            self.header.account_id,
+            epoch,
+            device,
+            self.header.last_sync_revision,
+            self.header.user_id,
+            state.access_token.clone(),
+            state.sealed.refresh_token.clone(),
+            state.keys.user_key().clone(),
+        ))
     }
 
-    /// Runs one authorized call. On 401 it refreshes once (per `sync`) and retries; a
-    /// second 401 means the session is gone.
-    async fn authorized<T, F, Fut>(
+    /// Keeps the tokens of a finished job, locked or not. A rotated refresh token is
+    /// always written: the server may already refuse the old one. When the account is
+    /// locked, the state file is opened with the job's copy of the user key.
+    pub(crate) fn apply_sync_tokens(
         &mut self,
         store: &AccountStore,
-        client: &ApiClient,
-        refreshed: &mut bool,
-        call: F,
-    ) -> Result<T>
-    where
-        F: Fn(Zeroizing<String>) -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
-    {
-        let token = self.access_token(store, client, false).await?;
-        match call(token).await {
-            Err(e) if is_unauthorized(&e) => {
-                if *refreshed {
-                    return Err(Error::SessionExpired);
+        done: &mut SyncDone,
+    ) -> Result<()> {
+        let id = self.header.account_id;
+        match self.unlocked.as_mut() {
+            Some(state) => {
+                if let Some(t) = done.access_token.take() {
+                    state.access_token = t;
                 }
-                *refreshed = true;
-                let token = self.access_token(store, client, true).await?;
-                match call(token).await {
-                    Err(e) if is_unauthorized(&e) => Err(Error::SessionExpired),
-                    r => r,
+                if let Some(rt) = done.refresh_token.take() {
+                    // In memory first: a failed save is retried by `flush` or the next sync.
+                    state.sealed.refresh_token = rt;
+                    state.sealed_dirty = true;
+                    store.save_state(id, &state.sealed, state.keys.user_key())?;
+                    state.sealed_dirty = false;
                 }
             }
-            r => r,
+            None => {
+                if let Some(rt) = &done.refresh_token {
+                    let mut sealed = store.load_state(id, &done.user_key).map_err(corrupt)?;
+                    sealed.refresh_token = rt.clone();
+                    store.save_state(id, &sealed, &done.user_key)?;
+                }
+            }
         }
+        Ok(())
     }
 
-    /// Syncs with the server. The revision date comes first; when it equals the stored one
-    /// nothing else is fetched. Any failure keeps the vault open with the old data.
-    pub async fn sync(&mut self, store: &AccountStore, client: &ApiClient) -> Result<SyncOutcome> {
-        let id = self.header.account_id;
-        let state = self.state_mut()?;
-        // A refresh token that a previous sync could not write is written first.
-        if state.sealed_dirty {
-            store.save_state(id, &state.sealed, state.keys.user_key())?;
-            state.sealed_dirty = false;
-        }
-        let mut refreshed = false;
-        let revision = self
-            .authorized(store, client, &mut refreshed, |t| async move {
-                client.revision_date(&t).await
-            })
-            .await?;
-        if self.header.last_sync_revision == Some(revision) {
-            return Ok(self.state()?.outcome(false));
-        }
-        let raw = self
-            .authorized(store, client, &mut refreshed, |t| async move {
-                client.sync_raw(&t).await
-            })
-            .await?;
-        let vault = SyncResponse::from_json(&raw)?;
-        if vault.profile.id != self.header.user_id {
-            return Err(Error::Protocol("sync profile belongs to another user"));
-        }
+    /// Applies the vault of a finished job: the run's error, or the new vault, header and
+    /// summaries. Any failure keeps the vault open with the old data. Call
+    /// `apply_sync_tokens` first.
+    pub(crate) fn apply_sync_vault(
+        &mut self,
+        store: &AccountStore,
+        done: SyncDone,
+    ) -> Result<SyncOutcome> {
+        self.state()?;
+        let (revision, raw, vault) = match done.result? {
+            Fetched::Unchanged => return Ok(self.state()?.outcome(false)),
+            Fetched::Changed {
+                revision,
+                raw,
+                vault,
+            } => (revision, raw, *vault),
+        };
 
         let id = self.header.account_id;
         let state = self.state_mut()?;
@@ -542,11 +512,27 @@ impl Account {
         let keys = KeyChain::build(user_key, &vault.profile)?;
         let state = self.state_mut()?;
         let sealed = state.sealed.clone();
+        let sealed_dirty = state.sealed_dirty;
         let token = state.access_token.take();
-        let next = Unlocked::new(keys, vault, id, sealed, token);
+        let mut next = Unlocked::new(keys, vault, id, sealed, token);
+        next.sealed_dirty = sealed_dirty;
         let outcome = next.outcome(true);
         self.unlocked = Some(next);
         Ok(outcome)
+    }
+
+    /// Syncs with the server in one step (the job, then both apply steps). The manager
+    /// splits these steps so the network part runs without its lock; only tests use this.
+    #[cfg(test)]
+    pub(crate) async fn sync(
+        &mut self,
+        store: &AccountStore,
+        client: &ApiClient,
+    ) -> Result<SyncOutcome> {
+        let job = self.sync_job(store, 0)?;
+        let mut done = job.run(client).await;
+        self.apply_sync_tokens(store, &mut done)?;
+        self.apply_sync_vault(store, done)
     }
 
     /// The summaries of all usable items. `Locked` when locked.
@@ -636,6 +622,12 @@ impl Account {
         let master_key =
             derive_master_key_async(password, self.header.email.clone(), self.header.kdf.clone())
                 .await?;
+        self.verify_master_key(&master_key)
+    }
+
+    /// Checks a master key derived outside against the user key in memory.
+    pub(crate) fn verify_master_key(&self, master_key: &MasterKey) -> Result<RepromptGrant> {
+        self.state()?;
         let candidate = master_key
             .decrypt_user_key(&self.header.protected_user_key)
             .map_err(wrong_key)?;
@@ -692,14 +684,13 @@ impl Account {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::test_support::{lines, serve, token_json, REV, SYNC, TOKEN};
     use crate::api::environment::Environment;
     use crate::crypto::{derive_master_key, EncString};
     use crate::device::ClientId;
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::TempDir;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
     use url::Url;
 
     const PASSWORD: &str = "correct horse";
@@ -832,84 +823,6 @@ mod tests {
             account: a.id(),
             cipher,
         }
-    }
-
-    fn token_json(access: &str, refresh: &str) -> String {
-        json!({ "access_token": access, "refresh_token": refresh, "expires_in": 3600,
-                "token_type": "Bearer" })
-        .to_string()
-    }
-
-    /// A one-shot HTTP server: answers each connection with the next scripted response
-    /// and returns the request lines and `Authorization` headers it saw.
-    async fn serve(
-        responses: Vec<(&'static str, String)>,
-    ) -> (
-        ApiClient,
-        Url,
-        tokio::task::JoinHandle<Vec<(String, String)>>,
-    ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base: Url = format!("http://{}/", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let handle = tokio::spawn(async move {
-            let mut seen = Vec::new();
-            for (status, body) in responses {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    let n = sock.read(&mut chunk).await.unwrap();
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(h) = text.find("\r\n\r\n") {
-                        let len = text[..h]
-                            .lines()
-                            .find_map(|l| {
-                                l.to_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= h + 4 + len {
-                            break;
-                        }
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                }
-                let text = String::from_utf8_lossy(&buf).to_string();
-                let line = text.lines().next().unwrap().to_string();
-                let auth = text
-                    .lines()
-                    .find_map(|l| {
-                        l.to_lowercase()
-                            .starts_with("authorization:")
-                            .then(|| l[14..].trim().to_string())
-                    })
-                    .unwrap_or_default();
-                seen.push((line, auth));
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                sock.write_all(resp.as_bytes()).await.unwrap();
-            }
-            seen
-        });
-        let client =
-            ApiClient::new(Environment::from_region(&Region::SelfHosted(base.clone())).unwrap());
-        (client, base, handle)
-    }
-
-    const REV: &str = "GET /api/accounts/revision-date HTTP/1.1";
-    const SYNC: &str = "GET /api/sync?excludeDomains=true HTTP/1.1";
-    const TOKEN: &str = "POST /identity/connect/token HTTP/1.1";
-
-    fn lines(seen: &[(String, String)]) -> Vec<&str> {
-        seen.iter().map(|(l, _)| l.as_str()).collect()
     }
 
     #[tokio::test]
@@ -1754,7 +1667,7 @@ mod tests {
             let mut m = AccountManager::load(store, Box::new(Shared(f.clock.clone()))).unwrap();
             let a = dirty_account(&f).await;
             let id = a.id();
-            m.add(a).await.unwrap();
+            m.add(a).unwrap();
             assert_eq!(disk_token(&f, id), "rt-old", "{how}");
             match how {
                 "lock" => m.lock(id),
