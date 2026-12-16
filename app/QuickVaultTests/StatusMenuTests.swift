@@ -143,4 +143,65 @@ final class StatusMenuTests: XCTestCase {
         }
         XCTAssertEqual(calls, ["open", "add", "settings", "unlock a1"])
     }
+
+    @MainActor
+    func testFailedSyncShowsErrorRow() async throws {
+        let vault = FakeVault(accounts: [
+            FakeVault.account("a1", email: "alice@example.com", unlocked: true),
+        ])
+        vault.syncError = .network
+        let (state, controller) = makeController(vault)
+        XCTAssertNil(item(controller.makeMenu(), "syncFailed"))
+
+        await state.syncNow()
+
+        let row = try XCTUnwrap(item(controller.makeMenu(), "syncFailed"))
+        XCTAssertFalse(row.isEnabled)
+        XCTAssertTrue(row.title.contains(UserFacingError.network.message))
+        XCTAssertEqual(row.accessibilityLabel(), row.title)
+    }
+
+    @MainActor
+    func testSuccessfulSyncClearsErrorRow() async {
+        let vault = FakeVault(accounts: [
+            FakeVault.account("a1", email: "alice@example.com", unlocked: true),
+        ])
+        vault.syncError = .server(status: 500)
+        let (state, controller) = makeController(vault)
+        await state.syncNow()
+        XCTAssertNotNil(item(controller.makeMenu(), "syncFailed"))
+
+        vault.syncError = nil
+        await state.syncNow()
+
+        XCTAssertNil(item(controller.makeMenu(), "syncFailed"))
+    }
+
+    @MainActor
+    func testOpenItemShowsShortcut() throws {
+        let (_, controller) = makeController(FakeVault())
+        let open = try XCTUnwrap(item(controller.makeMenu(), "openPanel"))
+        XCTAssertEqual(open.keyEquivalent, " ")
+        XCTAssertEqual(open.keyEquivalentModifierMask, [.command, .shift])
+    }
+
+    @MainActor
+    func testClickOnUnlockedRowLocksAccount() throws {
+        let vault = FakeVault(accounts: [
+            FakeVault.account("a1", email: "alice@example.com", unlocked: true),
+        ])
+        let (state, controller) = makeController(vault)
+        var unlockRequests = 0
+        state.onUnlockRequested = { _ in unlockRequests += 1 }
+
+        let menu = controller.makeMenu()
+        let row = try XCTUnwrap(item(menu, "account.a1"))
+        XCTAssertTrue(row.isEnabled)
+        menu.performActionForItem(at: menu.index(of: row))
+
+        XCTAssertEqual(vault.lockedAccountIds, ["a1"])
+        XCTAssertEqual(state.accounts.map(\.unlocked), [false])
+        XCTAssertEqual(unlockRequests, 0)
+        XCTAssertEqual(controller.iconSymbolName, "lock.fill")
+    }
 }

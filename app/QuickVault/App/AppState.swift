@@ -58,6 +58,16 @@ final class AppState: ObservableObject {
         refreshAccounts()
     }
 
+    /// Locks one account. A failure is kept in `lastError`.
+    func lock(accountId: String) {
+        do {
+            try vault.lock(accountId: accountId)
+        } catch {
+            lastError = error
+        }
+        refreshAccounts()
+    }
+
     /// Syncs every unlocked account, one after the other. A failure leaves the vault open
     /// and is reported in `syncStatus` and `lastError`. (Task 10's scheduler adds the timer,
     /// the one-sync-per-account rule and the lock on an unexpected error.)

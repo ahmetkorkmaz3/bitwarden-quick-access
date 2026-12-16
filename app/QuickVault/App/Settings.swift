@@ -11,6 +11,11 @@ struct Settings: Equatable, Sendable {
     var touchIDEnabled: Bool = false
     var startAtLogin: Bool = false
 
+    /// The lock timeout choices of the settings window (Task 11), in minutes.
+    static let lockTimeoutOptions = [1, 5, 15, 30, 60, 240]
+    /// The clipboard clear choices of the settings window (Task 11), in seconds.
+    static let clipboardOptions = [30, 60, 90, 120, 300]
+
     enum Key {
         static let hotkey = "hotkey"
         static let lockTimeoutMinutes = "lockTimeoutMinutes"
@@ -19,17 +24,19 @@ struct Settings: Equatable, Sendable {
         static let startAtLogin = "startAtLogin"
     }
 
-    /// Reads the settings. A missing or unreadable value gives its default.
+    /// Reads the settings. A missing, unreadable or unknown value gives its default.
     static func load(from defaults: UserDefaults) -> Settings {
         var settings = Settings()
         if let data = defaults.data(forKey: Key.hotkey),
            let combo = try? JSONDecoder().decode(KeyCombo.self, from: data) {
             settings.hotkey = combo
         }
-        if let minutes = defaults.object(forKey: Key.lockTimeoutMinutes) as? Int {
+        if let minutes = defaults.object(forKey: Key.lockTimeoutMinutes) as? Int,
+           lockTimeoutOptions.contains(minutes) {
             settings.lockTimeoutMinutes = minutes
         }
-        if let seconds = defaults.object(forKey: Key.clipboardSeconds) as? Int {
+        if let seconds = defaults.object(forKey: Key.clipboardSeconds) as? Int,
+           clipboardOptions.contains(seconds) {
             settings.clipboardSeconds = seconds
         }
         if let enabled = defaults.object(forKey: Key.touchIDEnabled) as? Bool {

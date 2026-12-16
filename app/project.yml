@@ -27,7 +27,10 @@ settings:
     SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../build/include"
   configs:
     Release:
-      # Universal: Apple Silicon and Intel.
+      # Universal: Apple Silicon and Intel. Build it with
+      # `-destination 'generic/platform=macOS'` (or Archive): without a destination,
+      # xcodebuild 27 picks "My Mac (arm64)" and builds the active architecture only
+      # (ledger ruling R10).
       ARCHS: "arm64 x86_64"
       ONLY_ACTIVE_ARCH: NO
 
@@ -44,8 +47,11 @@ aggregateTargets:
         script: |
           "${SRCROOT}/../scripts/build-core.sh" "${CONFIGURATION}"
         basedOnDependencyAnalysis: false
+        # Declared outputs: Xcode orders the compile and the link of QuickVaultCore after
+        # the script, and the link reads the library as a tracked input.
         outputFiles:
           - $(SRCROOT)/QuickVaultCore/Generated/quickvault_ffi.swift
+          - $(SRCROOT)/../build/libquickvault_ffi.a
     settings:
       base:
         # The script writes to target/, build/ and QuickVaultCore/Generated/.
@@ -61,6 +67,12 @@ targets:
       - path: QuickVaultCore/Generated
     dependencies:
       - target: RustCore
+      # The universal static library that build-core.sh also wraps in
+      # build/QuickVaultFFI.xcframework. The framework links the .a directly: a linked
+      # xcframework is copied (ProcessXCFramework) before any script of the build runs,
+      # also before the RustCore target, so the link would use the previous library.
+      - framework: ../build/libquickvault_ffi.a
+        embed: false
     settings:
       base:
         PRODUCT_NAME: QuickVaultCore
@@ -71,11 +83,7 @@ targets:
         DEFINES_MODULE: YES
         SKIP_INSTALL: YES
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @loader_path/Frameworks"
-        # The universal static library that build-core.sh puts in build/QuickVaultFFI.xcframework
-        # is also at build/libquickvault_ffi.a. The framework links that file directly: a
-        # linked xcframework is copied (ProcessXCFramework) before any script of the build
-        # runs, also before the RustCore target, so the link would use the previous library.
-        OTHER_LDFLAGS: "$(inherited) $(SRCROOT)/../build/libquickvault_ffi.a"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../build"
 
   QuickVault:
     type: application

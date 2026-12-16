@@ -75,6 +75,18 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
+        // A failed sync stays visible until the next successful sync. The text is the fixed
+        // message of the error: no server text, no item data.
+        if case .failed(let error) = appState.syncStatus {
+            let row = NSMenuItem(
+                title: String(localized: "Sync failed: \(error.message)"), action: nil, keyEquivalent: "")
+            row.identifier = NSUserInterfaceItemIdentifier("syncFailed")
+            row.isEnabled = false
+            row.image = NSImage(
+                systemSymbolName: "exclamationmark.triangle", accessibilityDescription: String(localized: "Error"))
+            row.setAccessibilityLabel(row.title)
+            menu.addItem(row)
+        }
         if case .failed = appState.hotkeyStatus {
             let row = NSMenuItem(
                 title: String(localized: "Shortcut could not be registered"), action: nil, keyEquivalent: "")
@@ -121,6 +133,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     /// One row per account: e-mail, server label and the lock state (icon and VoiceOver).
+    /// A click unlocks a locked account (Task 10's window) and locks an unlocked one.
     private func accountItem(_ account: AccountView) -> NSMenuItem {
         let state = account.unlocked ? String(localized: "Unlocked") : String(localized: "Locked")
         let item = NSMenuItem(
@@ -133,7 +146,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         item.image = NSImage(
             systemSymbolName: account.unlocked ? Self.unlockedSymbol : Self.lockedSymbol,
             accessibilityDescription: state)
-        item.toolTip = state
+        item.toolTip = account.unlocked
+            ? String(localized: "Click to lock this account.")
+            : String(localized: "Click to unlock this account.")
         item.setAccessibilityLabel("\(account.email), \(account.serverLabel), \(state)")
         return item
     }
@@ -154,10 +169,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     @objc private func accountSelected(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
-              let account = appState.accounts.first(where: { $0.id == id }),
-              !account.unlocked
+              let account = appState.accounts.first(where: { $0.id == id })
         else { return }
-        appState.onUnlockRequested(account)
+        if account.unlocked {
+            appState.lock(accountId: account.id)
+        } else {
+            appState.onUnlockRequested(account)
+        }
     }
 
     @objc private func openPanel(_ sender: NSMenuItem) { appState.onOpenPanel() }
