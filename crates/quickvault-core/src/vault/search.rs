@@ -11,6 +11,7 @@
 //! Ranking, per item, for a non-empty query:
 //! ```text
 //! match   = max(name_score, subtitle_score * 1/2, host_score * 3/4)   // nucleo; typo fallback
+//! typo    = 26 * len + 10 - 30 * edits (host words * 3/4), for a word with no fuzzy match
 //!           + 100 if the folded name equals the query, +40 if it starts with it
 //! context = +100 if the item matches the context
 //! usage   = 4 * floor(log2(count + 1))          (frequency, at most about 40)
@@ -412,23 +413,15 @@ impl SearchIndex {
         qwords.sort_by_key(|w| Reverse(w.chars.len()));
         let mut matcher = Matcher::new(Config::DEFAULT);
         let mut buf = Vec::new();
+        // Typo tolerance (per word) runs for every item, not only when the fuzzy hits do not
+        // fill the list: in a big vault weak fuzzy hits would otherwise hide the item the
+        // user meant. It runs only for a word with no fuzzy match in the item, behind a
+        // char-mask prefilter, so one pass covers both.
+        let typo = qwords.iter().any(|w| typo_eligible(&w.chars));
         let mut hits: Vec<(u32, usize)> = Vec::new();
-        let mut unmatched: Vec<usize> = Vec::new();
-
         for (i, e) in self.entries.iter().enumerate() {
-            match self.match_score(e, q, &qwords, false, &mut matcher, &mut buf) {
-                Some(s) => hits.push((s, i)),
-                None => unmatched.push(i),
-            }
-        }
-        // Typo fallback (per word) only when the fuzzy match does not fill the list.
-        if hits.len() < limit && qwords.iter().any(|w| typo_eligible(&w.chars)) {
-            for i in unmatched {
-                if let Some(s) =
-                    self.match_score(&self.entries[i], q, &qwords, true, &mut matcher, &mut buf)
-                {
-                    hits.push((s, i));
-                }
+            if let Some(s) = self.match_score(e, q, &qwords, typo, &mut matcher, &mut buf) {
+                hits.push((s, i));
             }
         }
 
@@ -620,7 +613,10 @@ fn typo_score(e: &Entry, q: &[char]) -> Option<u32> {
         let wc: Vec<char> = w.chars().collect();
         let d = osa_distance(q, &wc);
         if d >= 1 && d <= max_dist {
-            let s = (12 * q.len() as u32).saturating_sub(20 * d as u32) * num / den;
+            // About what nucleo gives a whole-word match of this length (26 * len + 10),
+            // less 30 per edit: a near-whole-word typo beats a scattered subsequence.
+            let n = q.len() as u32;
+            let s = (26 * n + 10).saturating_sub(30 * d as u32) * num / den;
             best = Some(best.map_or(s, |b| b.max(s)));
         }
     };
@@ -733,6 +729,19 @@ mod tests {
         let ix = SearchIndex::build(vec![item(1, "GitHub", &[]), item(2, "Amazon", &[])]);
         let h = ix.search("gihtub", None, &UsageStats::new(), 0, 10);
         assert_eq!(ids(&h), vec![id(1)]);
+    }
+
+    #[test]
+    fn typo_match_is_not_crowded_out_by_fuzzy_noise() {
+        // Every noise name holds g-i-h-t-u-b as a subsequence, so it is a fuzzy hit.
+        let mut items: Vec<ItemSummary> = (0..200)
+            .map(|n| item(n + 10, &format!("Gift Hut Club {n}"), &[]))
+            .collect();
+        items.push(item(1, "GitHub", &[]));
+        let ix = SearchIndex::build(items);
+        let h = ix.search("gihtub", None, &UsageStats::new(), 0, 10);
+        assert_eq!(h.len(), 10);
+        assert!(ids(&h).contains(&id(1)), "{h:?}");
     }
 
     #[test]
