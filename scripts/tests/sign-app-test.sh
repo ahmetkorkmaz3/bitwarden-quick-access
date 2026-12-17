@@ -16,19 +16,24 @@ fi
 TMP="$(mktemp -d)"
 KC="$TMP/test.keychain-db"
 PW="$(openssl rand -hex 16)"
-OLD_LIST=()
-while IFS= read -r line; do
-  line="${line#"${line%%[![:space:]]*}"}"; line="${line#\"}"; line="${line%\"}"
-  [ -n "$line" ] && OLD_LIST+=("$line")
-done < <(security list-keychains -d user)
+# shellcheck source=keychain-list-lib.sh
+# shellcheck source-path=SCRIPTDIR
+. "$(dirname "${BASH_SOURCE[0]}")/keychain-list-lib.sh"
+# Save the list first. If the check fails, stop before any change to the list.
+qv_keychains_save || { echo "FAIL: keychain list is not safe to change. The list was not touched." >&2; rm -rf "$TMP"; exit 1; }
 LIST_CHANGED=0
 
 cleanup() {
+  local rc=$?
   if [ "$LIST_CHANGED" = 1 ]; then
-    security list-keychains -d user -s "${OLD_LIST[@]}" || true
+    if ! qv_keychains_restore; then
+      echo "FAIL: keychain list did not restore. Fix it by hand." >&2
+      rc=1
+    fi
   fi
   security delete-keychain "$KC" >/dev/null 2>&1 || true
   rm -rf "$TMP"
+  exit "$rc"
 }
 trap cleanup EXIT
 
@@ -61,7 +66,7 @@ rm -f "$TMP/test.p12"
 
 # codesign needs the keychain in the search list. The trap restores the list.
 LIST_CHANGED=1
-security list-keychains -d user -s "$KC" "${OLD_LIST[@]}"
+qv_keychains_add "$KC"
 
 APP="$TMP/QuickVault.app"
 cp -R "$APP_SRC" "$APP"

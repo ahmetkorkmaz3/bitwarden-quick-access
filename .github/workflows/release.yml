@@ -105,7 +105,11 @@ jobs:
           kcpass="$(openssl rand -base64 24)"
           echo "::add-mask::$kcpass"
           # Save the old search list. The cleanup step restores it.
-          security list-keychains -d user | tr -d '"' | sed 's/^ *//' > "$RUNNER_TEMP/keychains.orig"
+          # The helper accepts only absolute paths of existing files. If one entry is bad,
+          # the step stops BEFORE it changes the list.
+          . scripts/tests/keychain-list-lib.sh
+          qv_keychains_save || { echo "::error::Keychain list is not safe to change. The list was not touched."; exit 1; }
+          printf '%s\n' "${QV_KC_SAVED[@]}" > "$RUNNER_TEMP/keychains.orig"
           echo "KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
 
           # Why secrets are on the command line: "security import" has no stdin option for -P.
@@ -122,11 +126,7 @@ jobs:
 
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$keychain" >/dev/null
           # make-dmg.sh signs without --keychain, so the keychain joins the search list.
-          old=()
-          while IFS= read -r line; do
-            [ -n "$line" ] && old+=("$line")
-          done < "$RUNNER_TEMP/keychains.orig"
-          security list-keychains -d user -s "$keychain" "${old[@]}"
+          qv_keychains_add "$keychain"
 
       - name: Sign the app
         run: |
@@ -250,16 +250,23 @@ jobs:
       - name: Remove the temporary keychain
         if: always()
         run: |
+          restore_failed=0
           if [ -f "$RUNNER_TEMP/keychains.orig" ]; then
-            keychains=()
-            while IFS= read -r line; do
-              [ -n "$line" ] && keychains+=("$line")
-            done < "$RUNNER_TEMP/keychains.orig"
-            if [ "${#keychains[@]}" -gt 0 ]; then
-              security list-keychains -d user -s "${keychains[@]}" || true
+            # Restore only a validated, non-empty list. Else leave the list as it is.
+            . scripts/tests/keychain-list-lib.sh
+            if QV_KC_SAVED_TEXT="$(qv_keychains_parse < "$RUNNER_TEMP/keychains.orig")"; then
+              QV_KC_SAVED=()
+              while IFS= read -r line; do
+                QV_KC_SAVED+=("$line")
+              done <<< "$QV_KC_SAVED_TEXT"
+              qv_keychains_restore || { echo "::error::The keychain list did not restore."; restore_failed=1; }
+            else
+              echo "::error::Saved keychain list is not valid. The list was not restored."
+              restore_failed=1
             fi
           fi
           if [ -n "${KEYCHAIN_PATH:-}" ] && [ -e "$KEYCHAIN_PATH" ]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi
           rm -f "$RUNNER_TEMP/qv-signing.p12"
+          exit "$restore_failed"
