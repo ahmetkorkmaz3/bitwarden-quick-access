@@ -51,6 +51,26 @@ if bash "$ROOT/scripts/make-dmg.sh" "$TMP/none.app" 1.2.3 "$OUT" >/dev/null 2>&1
   fail "missing app accepted"
 fi
 
+# Signing with a keychain. A stub codesign records its arguments.
+STUB="$TMP/stub"
+mkdir -p "$STUB"
+cat > "$STUB/codesign" <<'SH'
+#!/usr/bin/env bash
+printf '%s ' "$@" > "$QV_CODESIGN_LOG"
+SH
+chmod +x "$STUB/codesign"
+QV_CODESIGN_LOG="$TMP/codesign.log" PATH="$STUB:$PATH" \
+  bash "$ROOT/scripts/make-dmg.sh" "$APP" 1.2.3 "$OUT" ID KC >/dev/null
+[ "$(cat "$TMP/codesign.log")" = "--force --timestamp=none -s ID --keychain KC $OUT/QuickVault-1.2.3.dmg " ] \
+  || fail "codesign arguments wrong: $(cat "$TMP/codesign.log")"
+QV_CODESIGN_LOG="$TMP/codesign.log" PATH="$STUB:$PATH" \
+  bash "$ROOT/scripts/make-dmg.sh" "$APP" 1.2.3 "$OUT" ID >/dev/null
+[ "$(cat "$TMP/codesign.log")" = "--force --timestamp=none -s ID $OUT/QuickVault-1.2.3.dmg " ] \
+  || fail "codesign arguments without keychain wrong"
+if bash "$ROOT/scripts/make-dmg.sh" "$APP" 1.2.3 "$OUT" ID KC extra >/dev/null 2>&1; then
+  fail "six arguments accepted"
+fi
+
 # Appcast.
 URL='https://example.com/d/QuickVault-1.2.3.dmg?a=1&b=2'
 SIG='abc+/def=='

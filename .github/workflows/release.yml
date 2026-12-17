@@ -17,6 +17,7 @@ defaults:
 jobs:
   release:
     runs-on: [self-hosted, macOS, quickvault]
+    timeout-minutes: 90
     # Secrets come from the "release" environment. It allows only the tags v*.*.*.
     environment: release
     env:
@@ -30,10 +31,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Isolate git from the account of the maintainer
+        # actions/checkout runs first. Every later git call uses only this empty config.
+        # Remove hooks that an earlier job left in the shared workspace.
+        run: |
+          : > "$RUNNER_TEMP/gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_NOSYSTEM=1" >> "$GITHUB_ENV"
+          if [ -d .git/hooks ]; then
+            find .git/hooks -type f ! -name '*.sample' -delete
+          fi
+
       - name: Check that the tag is on main
         # Sparkle users get every release. The build number is the commit count of main.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch origin main
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "The tag is not on main." >&2
             exit 1
@@ -72,7 +86,7 @@ jobs:
             esac
           done
           if [ -z "$dev" ]; then
-            echo "Xcode 27 not found on this runner" >&2
+            echo "Xcode 27 not found on this runner. Install it, or run xcodebuild -runFirstLaunch." >&2
             exit 1
           fi
           echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
@@ -84,6 +98,8 @@ jobs:
           missing=()
           command -v xcodegen >/dev/null 2>&1 || missing+=(xcodegen)
           command -v rustup >/dev/null 2>&1 || missing+=(rustup)
+          command -v cargo >/dev/null 2>&1 || missing+=(cargo)
+          command -v gh >/dev/null 2>&1 || missing+=(gh)
           # The system openssl cannot check Ed25519 signatures. verify-ed-signature.sh needs openssl 3.
           has_ed=0
           for candidate in "${QV_OPENSSL:-}" openssl /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
@@ -242,13 +258,14 @@ jobs:
           MARKETING: ${{ steps.version.outputs.MARKETING }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The token reaches git only in this step, through the gh credential helper.
-          gh auth setup-git
+          # The token reaches git only in this step, through a per-command credential helper.
+          # No global git config is written. GIT_CONFIG_GLOBAL points to a job-local file.
+          gitgh=(git -c credential.helper= -c 'credential.helper=!gh auth git-credential')
           # Keep the script from the tag. main can be older than the tag.
           cp scripts/update-cask.sh "$RUNNER_TEMP/update-cask.sh"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin main
+          "${gitgh[@]}" fetch origin main
+          # A stale worktree record can stay from an earlier run.
+          git worktree prune
           # A separate worktree keeps this step safe if the build changed a tracked file.
           git worktree add -B main "$RUNNER_TEMP/main" origin/main
           cd "$RUNNER_TEMP/main"
@@ -262,16 +279,18 @@ jobs:
             echo "Cask already up to date."
             exit 0
           fi
-          git commit -m "cask: quickvault $MARKETING"
-          if ! git push origin main; then
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "cask: quickvault $MARKETING"
+          if ! "${gitgh[@]}" push origin main; then
             echo "Push failed. Retrying once after a rebase."
-            git pull --rebase origin main
-            git push origin main
+            "${gitgh[@]}" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" pull --rebase origin main
+            "${gitgh[@]}" push origin main
           fi
 
       - name: Remove the temporary keychain
         if: always()
         run: |
+          git worktree remove --force "$RUNNER_TEMP/main" || true
+          git worktree prune
           if [ -n "${KEYCHAIN_PATH:-}" ] && [ -e "$KEYCHAIN_PATH" ]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi

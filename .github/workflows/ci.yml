@@ -50,10 +50,22 @@ jobs:
           QV_VAULTWARDEN_URL: http://127.0.0.1:8099
         run: cargo test --workspace --release
 
+  cask:
+    # brew style is a Homebrew developer command. It changes the Homebrew settings,
+    # so it runs on a GitHub-hosted runner and not on the Mac of the maintainer.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the Homebrew cask style
+        run: brew style Casks/quickvault.rb
+
   app:
     # A pull request from a fork must never run code on the maintainer's Mac.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS, quickvault]
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -61,6 +73,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Isolate git from the account of the maintainer
+        # actions/checkout runs first. Every later git call uses only this empty config.
+        # Remove hooks that an earlier job left in the shared workspace.
+        run: |
+          : > "$RUNNER_TEMP/gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_NOSYSTEM=1" >> "$GITHUB_ENV"
+          if [ -d .git/hooks ]; then
+            find .git/hooks -type f ! -name '*.sample' -delete
+          fi
       - name: Select Xcode 27
         # No sudo. The step sets DEVELOPER_DIR for the later steps.
         run: |
@@ -81,7 +103,7 @@ jobs:
             esac
           done
           if [ -z "$dev" ]; then
-            echo "Xcode 27 not found on this runner" >&2
+            echo "Xcode 27 not found on this runner. Install it, or run xcodebuild -runFirstLaunch." >&2
             exit 1
           fi
           echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
@@ -92,18 +114,12 @@ jobs:
           missing=()
           command -v xcodegen >/dev/null 2>&1 || missing+=(xcodegen)
           command -v rustup >/dev/null 2>&1 || missing+=(rustup)
+          command -v cargo >/dev/null 2>&1 || missing+=(cargo)
           if [ "${#missing[@]}" -gt 0 ]; then
             echo "Missing tools on this runner: ${missing[*]}" >&2
             echo "Run on the Mac of the maintainer: brew install ${missing[*]}" >&2
             exit 1
           fi
-      - name: Check the Homebrew cask style
-        run: |
-          if ! command -v brew >/dev/null 2>&1; then
-            echo "Homebrew (brew) not found on this runner. Install it from https://brew.sh" >&2
-            exit 1
-          fi
-          brew style Casks/quickvault.rb
       - name: Check the Rust toolchain and the Apple targets
         run: rustup show
       - name: Build the Rust core
