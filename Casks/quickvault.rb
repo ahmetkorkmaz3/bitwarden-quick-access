@@ -1,6 +1,6 @@
 cask "quickvault" do
-  version "0.2.0"
-  sha256 "748d962ca0e6fccd492de4129e9f1267f8460c506317424b971f5b9083d9546b"
+  version "0.3.0"
+  sha256 "271cde8f1358b8d5761cee2ae3ba0ad72b3358c35e582058bc841007dca31e60"
 
   url "https://github.com/ahmetkorkmaz3/bitwarden-quick-access/releases/download/v#{version}/QuickVault-#{version}.dmg"
   name "QuickVault"
