@@ -38,6 +38,8 @@ final class SearchPanel: NSPanel {
         hasShadow = true
         animationBehavior = .utilityWindow
         setAccessibilityLabel(String(localized: "QuickVault search"))
+        // ⌘Z in the search field: the shared field editor records its edits.
+        (fieldEditor(true, for: nil) as? NSTextView)?.allowsUndo = true
     }
 
     // A borderless window cannot become key by default.
@@ -65,7 +67,13 @@ final class SearchPanel: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        // The item shortcuts come before the text field's own key equivalents.
+        // The edit shortcuts of the search field win when they apply. The app has no Edit
+        // menu (menu bar app), so they are sent to the field editor here.
+        if event.type == .keyDown, let editor = firstResponder as? NSTextView, editor.isFieldEditor,
+           Self.performEditShortcut(event, in: editor) {
+            return true
+        }
+        // Then the item shortcuts.
         if event.type == .keyDown,
            let shortcut = PanelShortcut(
                characters: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags),
@@ -73,6 +81,23 @@ final class SearchPanel: NSPanel {
             return true
         }
         return super.performKeyEquivalent(with: event)
+    }
+
+    /// ⌘X, ⌘V, ⌘A, ⌘Z and ⇧⌘Z always go to the field editor. ⌘C goes there only when
+    /// text is selected; otherwise it is the item's ⌘C.
+    private static func performEditShortcut(_ event: NSEvent, in editor: NSTextView) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let key = (event.charactersIgnoringModifiers ?? "").lowercased()
+        switch (key, flags) {
+        case ("x", [.command]): editor.cut(nil)
+        case ("v", [.command]): editor.paste(nil)
+        case ("a", [.command]): editor.selectAll(nil)
+        case ("z", [.command]): editor.undoManager?.undo()
+        case ("z", [.command, .shift]): editor.undoManager?.redo()
+        case ("c", [.command]) where editor.selectedRange().length > 0: editor.copy(nil)
+        default: return false
+        }
+        return true
     }
 
     /// The frame on `screen`: centred horizontally, the top edge 20% of the screen height

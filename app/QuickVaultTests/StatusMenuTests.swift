@@ -134,7 +134,7 @@ final class StatusMenuTests: XCTestCase {
         state.onOpenPanel = { calls.append("open") }
         state.onAddAccount = { calls.append("add") }
         state.onOpenSettings = { calls.append("settings") }
-        state.onUnlockRequested = { calls.append("unlock \($0.id)") }
+        state.onUnlockRequested = { calls.append("unlock \($0?.id ?? "any")") }
 
         let menu = controller.makeMenu()
         for id in ["openPanel", "addAccount", "settings", "account.a1"] {

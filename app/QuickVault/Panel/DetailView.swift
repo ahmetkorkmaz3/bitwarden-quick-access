@@ -34,7 +34,7 @@ struct DetailView: View {
                         FieldRowView(
                             label: field.localizedLabel,
                             value: model.displayValue(for: field),
-                            isMasked: model.revealed[field.field] == nil,
+                            isMasked: model.displayValue(for: field) == SearchModel.mask,
                             isCopyable: model.isCopyable(field),
                             selected: model.focus == .detail && index == model.selectedField
                         )
@@ -94,8 +94,8 @@ private struct FieldRowView: View {
 }
 
 extension FieldView {
-    /// The label in the user's language. The core gives English labels. A custom field's
-    /// label is its name and stays as it is. Identity and URL fields keep the core's label.
+    /// The label in the user's language, by `field`. The core's English `label` is not
+    /// used, except for a custom field: its name is user data and stays as given.
     var localizedLabel: String {
         switch field {
         case .username: String(localized: "Username")
@@ -107,7 +107,35 @@ extension FieldView {
         case .cardExpiry: String(localized: "Expiration")
         case .sshPrivateKey: String(localized: "Private key")
         case .sshPublicKey: String(localized: "Public key")
-        case .identityField, .custom, .uri: label
+        case .identityField(let name): name.localizedLabel
+        case .uri(let index):
+            index == 0 ? String(localized: "Website") : String(localized: "Website \(Int(index) + 1)")
+        case .custom: label
+        }
+    }
+}
+
+extension IdentityField {
+    var localizedLabel: String {
+        switch self {
+        case .title: String(localized: "Title")
+        case .firstName: String(localized: "First name")
+        case .middleName: String(localized: "Middle name")
+        case .lastName: String(localized: "Last name")
+        case .address1: String(localized: "Address 1")
+        case .address2: String(localized: "Address 2")
+        case .address3: String(localized: "Address 3")
+        case .city: String(localized: "City")
+        case .state: String(localized: "State / Province")
+        case .postalCode: String(localized: "Postal code")
+        case .country: String(localized: "Country")
+        case .company: String(localized: "Company")
+        case .email: String(localized: "Email")
+        case .phone: String(localized: "Phone")
+        case .ssn: String(localized: "Social Security number")
+        case .username: String(localized: "Username")
+        case .passportNumber: String(localized: "Passport number")
+        case .licenseNumber: String(localized: "License number")
         }
     }
 }

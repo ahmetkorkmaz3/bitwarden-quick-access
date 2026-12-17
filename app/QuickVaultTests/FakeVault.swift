@@ -10,6 +10,14 @@ final class FakeVault: VaultAPI {
     var rows: [ItemRow] = []
     /// The details `item(_:)` returns. A missing item throws `unknownItem`.
     var details: [ItemRef: ItemDetail] = [:]
+    /// The values `reveal` returns. A missing value throws `unknownItem`.
+    var fieldValues: [ItemRef: [FieldKey: String]] = [:]
+
+    struct RevealRequest: Equatable {
+        let item: ItemRef
+        let field: FieldKey
+        let purpose: Purpose
+    }
     var syncError: UserFacingError?
 
     private(set) var lockAllCalls = 0
@@ -17,6 +25,7 @@ final class FakeVault: VaultAPI {
     private(set) var syncedAccountIds: [String] = []
     private(set) var searchQueries: [String] = []
     private(set) var itemRequests: [ItemRef] = []
+    private(set) var revealRequests: [RevealRequest] = []
     private(set) var timeoutMinutes: UInt32?
     private(set) var touchCalls = 0
 
@@ -46,7 +55,9 @@ final class FakeVault: VaultAPI {
     }
 
     func reveal(_ ref: ItemRef, field: FieldKey, purpose: Purpose) throws(UserFacingError) -> String {
-        throw .unknownItem
+        revealRequests.append(RevealRequest(item: ref, field: field, purpose: purpose))
+        guard let value = fieldValues[ref]?[field] else { throw .unknownItem }
+        return value
     }
 
     func totp(_ ref: ItemRef) throws(UserFacingError) -> TotpCode { throw .unknownItem }

@@ -40,8 +40,9 @@ final class AppState: ObservableObject {
     var onAddAccount: () -> Void = {}
     /// Opens the settings window (Task 11).
     var onOpenSettings: () -> Void = {}
-    /// Opens the unlock window for a locked account (Task 10).
-    var onUnlockRequested: (AccountView) -> Void = { _ in }
+    /// Opens the unlock window for a locked account (Task 10). `nil`: the window lets the
+    /// user choose the account (the panel's "N locked accounts" hint).
+    var onUnlockRequested: (AccountView?) -> Void = { _ in }
 
     init(vault: any VaultAPI, settings: Settings) {
         self.vault = vault

@@ -231,6 +231,90 @@ final class PanelControllerTests: XCTestCase {
     }
 
     @MainActor
+    private func commandKey(
+        _ characters: String, keyCode: UInt16, _ panel: NSWindow,
+        modifiers: NSEvent.ModifierFlags = [.command]
+    ) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+            windowNumber: panel.windowNumber, context: nil,
+            characters: characters, charactersIgnoringModifiers: characters, isARepeat: false,
+            keyCode: keyCode))
+    }
+
+    /// Runs `body` and puts the general pasteboard's text back afterwards.
+    @MainActor
+    private func withGeneralPasteboard(_ body: (NSPasteboard) throws -> Void) rethrows {
+        let pasteboard = NSPasteboard.general
+        let saved = pasteboard.string(forType: .string)
+        defer {
+            pasteboard.clearContents()
+            if let saved { pasteboard.setString(saved, forType: .string) }
+        }
+        try body(pasteboard)
+    }
+
+    @MainActor
+    func testCmdCWithSelectionCopiesText() throws {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        defer { controller.hide() }
+        let panel = controller.panel
+        XCTAssertTrue(waitUntil { (panel.firstResponder as? NSTextView)?.delegate is NSTextField })
+        let editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        var copies: [FieldKey] = []
+        controller.content.onCopy = { _, field in copies.append(field) }
+        editor.insertText("Item", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(waitUntil { controller.content.query == "Item" })
+        XCTAssertNotNil(controller.content.selectedRow)
+
+        try withGeneralPasteboard { pasteboard in
+            pasteboard.clearContents()
+            // ⌘A selects the query, then ⌘C copies it: no item action runs.
+            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("a", keyCode: 0, panel)))
+            XCTAssertEqual(editor.selectedRange().length, 4)
+            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("c", keyCode: 8, panel)))
+            XCTAssertEqual(pasteboard.string(forType: .string), "Item")
+            XCTAssertEqual(copies, [])
+        }
+
+        // No text selection: ⌘C runs the item action.
+        editor.setSelectedRange(NSRange(location: 4, length: 0))
+        XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("c", keyCode: 8, panel)))
+        XCTAssertEqual(copies, [.password])
+    }
+
+    @MainActor
+    func testCmdVPastesIntoField() throws {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        defer { controller.hide() }
+        let panel = controller.panel
+        XCTAssertTrue(waitUntil { (panel.firstResponder as? NSTextView)?.delegate is NSTextField })
+        try withGeneralPasteboard { pasteboard in
+            pasteboard.clearContents()
+            pasteboard.setString("github", forType: .string)
+            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("v", keyCode: 9, panel)))
+            XCTAssertTrue(waitUntil { controller.content.query == "github" },
+                          "query is \(controller.content.query)")
+            // ⌘Z undoes the paste. (Without real key events the undo steps are not split,
+            // so the test undoes one step only.)
+            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("z", keyCode: 6, panel)))
+            XCTAssertTrue(waitUntil { controller.content.query.isEmpty },
+                          "query is \(controller.content.query)")
+
+            // ⌘A and ⌘X cut the text to the pasteboard.
+            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("v", keyCode: 9, panel)))
+            XCTAssertTrue(waitUntil { controller.content.query == "github" })
+            pasteboard.clearContents()
+            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("a", keyCode: 0, panel)))
+            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("x", keyCode: 7, panel)))
+            XCTAssertTrue(waitUntil { controller.content.query.isEmpty })
+            XCTAssertEqual(pasteboard.string(forType: .string), "github")
+        }
+    }
+
+    @MainActor
     func testShowDoesNotActivateApp() throws {
         // The app that is frontmost stays frontmost: the panel takes the keyboard only.
         // (`NSApp.isActive` turns true while a non-activating panel is key, so the test

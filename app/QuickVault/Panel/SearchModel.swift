@@ -63,17 +63,21 @@ struct FooterHint: Equatable, Identifiable {
 /// - The search runs synchronously on each change of `query` (limit 50, no debounce). The
 ///   core answers in a few milliseconds. The empty query gives the core's order (frequent
 ///   and recent items).
-/// - The model calls only `vault.search` and `vault.item`. The account list comes from
-///   `AppState.accounts`, which the app refreshes.
+/// - The model calls only `vault.search`, `vault.item` and, when a detail loads,
+///   `vault.reveal(purpose: .display)` for the `plain` fields (never guarded, so no
+///   reprompt). The account list comes from `AppState.accounts`, which the app refreshes.
 /// - The item actions (copy, reveal, TOTP, large type, URL) are hooks: the `on...`
 ///   closures. Task 8 sets them. Until then they do nothing.
-/// - `revealed` holds the values shown in clear text (Task 8 fills it). A change of the
-///   selection and the hide of the panel empty it.
+/// - `plainValues` holds the values of the plain fields. `revealed` holds the secret values
+///   the user chose to show (Task 8 fills it). A change of the selection and the hide of
+///   the panel empty both. Secret and password fields stay masked.
 /// - Nothing of an item is logged.
 @MainActor
 final class SearchModel: ObservableObject {
     /// The mask of a hidden value.
     static let mask = "••••••••"
+    /// The text of a plain field whose value could not be read.
+    static let unavailable = "—"
     static let searchLimit: UInt32 = 50
 
     @Published var query = "" {
@@ -85,6 +89,8 @@ final class SearchModel: ObservableObject {
     @Published private(set) var detail: ItemDetail?
     /// The values shown in clear text, by field. Task 8 fills it.
     @Published var revealed: [FieldKey: String] = [:]
+    /// The values of the detail's `plain` fields (`vault.reveal(purpose: .display)`).
+    @Published private(set) var plainValues: [FieldKey: String] = [:]
     @Published private(set) var state: PanelState = .noAccounts
     /// The locked accounts while at least one account is open (the "N locked accounts"
     /// hint).
@@ -104,9 +110,9 @@ final class SearchModel: ObservableObject {
 
     /// "Add an account" was chosen. The default opens the login window (`AppState`).
     var onAddAccountRequested: () -> Void
-    /// An unlock row (or the locked hint) was chosen. The default opens the unlock window
-    /// (`AppState`).
-    var onUnlockRequested: (AccountView) -> Void
+    /// An unlock row was chosen (its account), or the locked hint (`nil`: the unlock window
+    /// lets the user choose). The default opens the unlock window (`AppState`).
+    var onUnlockRequested: (AccountView?) -> Void
     /// Task 8: copies a field of an item. No-op until then.
     var onCopy: (ItemRef, FieldKey) -> Void = { _, _ in }
     /// Task 8: copies the TOTP code. No-op until then.
@@ -143,7 +149,7 @@ final class SearchModel: ObservableObject {
 
     /// The panel hid: forget the shown values and go back to the list.
     func panelDidHide() {
-        revealed = [:]
+        clearValues()
         focus = .list
     }
 
@@ -191,13 +197,32 @@ final class SearchModel: ObservableObject {
 
     func select(_ index: Int) {
         selection = max(0, min(index, rowCount - 1))
-        revealed = [:]
+        clearValues()
         selectedField = 0
         if let row = selectedRow {
             detail = try? appState.vault.item(row.item)
         } else {
             detail = nil
         }
+        loadPlainValues()
+    }
+
+    /// Forgets every shown value: the plain values and the revealed secrets.
+    private func clearValues() {
+        revealed = [:]
+        plainValues = [:]
+    }
+
+    /// Reads the plain fields of the detail. A field that fails shows `unavailable`; the
+    /// other fields still load.
+    private func loadPlainValues() {
+        guard let detail else { return }
+        var values: [FieldKey: String] = [:]
+        for field in detail.fields where field.sensitivity == .plain {
+            values[field.field] = try? appState.vault.reveal(
+                detail.row.item, field: field.field, purpose: .display)
+        }
+        plainValues = values
     }
 
     func moveUp() {
@@ -262,9 +287,10 @@ final class SearchModel: ObservableObject {
         }
     }
 
-    /// The "N locked accounts" hint: unlocks the first locked account.
+    /// The "N locked accounts" hint: the unlock window lets the user choose the account.
     func unlockLockedAccounts() {
-        if let account = lockedAccounts.first { onUnlockRequested(account) }
+        guard !lockedAccounts.isEmpty else { return }
+        onUnlockRequested(nil)
     }
 
     /// A ⌘ shortcut. True when the panel used it (an item is selected).
@@ -342,9 +368,11 @@ final class SearchModel: ObservableObject {
         field.copyable && !isHiddenByOrganization(field)
     }
 
-    /// The text of a field: "Hidden by your organization", the revealed value, or the mask.
+    /// The text of a field: "Hidden by your organization", the value of a plain field
+    /// (`unavailable` if it could not be read), a revealed secret, or the mask.
     func displayValue(for field: FieldView) -> String {
         if isHiddenByOrganization(field) { return String(localized: "Hidden by your organization") }
+        if field.sensitivity == .plain { return plainValues[field.field] ?? Self.unavailable }
         return revealed[field.field] ?? Self.mask
     }
 

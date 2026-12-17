@@ -141,7 +141,7 @@ final class SearchModelTests: XCTestCase {
         var lockedBob = bob
         lockedBob.unlocked = false
         let (_, _, model) = makeModel(accounts: [lockedAlice, lockedBob])
-        var unlockRequests: [AccountView] = []
+        var unlockRequests: [AccountView?] = []
         model.onUnlockRequested = { unlockRequests.append($0) }
 
         model.refresh()
@@ -159,7 +159,7 @@ final class SearchModelTests: XCTestCase {
         lockedBob.unlocked = false
         let (vault, _, model) = makeModel(accounts: [alice, lockedBob])
         vault.rows = [Self.row("1")]
-        var unlockRequests: [AccountView] = []
+        var unlockRequests: [AccountView?] = []
         model.onUnlockRequested = { unlockRequests.append($0) }
 
         model.refresh()
@@ -167,8 +167,9 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(model.rows, [Self.row("1")])
         XCTAssertEqual(model.lockedAccounts, [lockedBob])
 
+        // The hint lets the unlock window choose the account.
         model.unlockLockedAccounts()
-        XCTAssertEqual(unlockRequests, [lockedBob])
+        XCTAssertEqual(unlockRequests, [nil])
     }
 
     func testAccountChangesUpdateState() {
@@ -248,6 +249,94 @@ final class SearchModelTests: XCTestCase {
         let (_, _, multiple) = makeModel(accounts: [alice, bob])
         multiple.refresh()
         XCTAssertTrue(multiple.showsAccountLabel)
+    }
+
+    // MARK: R12: plain field values
+
+    /// A login with a plain username, a password and a plain custom field.
+    private func makePlainModel(
+        values: [FieldKey: String]
+    ) throws -> (FakeVault, SearchModel, ItemDetail) {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let row = Self.row("1")
+        var detail = Self.loginDetail(row)
+        detail.fields.append(
+            FieldView(field: .custom(index: 0), label: "Floor", sensitivity: .plain, copyable: true))
+        vault.rows = [row]
+        vault.details = [row.item: detail]
+        vault.fieldValues = [row.item: values]
+        model.refresh()
+        return (vault, model, try XCTUnwrap(model.detail))
+    }
+
+    func testPlainFieldsShowValues() throws {
+        let (vault, model, detail) = try makePlainModel(
+            values: [.username: "user-1", .custom(index: 0): "4"])
+        XCTAssertEqual(model.plainValues, [.username: "user-1", .custom(index: 0): "4"])
+        XCTAssertEqual(model.displayValue(for: detail.fields[0]), "user-1")
+        XCTAssertEqual(model.displayValue(for: detail.fields[3]), "4")
+        let item = detail.row.item
+        XCTAssertEqual(vault.revealRequests, [
+            .init(item: item, field: .username, purpose: .display),
+            .init(item: item, field: .custom(index: 0), purpose: .display),
+        ])
+    }
+
+    func testSecretFieldsStayMasked() throws {
+        let (vault, model, detail) = try makePlainModel(
+            values: [.username: "user-1", .password: "test-secret", .notes: "test-note"])
+        let password = try XCTUnwrap(detail.fields.first { $0.field == .password })
+        let notes = try XCTUnwrap(detail.fields.first { $0.field == .notes })
+        XCTAssertEqual(model.displayValue(for: password), SearchModel.mask)
+        XCTAssertEqual(model.displayValue(for: notes), SearchModel.mask)
+        XCTAssertFalse(vault.revealRequests.contains { $0.field == .password || $0.field == .notes })
+        XCTAssertNil(model.plainValues[.password])
+    }
+
+    func testPlainRevealErrorShowsDashAndKeepsOthers() throws {
+        // The username has no value: the fake throws for it.
+        let (_, model, detail) = try makePlainModel(values: [.custom(index: 0): "4"])
+        XCTAssertEqual(model.displayValue(for: detail.fields[0]), SearchModel.unavailable)
+        XCTAssertEqual(model.displayValue(for: detail.fields[3]), "4")
+        XCTAssertEqual(model.displayValue(for: detail.fields[1]), SearchModel.mask)
+    }
+
+    func testHideClearsPlainValues() throws {
+        let (vault, model, _) = try makePlainModel(values: [.username: "user-1"])
+        XCTAssertFalse(model.plainValues.isEmpty)
+        model.panelDidHide()
+        XCTAssertTrue(model.plainValues.isEmpty)
+        XCTAssertTrue(model.revealed.isEmpty)
+
+        // A selection change clears and reloads them.
+        let second = Self.row("2")
+        vault.rows.append(second)
+        vault.details[second.item] = Self.loginDetail(second)
+        model.refresh()
+        model.moveDown()
+        XCTAssertTrue(model.plainValues.isEmpty)
+    }
+
+    // MARK: R14: field labels
+
+    func testFieldLabelsAreLocalizedByKey() {
+        func label(_ key: FieldKey, _ core: String = "core label") -> String {
+            FieldView(field: key, label: core, sensitivity: .plain, copyable: true).localizedLabel
+        }
+        XCTAssertEqual(label(.username), String(localized: "Username"))
+        XCTAssertEqual(label(.password), String(localized: "Password"))
+        XCTAssertEqual(label(.totp), String(localized: "Authenticator key"))
+        XCTAssertEqual(label(.cardExpiry), String(localized: "Expiration"))
+        XCTAssertEqual(label(.identityField(name: .firstName)), String(localized: "First name"))
+        XCTAssertEqual(label(.identityField(name: .passportNumber)), String(localized: "Passport number"))
+        XCTAssertEqual(label(.uri(index: 0)), String(localized: "Website"))
+        XCTAssertEqual(label(.uri(index: 1)), String(localized: "Website \(2)"))
+        XCTAssertEqual(label(.sshPublicKey), String(localized: "Public key"))
+        // A custom field's name is user data: it stays as given.
+        XCTAssertEqual(label(.custom(index: 0), "Kapı kodu"), "Kapı kodu")
+        // English values (the tests run in English).
+        XCTAssertEqual(label(.identityField(name: .postalCode)), "Postal code")
+        XCTAssertEqual(label(.uri(index: 2)), "Website 3")
     }
 
     func testShortcutMapping() {
