@@ -16,7 +16,7 @@ defaults:
 
 jobs:
   release:
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, quickvault]
     # Secrets come from the "release" environment. It allows only the tags v*.*.*.
     environment: release
     env:
@@ -53,23 +53,56 @@ jobs:
           scripts/version.sh "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Select Xcode 27
+        # No sudo. The step sets DEVELOPER_DIR for the later steps.
         run: |
-          xcode=""
-          for candidate in /Applications/Xcode_27*.app; do
-            [ -d "$candidate" ] && xcode="$candidate"
+          dev=""
+          candidates=()
+          current="$(xcode-select -p 2>/dev/null || true)"
+          if [ -n "$current" ]; then
+            candidates+=("${current%/Contents/Developer}")
+          fi
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] && candidates+=("$app")
           done
-          if [ -z "$xcode" ]; then
-            echo "Xcode 27 not found on the runner" >&2
+          for app in "${candidates[@]}"; do
+            [ -d "$app/Contents/Developer" ] || continue
+            first="$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version 2>/dev/null | head -n 1 || true)"
+            case "$first" in
+              "Xcode 27"*) dev="$app/Contents/Developer"; break ;;
+            esac
+          done
+          if [ -z "$dev" ]; then
+            echo "Xcode 27 not found on this runner" >&2
             exit 1
           fi
-          sudo xcode-select -s "$xcode"
-          xcodebuild -version
+          echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+          echo "Selected $dev"
 
-      - name: Install the Rust toolchain and the Apple targets
+      - name: Check the tools on the runner
+        # No brew install here. It would change the Homebrew of the maintainer.
+        run: |
+          missing=()
+          command -v xcodegen >/dev/null 2>&1 || missing+=(xcodegen)
+          command -v rustup >/dev/null 2>&1 || missing+=(rustup)
+          # The system openssl cannot check Ed25519 signatures. verify-ed-signature.sh needs openssl 3.
+          has_ed=0
+          for candidate in "${QV_OPENSSL:-}" openssl /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+            [ -n "$candidate" ] || continue
+            command -v "$candidate" >/dev/null 2>&1 || continue
+            if "$candidate" list -public-key-algorithms 2>/dev/null | grep -qi 'ED25519'; then
+              has_ed=1
+              break
+            fi
+          done
+          [ "$has_ed" -eq 1 ] || missing+=(openssl@3)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Missing tools on this runner: ${missing[*]}" >&2
+            echo "Run on the Mac of the maintainer: brew install ${missing[*]}" >&2
+            exit 1
+          fi
+
+      - name: Check the Rust toolchain and the Apple targets
         run: rustup show
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
 
       - name: Build the Rust core
         run: scripts/build-core.sh release
@@ -104,12 +137,6 @@ jobs:
           keychain="$RUNNER_TEMP/qv-release.keychain-db"
           kcpass="$(openssl rand -base64 24)"
           echo "::add-mask::$kcpass"
-          # Save the old search list. The cleanup step restores it.
-          # The helper accepts only absolute paths of existing files. If one entry is bad,
-          # the step stops BEFORE it changes the list.
-          . scripts/tests/keychain-list-lib.sh
-          qv_keychains_save || { echo "::error::Keychain list is not safe to change. The list was not touched."; exit 1; }
-          printf '%s\n' "${QV_KC_SAVED[@]}" > "$RUNNER_TEMP/keychains.orig"
           echo "KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
 
           # Why secrets are on the command line: "security import" has no stdin option for -P.
@@ -125,8 +152,7 @@ jobs:
           rm -f "$p12"
 
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$keychain" >/dev/null
-          # make-dmg.sh signs without --keychain, so the keychain joins the search list.
-          qv_keychains_add "$keychain"
+          # The keychain is NOT added to the search list. The signing scripts get it with --keychain.
 
       - name: Sign the app
         run: |
@@ -161,12 +187,8 @@ jobs:
           MARKETING: ${{ steps.version.outputs.MARKETING }}
         run: |
           mkdir -p build/release
-          scripts/make-dmg.sh build/dd/Build/Products/Release/QuickVault.app "$MARKETING" build/release "$CERT_NAME"
+          scripts/make-dmg.sh build/dd/Build/Products/Release/QuickVault.app "$MARKETING" build/release "$CERT_NAME" "$KEYCHAIN_PATH"
           ls -l build/release
-
-      - name: Install openssl 3
-        # The system openssl cannot check Ed25519 signatures.
-        run: brew install openssl@3
 
       - name: Download the Sparkle tools
         run: |
@@ -250,23 +272,7 @@ jobs:
       - name: Remove the temporary keychain
         if: always()
         run: |
-          restore_failed=0
-          if [ -f "$RUNNER_TEMP/keychains.orig" ]; then
-            # Restore only a validated, non-empty list. Else leave the list as it is.
-            . scripts/tests/keychain-list-lib.sh
-            if QV_KC_SAVED_TEXT="$(qv_keychains_parse < "$RUNNER_TEMP/keychains.orig")"; then
-              QV_KC_SAVED=()
-              while IFS= read -r line; do
-                QV_KC_SAVED+=("$line")
-              done <<< "$QV_KC_SAVED_TEXT"
-              qv_keychains_restore || { echo "::error::The keychain list did not restore."; restore_failed=1; }
-            else
-              echo "::error::Saved keychain list is not valid. The list was not restored."
-              restore_failed=1
-            fi
-          fi
           if [ -n "${KEYCHAIN_PATH:-}" ] && [ -e "$KEYCHAIN_PATH" ]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi
           rm -f "$RUNNER_TEMP/qv-signing.p12"
-          exit "$restore_failed"

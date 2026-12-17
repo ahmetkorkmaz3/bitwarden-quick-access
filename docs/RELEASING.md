@@ -10,6 +10,36 @@ This runbook is for the maintainer. Do each step in order.
 2. Open "Code security".
 3. Turn on "Private vulnerability reporting".
 
+### Set up the self-hosted runner
+
+The macOS jobs run on your Mac. The GitHub macOS image has no Xcode 27.
+The jobs use the labels `self-hosted`, `macOS`, and `quickvault`.
+
+Prerequisites:
+
+1. Install Xcode 27 in `/Applications`.
+2. Run `brew install xcodegen openssl@3 actionlint`.
+3. Install rustup. Add the two Apple targets: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
+
+Steps:
+
+1. Open the repository settings on GitHub. Open "Actions", then "Runners".
+2. Click "New self-hosted runner". Choose "macOS" and the architecture of your Mac.
+3. Run the download commands that GitHub shows.
+4. Run the `./config.sh` command that GitHub shows.
+5. Enter `quickvault` when `config.sh` asks for labels.
+6. Run `./run.sh` in a terminal to start the runner.
+7. Or run `./svc.sh install` and then `./svc.sh start`. The runner then runs in the background.
+
+Security notes:
+
+- The runner runs jobs as your user account. A job can read the files of that account.
+- Keep the repository private.
+- Before you make the repository public, open "Settings", "Actions", "General". Set "Require approval for all external contributors".
+- The CI workflow does not run pull requests from forks on your Mac.
+- Stop the runner when you do not need it.
+- The workflows never change your keychain search list. They never use `sudo`. They never run `brew install`.
+
 ### Make the signing certificate
 
 1. Choose a folder outside the repository. Example: `~/quickvault-secrets`.

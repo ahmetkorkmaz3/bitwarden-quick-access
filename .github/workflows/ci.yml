@@ -51,27 +51,61 @@ jobs:
         run: cargo test --workspace --release
 
   app:
-    runs-on: macos-latest
+    # A pull request from a fork must never run code on the maintainer's Mac.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, quickvault]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Select Xcode 27
+        # No sudo. The step sets DEVELOPER_DIR for the later steps.
         run: |
-          xcode=""
-          for candidate in /Applications/Xcode_27*.app; do
-            [ -d "$candidate" ] && xcode="$candidate"
+          dev=""
+          candidates=()
+          current="$(xcode-select -p 2>/dev/null || true)"
+          if [ -n "$current" ]; then
+            candidates+=("${current%/Contents/Developer}")
+          fi
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] && candidates+=("$app")
           done
-          if [ -z "$xcode" ]; then
-            echo "Xcode 27 not found on the runner" >&2
+          for app in "${candidates[@]}"; do
+            [ -d "$app/Contents/Developer" ] || continue
+            first="$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version 2>/dev/null | head -n 1 || true)"
+            case "$first" in
+              "Xcode 27"*) dev="$app/Contents/Developer"; break ;;
+            esac
+          done
+          if [ -z "$dev" ]; then
+            echo "Xcode 27 not found on this runner" >&2
             exit 1
           fi
-          sudo xcode-select -s "$xcode"
-          xcodebuild -version
+          echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+          echo "Selected $dev"
+      - name: Check the tools on the runner
+        # No brew install here. It would change the Homebrew of the maintainer.
+        run: |
+          missing=()
+          command -v xcodegen >/dev/null 2>&1 || missing+=(xcodegen)
+          command -v rustup >/dev/null 2>&1 || missing+=(rustup)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Missing tools on this runner: ${missing[*]}" >&2
+            echo "Run on the Mac of the maintainer: brew install ${missing[*]}" >&2
+            exit 1
+          fi
       - name: Check the Homebrew cask style
-        run: brew style Casks/quickvault.rb
-      - name: Install the Rust toolchain and the Apple targets
+        run: |
+          if ! command -v brew >/dev/null 2>&1; then
+            echo "Homebrew (brew) not found on this runner. Install it from https://brew.sh" >&2
+            exit 1
+          fi
+          brew style Casks/quickvault.rb
+      - name: Check the Rust toolchain and the Apple targets
         run: rustup show
-      - name: Install XcodeGen
-        run: brew install xcodegen
       - name: Build the Rust core
         run: scripts/build-core.sh release
       - name: Test the app
