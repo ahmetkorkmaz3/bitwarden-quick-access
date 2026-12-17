@@ -11,6 +11,9 @@ import QuickVaultCore
 final class StatusItemController: NSObject, NSMenuDelegate {
     static let lockedSymbol = "lock.fill"
     static let unlockedSymbol = "lock.open.fill"
+    /// The menu bar icons in the asset catalog (template images).
+    static let unlockedIcon = "StatusIcon"
+    static let lockedIcon = "StatusIconLocked"
 
     private let appState: AppState
     /// `nil` while the app has no updater (no signing key): the menu item stays off.
@@ -18,8 +21,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var cancellables = Set<AnyCancellable>()
 
-    /// The SF Symbol the icon shows now.
-    private(set) var iconSymbolName = StatusItemController.lockedSymbol
+    /// The asset name of the icon the status item shows now.
+    private(set) var iconName = StatusItemController.lockedIcon
 
     init(appState: AppState, updater: (any AppUpdating)? = nil) {
         self.appState = appState
@@ -35,7 +38,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     /// Puts the item in the menu bar. (The tests do not call it: they test `makeMenu()`
-    /// and `iconSymbolName` without a status item.)
+    /// and `iconName` without a status item.)
     func install() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
@@ -195,13 +198,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private func updateIcon(anyUnlocked: Bool) {
-        iconSymbolName = anyUnlocked ? Self.unlockedSymbol : Self.lockedSymbol
+        iconName = anyUnlocked ? Self.unlockedIcon : Self.lockedIcon
         guard let button = statusItem?.button else { return }
         let description = anyUnlocked
             ? String(localized: "QuickVault, an account is unlocked")
             : String(localized: "QuickVault, all accounts are locked")
-        let image = NSImage(systemSymbolName: iconSymbolName, accessibilityDescription: description)
+        let image = NSImage(named: iconName)
         image?.isTemplate = true
+        image?.accessibilityDescription = description
         button.image = image
         button.setAccessibilityLabel(description)
     }

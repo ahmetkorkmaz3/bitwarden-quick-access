@@ -46,6 +46,18 @@ final class ThemeTests: XCTestCase {
         }
     }
 
+    func testStatusIconsAreTemplates() throws {
+        for name in [StatusItemController.unlockedIcon, StatusItemController.lockedIcon] {
+            let image = try XCTUnwrap(NSImage(named: name), name)
+            XCTAssertTrue(image.isTemplate, name)
+        }
+    }
+
+    func testAppIconIsInBundle() {
+        XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "CFBundleIconName") as? String, "AppIcon")
+        XCTAssertNotNil(NSImage(named: "AppIcon"))
+    }
+
     func testKindTintsAreDistinct() {
         let kinds: [ItemKind] = [.login, .card, .secureNote, .identity, .sshKey, .other]
         XCTAssertEqual(Set(kinds.map(\.tintAssetName)).count, kinds.count)
