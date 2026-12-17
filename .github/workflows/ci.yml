@@ -103,6 +103,9 @@ jobs:
         run: scripts/build-core.sh release
       - name: Test the app
         working-directory: app
+        env:
+          # The virtual Mac has no usable Secure Enclave. See SecureEnclaveBoxTests.
+          TEST_RUNNER_QV_NO_SECURE_ENCLAVE: "1"
         run: |
           xcodegen generate
           xcodebuild -project QuickVault.xcodeproj -scheme QuickVault -destination 'platform=macOS' test

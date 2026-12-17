@@ -9,6 +9,11 @@ import XCTest
 final class SecureEnclaveBoxTests: XCTestCase {
     func testMakesKeyAndSealsWithoutPrompt() throws {
         try XCTSkipUnless(SecureEnclave.isAvailable, "No Secure Enclave on this Mac")
+        // GitHub-hosted runners are virtual Macs: isAvailable is true, but no key can be made.
+        // CI sets TEST_RUNNER_QV_NO_SECURE_ENCLAVE=1 (xcodebuild removes the TEST_RUNNER_ prefix).
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["QV_NO_SECURE_ENCLAVE"] == "1",
+            "No usable Secure Enclave on this runner")
         let createdAt = Date(timeIntervalSince1970: 1_800_000_000)
         var box: SecureEnclaveBox? = try SecureEnclaveBox(accountId: "a1", createdAt: createdAt)
         let key = Data((0..<64).map { UInt8($0) })
