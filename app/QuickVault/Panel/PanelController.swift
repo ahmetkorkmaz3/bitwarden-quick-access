@@ -24,8 +24,9 @@ final class PanelController {
     /// The idle check (`LockMonitor.tick`). It runs at each show, before `vault.touch()`, so
     /// an idle timeout that ended locks the account instead of a restart (M-1).
     var idleCheck: () -> Void = {}
-    /// Reads the frontmost app and the browser's page URL at each show.
-    private let contextReader: any ContextReading
+    /// Reads the frontmost app and the browser's page URL at each show. The fill reads the
+    /// page URL again with it.
+    let contextReader: any ContextReading
     /// The read of the page URL of the current show. A hide cancels it.
     private var pageURLTask: Task<Void, Never>?
 

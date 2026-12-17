@@ -735,3 +735,143 @@ extension SearchModelTests {
         XCTAssertEqual(vault.searchQueries.count, searches)
     }
 }
+
+// MARK: Fill (Plan 4 Task 5)
+
+extension SearchModelTests {
+    private static let fillTarget = FillTarget(
+        pid: 777, bundleId: "com.example.app", appName: "Example", browser: nil)
+
+    private struct FillRequest: Equatable {
+        let item: ItemRef
+        let mode: FillMode
+        let target: FillTarget
+    }
+
+    /// A model with a login (with TOTP), a login without TOTP and a card.
+    private func makeFillModel(
+        target: FillTarget?
+    ) -> (SearchModel, [ItemRow], () -> [FillRequest], () -> [FieldKey]) {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let login = Self.row("1", totp: true)
+        let plain = Self.row("2")
+        let card = Self.row("3", kind: .card)
+        vault.rows = [login, plain, card]
+        vault.details = [
+            login.item: Self.loginDetail(login),
+            plain.item: Self.loginDetail(plain),
+            card.item: ItemDetail(
+                row: card, uris: [],
+                fields: [FieldView(field: .cardNumber, label: "Number", sensitivity: .secret, copyable: true)],
+                viewPassword: true),
+        ]
+        var fills: [FillRequest] = []
+        var copies: [FieldKey] = []
+        model.onFill = { fills.append(FillRequest(item: $0, mode: $1, target: $2)) }
+        model.onCopy = { _, field in copies.append(field) }
+        model.panelDidShow(target: target)
+        return (model, [login, plain, card], { fills }, { copies })
+    }
+
+    func testEnterFillsWhenTargetExists() {
+        let (model, rows, fills, copies) = makeFillModel(target: Self.fillTarget)
+        XCTAssertTrue(model.canFill)
+
+        model.performDefaultAction()
+
+        XCTAssertEqual(fills(), [FillRequest(item: rows[0].item, mode: .login, target: Self.fillTarget)])
+        XCTAssertEqual(copies(), [])
+
+        // A card: Enter copies, as before.
+        model.moveDown()
+        model.moveDown()
+        XCTAssertFalse(model.canFill)
+        model.performDefaultAction()
+        XCTAssertEqual(fills().count, 1)
+        XCTAssertEqual(copies(), [.cardNumber])
+
+        // The detail has the focus: Enter copies the selected field.
+        model.moveUp()
+        model.moveUp()
+        model.focusDetail()
+        model.performDefaultAction()
+        XCTAssertEqual(fills().count, 1)
+        XCTAssertEqual(copies(), [.cardNumber, .username])
+
+        // No target (QuickVault itself was front): Enter copies the password.
+        let (noTarget, _, noFills, noCopies) = makeFillModel(target: nil)
+        XCTAssertFalse(noTarget.canFill)
+        noTarget.performDefaultAction()
+        XCTAssertEqual(noFills(), [])
+        XCTAssertEqual(noCopies(), [.password])
+    }
+
+    func testFillShortcuts() {
+        XCTAssertEqual(PanelShortcut(characters: "\r", modifiers: [.command]), .fillAndSubmit)
+        XCTAssertEqual(PanelShortcut(characters: "\r", modifiers: [.option]), .fillTOTP)
+        XCTAssertEqual(PanelShortcut(characters: "\u{3}", modifiers: [.command]), .fillAndSubmit)
+        XCTAssertNil(PanelShortcut(characters: "\r", modifiers: []))
+        XCTAssertNil(PanelShortcut(characters: "\r", modifiers: [.command, .option]))
+
+        let (model, rows, fills, copies) = makeFillModel(target: Self.fillTarget)
+        XCTAssertTrue(model.handle(.fillAndSubmit))
+        XCTAssertTrue(model.handle(.fillTOTP))
+        XCTAssertEqual(fills(), [
+            FillRequest(item: rows[0].item, mode: .loginAndSubmit, target: Self.fillTarget),
+            FillRequest(item: rows[0].item, mode: .totp, target: Self.fillTarget),
+        ])
+
+        // ⌥↩ on a row without TOTP does nothing.
+        model.moveDown()
+        model.handle(.fillTOTP)
+        XCTAssertEqual(fills().count, 2)
+        XCTAssertEqual(copies(), [])
+
+        // No target: the fill shortcuts do nothing.
+        let (noTarget, _, noFills, noCopies) = makeFillModel(target: nil)
+        noTarget.handle(.fillAndSubmit)
+        noTarget.handle(.fillTOTP)
+        XCTAssertEqual(noFills(), [])
+        XCTAssertEqual(noCopies(), [])
+    }
+
+    func testFooterShowsFillHints() {
+        let (model, _, _, _) = makeFillModel(target: Self.fillTarget)
+        let hints = model.footerHints
+        XCTAssertEqual(Array(hints.prefix(4)), [
+            FooterHint(keys: "↩", title: String(localized: "Fill")),
+            FooterHint(keys: "⌘↩", title: String(localized: "Fill and submit")),
+            FooterHint(keys: "⌥↩", title: String(localized: "Fill code")),
+            FooterHint(keys: "⌘C", title: String(localized: "Copy password")),
+        ])
+
+        // No TOTP: no code hint.
+        model.moveDown()
+        XCTAssertFalse(model.footerHints.contains { $0.keys == "⌥↩" })
+        XCTAssertTrue(model.footerHints.contains { $0.keys == "⌘↩" })
+
+        // No target: the hints of Plan 3.
+        let (noTarget, _, _, _) = makeFillModel(target: nil)
+        XCTAssertEqual(noTarget.footerHints.first, FooterHint(keys: "↩", title: String(localized: "Copy password")))
+        XCTAssertFalse(noTarget.footerHints.contains { $0.keys == "⌘↩" })
+    }
+
+    /// A notice with a button stays until the panel hides.
+    func testNoticeWithActionStaysUntilHide() {
+        let (_, state, _) = makeModel(accounts: [alice])
+        let clock = ManualClock()
+        let model = SearchModel(appState: state, clock: clock)
+        model.panelDidShow(target: nil)
+        var performed = 0
+        model.showNotice("Message", action: NoticeAction(title: "Button") { performed += 1 })
+
+        clock.advance(by: .seconds(30))
+        XCTAssertEqual(model.notice, "Message")
+        model.noticeAction?.perform()
+        XCTAssertEqual(performed, 1)
+
+        model.panelDidHide()
+        XCTAssertNil(model.notice)
+        XCTAssertNil(model.noticeAction)
+    }
+}

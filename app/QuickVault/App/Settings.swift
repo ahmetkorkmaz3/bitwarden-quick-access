@@ -3,13 +3,16 @@ import Foundation
 /// The user's settings, kept in `UserDefaults`.
 ///
 /// `UserDefaults` holds settings only: never item data, never a secret (plan, Global
-/// Constraints). The defaults are the plan's: Cmd+Shift+Space, 15 minutes, 90 seconds.
+/// Constraints). The defaults are the plan's: Cmd+Shift+Space, 15 minutes, 90 seconds, and
+/// the TOTP code is copied after a fill.
 struct Settings: Equatable, Sendable {
     var hotkey: KeyCombo = .defaultCombo
     var lockTimeoutMinutes: Int = 15
     var clipboardSeconds: Int = 90
     var touchIDEnabled: Bool = false
     var startAtLogin: Bool = false
+    /// After a fill of an item with TOTP, the code is copied (the next page asks for it).
+    var copyTOTPAfterFill: Bool = true
 
     /// The lock timeout choices of the settings window (Task 11), in minutes.
     static let lockTimeoutOptions = [1, 5, 15, 30, 60, 240]
@@ -22,6 +25,7 @@ struct Settings: Equatable, Sendable {
         static let clipboardSeconds = "clipboardSeconds"
         static let touchIDEnabled = "touchIDEnabled"
         static let startAtLogin = "startAtLogin"
+        static let copyTOTPAfterFill = "copyTOTPAfterFill"
     }
 
     /// Reads the settings. A missing, unreadable or unknown value gives its default.
@@ -45,6 +49,9 @@ struct Settings: Equatable, Sendable {
         if let enabled = defaults.object(forKey: Key.startAtLogin) as? Bool {
             settings.startAtLogin = enabled
         }
+        if let enabled = defaults.object(forKey: Key.copyTOTPAfterFill) as? Bool {
+            settings.copyTOTPAfterFill = enabled
+        }
         return settings
     }
 
@@ -56,5 +63,6 @@ struct Settings: Equatable, Sendable {
         defaults.set(clipboardSeconds, forKey: Key.clipboardSeconds)
         defaults.set(touchIDEnabled, forKey: Key.touchIDEnabled)
         defaults.set(startAtLogin, forKey: Key.startAtLogin)
+        defaults.set(copyTOTPAfterFill, forKey: Key.copyTOTPAfterFill)
     }
 }

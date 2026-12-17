@@ -204,6 +204,10 @@ final class SettingsModel: ObservableObject {
         update { $0.clipboardSeconds = seconds }
     }
 
+    func setCopyTOTPAfterFill(_ enabled: Bool) {
+        update { $0.copyTOTPAfterFill = enabled }
+    }
+
     var touchIDUnavailableMessage: String? {
         isTouchIDAvailable ? nil : String(localized: "Touch ID is not available on this Mac.")
     }

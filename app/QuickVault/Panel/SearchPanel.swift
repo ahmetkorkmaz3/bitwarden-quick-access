@@ -16,7 +16,7 @@ final class SearchPanel: NSPanel {
     var onCancel: () -> Void = {}
     /// The panel lost the keyboard (a click in another app or in a window of this app).
     var onResignKey: () -> Void = {}
-    /// A ⌘ shortcut of the panel (`PanelShortcut`). Returns true when it was used.
+    /// A shortcut of the panel (`PanelShortcut`). Returns true when it was used.
     var onShortcut: (PanelShortcut) -> Bool = { _ in false }
     /// Runs an edit command in the search field's editor. The tests replace it with a spy,
     /// so they never touch the user's pasteboard.
@@ -66,6 +66,17 @@ final class SearchPanel: NSPanel {
         if event.type == .keyDown, event.keyCode == UInt16(kVK_Escape),
            !((firstResponder as? NSTextInputClient)?.hasMarkedText() ?? false) {
             onCancel()
+            return
+        }
+        // ⌘↩ and ⌥↩ fill. They are taken here: the field editor would otherwise put a line
+        // break into the query (⌥↩) or drop the key (⌘↩). Plain ↩ stays with the field
+        // (`SearchField`), so an input method can still use it.
+        if event.type == .keyDown,
+           !((firstResponder as? NSTextInputClient)?.hasMarkedText() ?? false),
+           let shortcut = PanelShortcut(
+               characters: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags),
+           shortcut == .fillAndSubmit || shortcut == .fillTOTP {
+            _ = onShortcut(shortcut)
             return
         }
         super.sendEvent(event)

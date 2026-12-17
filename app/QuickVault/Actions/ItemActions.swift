@@ -213,7 +213,8 @@ final class ItemActions {
     /// Runs `body`. On `repromptRequired` asks for the reprompt and runs it once more. Any
     /// error shows its fixed message in the panel and gives `nil`. A reprompt that the user
     /// cancelled gives `nil` and shows nothing. One that the app stopped shows a fixed message.
-    private func withReprompt<Value>(
+    /// The fill (`FillController`) uses it too.
+    func withReprompt<Value>(
         _ item: ItemRef, _ body: () throws(UserFacingError) -> Value
     ) async -> Value? {
         do {
@@ -287,37 +288,63 @@ final class ItemActions {
     }
 }
 
-/// The short "Copied" note after a copy: a small HUD near the panel's place for 1 second.
-/// It never takes the keyboard or the mouse and does not activate the app, so the user's
-/// app keeps the focus for ⌘V.
+/// The short HUD of the app: "Copied" near the panel's place after a copy (1 second), or a
+/// fill's message at the screen's center when the panel is hidden. It never takes the
+/// keyboard or the mouse and does not activate the app, so the user's app keeps the focus.
+/// Its text is a fixed message, never item data.
 @MainActor
 final class CopiedHUD {
     static let duration: Duration = .seconds(1)
+    /// How long a message stays: it is longer than "Copied" and must be read.
+    static let messageDuration: Duration = .seconds(3)
+    private static let minSize = NSSize(width: 160, height: 56)
+    private static let maxTextWidth: CGFloat = 380
     private var window: NSPanel?
+    private var label: NSTextField?
     private var hideTask: Task<Void, Never>?
 
+    /// Shows "Copied" for `duration`.
     func show(near frame: NSRect) {
+        show(String(localized: "Copied"), near: frame, for: Self.duration)
+    }
+
+    /// Shows `text` centred on `frame` for `duration`.
+    func show(_ text: String, near frame: NSRect, for duration: Duration = messageDuration) {
         hideTask?.cancel()
-        let window = self.window ?? Self.makeWindow()
+        let window = self.window ?? makeWindow()
         self.window = window
-        let size = window.frame.size
+        label?.stringValue = text
+        window.setAccessibilityLabel(text)
+        let size = fittingSize()
+        window.setContentSize(size)
         window.setFrameOrigin(NSPoint(
             x: (frame.midX - size.width / 2).rounded(),
             y: (frame.midY - size.height / 2).rounded()))
         window.orderFrontRegardless()
         NSAccessibility.post(
             element: window, notification: .announcementRequested,
-            userInfo: [.announcement: String(localized: "Copied")])
+            userInfo: [.announcement: text])
         hideTask = Task { @MainActor [weak window] in
-            try? await Task.sleep(for: Self.duration)
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             window?.orderOut(nil)
         }
     }
 
-    private static func makeWindow() -> NSPanel {
+    /// The window size for the label's text: at least `minSize`, the text wraps at
+    /// `maxTextWidth`.
+    private func fittingSize() -> NSSize {
+        guard let label else { return Self.minSize }
+        label.preferredMaxLayoutWidth = Self.maxTextWidth
+        let text = label.fittingSize
+        return NSSize(
+            width: max(Self.minSize.width, ceil(text.width) + 40),
+            height: max(Self.minSize.height, ceil(text.height) + 28))
+    }
+
+    private func makeWindow() -> NSPanel {
         let window = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 160, height: 56),
+            contentRect: NSRect(origin: .zero, size: Self.minSize),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
@@ -335,7 +362,8 @@ final class CopiedHUD {
         background.wantsLayer = true
         background.layer?.cornerRadius = 12
         background.layer?.masksToBounds = true
-        let label = NSTextField(labelWithString: String(localized: "Copied"))
+        background.autoresizingMask = [.width, .height]
+        let label = NSTextField(wrappingLabelWithString: String(localized: "Copied"))
         label.font = .systemFont(ofSize: 17, weight: .semibold)
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -343,9 +371,10 @@ final class CopiedHUD {
         NSLayoutConstraint.activate([
             label.centerXAnchor.constraint(equalTo: background.centerXAnchor),
             label.centerYAnchor.constraint(equalTo: background.centerYAnchor),
+            label.widthAnchor.constraint(lessThanOrEqualToConstant: Self.maxTextWidth),
         ])
         window.contentView = background
-        window.setAccessibilityLabel(String(localized: "Copied"))
+        self.label = label
         return window
     }
 }

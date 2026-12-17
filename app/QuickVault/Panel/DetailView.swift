@@ -12,7 +12,7 @@ struct DetailView: View {
         content
             .overlay(alignment: .bottom) {
                 if let notice = model.notice {
-                    NoticeView(text: notice)
+                    NoticeView(text: notice, action: model.noticeAction)
                         .padding(10)
                         .transition(.opacity)
                 }
@@ -132,15 +132,24 @@ private struct TotpRowView: View {
 /// A short message over the bottom of the detail.
 private struct NoticeView: View {
     let text: String
+    /// A button after the text ("Open System Settings").
+    let action: NoticeAction?
 
     var body: some View {
-        Text(text)
-            .font(.callout)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(.thickMaterial, in: Capsule())
-            .accessibilityAddTraits(.isStaticText)
-            .accessibilityLabel(text)
+        HStack(spacing: 8) {
+            Text(text)
+                .font(.callout)
+                .accessibilityAddTraits(.isStaticText)
+                .accessibilityLabel(text)
+            if let action {
+                Button(action.title) { action.perform() }
+                    .controlSize(.small)
+                    .accessibilityLabel(action.title)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.thickMaterial, in: Capsule())
     }
 }
 

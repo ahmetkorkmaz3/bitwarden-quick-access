@@ -869,6 +869,23 @@
         }
       }
     },
+    "Copy the verification code after fill" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy the verification code after fill"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Doldurmadan sonra doğrulama kodunu kopyala"
+          }
+        }
+      }
+    },
     "Copy username" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1138,6 +1155,91 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "F%lld"
+          }
+        }
+      }
+    },
+    "Fill" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fill"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Doldur"
+          }
+        }
+      }
+    },
+    "Fill and submit" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fill and submit"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Doldur ve gönder"
+          }
+        }
+      }
+    },
+    "Fill code" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fill code"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kodu doldur"
+          }
+        }
+      }
+    },
+    "Fill on %@?" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fill on %@?"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ sitesine doldurulsun mu?"
+          }
+        }
+      }
+    },
+    "Fill on an unknown site?" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fill on an unknown site?"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bilinmeyen bir siteye doldurulsun mu?"
           }
         }
       }
@@ -1751,6 +1853,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "QuickVault'u Aç"
+          }
+        }
+      }
+    },
+    "Open System Settings" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open System Settings"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sistem Ayarları'nı aç"
           }
         }
       }
@@ -2942,6 +3061,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Sunucu bir hata döndürdü (%lld)."
+          }
+        }
+      }
+    },
+    "The site does not match this login." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The site does not match this login."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Site bu login öğesi ile eşleşmiyor."
           }
         }
       }

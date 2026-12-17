@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelController: PanelController?
     private var clipboard: Clipboard?
     private var itemActions: ItemActions?
+    private var fillController: FillController?
     /// Touch ID unlock and reprompt. The unlock window (Task 10) calls `enroll(account:)`
     /// after a master password unlock and `unlock(account:)` for a locked account.
     private(set) var biometricUnlock: BiometricUnlock?
@@ -74,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The item actions of the panel: the clipboard, the reprompt window (a child of the
-    /// panel), the large type window and the "Copied" note.
+    /// panel), the large type window, the "Copied" note and the fill (Plan 4).
     private func installItemActions(state: AppState, panel: PanelController, biometric: any BiometricVerifier) {
         let clipboard = Clipboard(pasteboard: .general, clock: SystemClock())
         self.clipboard = clipboard
@@ -119,8 +120,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 hud.show(near: panel.panel.frame)
             })
         actions.connectHooks()
-        panel.onHide = { [weak actions] in actions?.panelDidHide() }
         itemActions = actions
+
+        // The fill: its site prompt is a child of the panel, like the reprompt window (R11).
+        let confirmPrompt = FillConfirmPrompt(parent: { [weak panel] in panel?.panel })
+        confirmPrompt.onClose = { [weak panel] lostKey in panel?.auxiliaryWindowDidClose(lostKey: lostKey) }
+        let fill = FillController(
+            appState: state, actions: actions, model: panel.content, clipboard: clipboard,
+            driver: SystemFillDriver(), accessibility: SystemAccessibility(),
+            contextReader: panel.contextReader, confirmer: confirmPrompt,
+            frontmost: SystemFrontmost(),
+            hidePanel: { [weak panel] in panel?.hide() },
+            isPanelVisible: { [weak panel] in panel?.isVisible ?? false },
+            showMessage: { message in
+                guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+                hud.show(message, near: screen.frame)
+            })
+        fill.isPanelKey = { [weak panel] in panel?.panel.isKeyWindow ?? false }
+        panel.content.onFill = { [weak fill] item, mode, target in
+            fill?.start(item, mode: mode, target: target)
+        }
+        fillController = fill
+
+        panel.onHide = { [weak actions] in
+            actions?.panelDidHide()
+            confirmPrompt.cancel()
+        }
     }
 
     /// The login and unlock windows, the lock events and the background sync (Task 10).

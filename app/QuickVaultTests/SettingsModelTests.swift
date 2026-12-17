@@ -279,6 +279,14 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(SettingsModel.clipboardOptions, [30, 60, 90, 120, 300])
     }
 
+    func testCopyTOTPAfterFillChoiceIsSaved() {
+        let model = makeModel()
+        XCTAssertTrue(state.settings.copyTOTPAfterFill)
+        model.setCopyTOTPAfterFill(false)
+        XCTAssertFalse(state.settings.copyTOTPAfterFill)
+        XCTAssertEqual(saved.last?.copyTOTPAfterFill, false)
+    }
+
     func testLockAndSyncSelectedAccount() {
         var synced: [String] = []
         state.onSyncAccount = { synced.append($0) }

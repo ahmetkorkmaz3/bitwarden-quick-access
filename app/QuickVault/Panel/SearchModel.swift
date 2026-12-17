@@ -19,7 +19,8 @@ enum PanelFocus: Equatable {
     case detail
 }
 
-/// The ⌘ shortcuts of the panel (`SearchPanel.performKeyEquivalent`).
+/// The shortcuts of the panel: the ⌘ keys (`SearchPanel.performKeyEquivalent`) and ⌘↩, ⌥↩
+/// (`SearchPanel.sendEvent`).
 enum PanelShortcut: Equatable {
     /// ⌘C: the password or the main secret field.
     case copyPrimary
@@ -33,6 +34,10 @@ enum PanelShortcut: Equatable {
     case openURL
     /// ⌘R: shows or hides the selected field.
     case toggleReveal
+    /// ⌘↩: fills the login and presses Return.
+    case fillAndSubmit
+    /// ⌥↩: fills the TOTP code.
+    case fillTOTP
 
     /// The shortcut of a key press, or `nil`. `characters` is the event's
     /// `charactersIgnoringModifiers` (it follows the keyboard layout).
@@ -45,6 +50,9 @@ enum PanelShortcut: Equatable {
         case ("l", [.command]): self = .largeType
         case ("o", [.command]): self = .openURL
         case ("r", [.command]): self = .toggleReveal
+        // Return, or Enter of the keypad.
+        case ("\r", [.command]), ("\u{3}", [.command]): self = .fillAndSubmit
+        case ("\r", [.option]), ("\u{3}", [.option]): self = .fillTOTP
         default: return nil
         }
     }
@@ -59,6 +67,12 @@ enum TotpDisplay: Equatable {
     case needsReprompt
     /// The code could not be made.
     case unavailable
+}
+
+/// The button of a panel notice ("Open System Settings").
+struct NoticeAction {
+    let title: String
+    let perform: @MainActor () -> Void
 }
 
 /// One hint of the footer: the keys and what they do.
@@ -135,6 +149,9 @@ final class SearchModel: ObservableObject {
     /// A short message in the panel ("Hidden by your organization", an error). It goes away
     /// after `noticeDuration`.
     @Published private(set) var notice: String?
+    /// The button of `notice`, if any. A notice with a button stays until the panel hides or
+    /// another notice comes: the user needs the time to click it.
+    @Published private(set) var noticeAction: NoticeAction?
 
     /// The app that was frontmost when the panel opened (`panelDidShow(target:)`), or `nil`.
     /// Every search carries its context (`searchContext`).
@@ -163,6 +180,9 @@ final class SearchModel: ObservableObject {
     var onOpenURL: (ItemRef, UInt32) -> Void = { _, _ in }
     /// Task 8: shows or hides a field (fills or empties `revealed`). No-op until then.
     var onToggleReveal: (ItemRef, FieldKey) -> Void = { _, _ in }
+    /// Plan 4: fills the item into the target app (`FillController`). The target is passed
+    /// here because `panelDidHide()` forgets it. No-op until the app sets it.
+    var onFill: (ItemRef, FillMode, FillTarget) -> Void = { _, _, _ in }
 
     private let appState: AppState
     private let clock: any ClockProtocol
@@ -279,14 +299,18 @@ final class SearchModel: ObservableObject {
         focus = .list
     }
 
-    /// Shows `text` in the panel for `noticeDuration`.
-    func showNotice(_ text: String) {
+    /// Shows `text` in the panel for `noticeDuration`. With an `action` the notice has a
+    /// button and stays until the panel hides.
+    func showNotice(_ text: String, action: NoticeAction? = nil) {
         noticeTimer?.cancel()
+        noticeTimer = nil
         notice = text
+        noticeAction = action
         // VoiceOver reads the notice (it is a fixed message, never item data).
         NSAccessibility.post(
             element: NSApp as Any, notification: .announcementRequested,
             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        guard action == nil else { return }
         noticeTimer = clock.schedule(after: Self.noticeDuration) { [weak self] in
             self?.clearNotice()
         }
@@ -296,6 +320,7 @@ final class SearchModel: ObservableObject {
         noticeTimer?.cancel()
         noticeTimer = nil
         if notice != nil { notice = nil }
+        if noticeAction != nil { noticeAction = nil }
     }
 
     private func apply(accounts: [AccountView]) {
@@ -498,8 +523,9 @@ final class SearchModel: ObservableObject {
 
     // MARK: Actions
 
-    /// Enter. No account: add one. All locked: unlock the selected account. Otherwise the
-    /// `defaultCopyField` is copied, or the focus moves to the detail.
+    /// Enter. No account: add one. All locked: unlock the selected account. A login with a
+    /// target app (`canFill`) is filled from the list. Otherwise the `defaultCopyField` is
+    /// copied, or the focus moves to the detail.
     func performDefaultAction() {
         switch state {
         case .noAccounts:
@@ -512,6 +538,7 @@ final class SearchModel: ObservableObject {
                 copy(field, of: row)
                 return
             }
+            if fill(.login) { return }
             if let field = defaultCopyField {
                 copy(field, of: row)
             } else {
@@ -566,6 +593,10 @@ final class SearchModel: ObservableObject {
             if let field = targetField, !isHiddenByOrganization(field) {
                 onToggleReveal(row.item, field.field)
             }
+        case .fillAndSubmit:
+            fill(.loginAndSubmit)
+        case .fillTOTP:
+            if row.hasTotp { fill(.totp) }
         }
         return true
     }
@@ -640,6 +671,7 @@ final class SearchModel: ObservableObject {
             ]
         case .ready:
             guard let row = selectedRow else { return [close] }
+            if canFill { return fillFooterHints(row: row) + commonHints(row: row) }
             let enter: String = if focus == .detail {
                 String(localized: "Copy")
             } else {
@@ -650,26 +682,32 @@ final class SearchModel: ObservableObject {
                 default: String(localized: "Show details")
                 }
             }
-            var hints = [
+            return [
                 FooterHint(keys: "↩", title: enter),
                 FooterHint(keys: "⌘C", title: String(localized: "Copy")),
-            ]
-            if detail?.fields.contains(where: { $0.field == .username }) == true {
-                hints.append(FooterHint(keys: "⇧⌘C", title: String(localized: "Copy username")))
-            }
-            if row.hasTotp {
-                hints.append(FooterHint(keys: "⌥⌘C", title: String(localized: "Copy code")))
-            }
-            hints.append(FooterHint(keys: "⌘L", title: String(localized: "Large type")))
-            if detail?.uris.isEmpty == false {
-                hints.append(FooterHint(keys: "⌘O", title: String(localized: "Open URL")))
-            }
-            hints.append(FooterHint(keys: "⌘R", title: String(localized: "Show/Hide")))
-            hints.append(focus == .list
-                ? FooterHint(keys: "→", title: String(localized: "Details"))
-                : FooterHint(keys: "←", title: String(localized: "List")))
-            hints.append(close)
-            return hints
+            ] + commonHints(row: row)
         }
+    }
+
+    /// The hints after ↩ and ⌘C: the other copy keys, large type, URL, show/hide, the detail
+    /// and Esc.
+    private func commonHints(row: ItemRow) -> [FooterHint] {
+        var hints: [FooterHint] = []
+        if detail?.fields.contains(where: { $0.field == .username }) == true {
+            hints.append(FooterHint(keys: "⇧⌘C", title: String(localized: "Copy username")))
+        }
+        if row.hasTotp {
+            hints.append(FooterHint(keys: "⌥⌘C", title: String(localized: "Copy code")))
+        }
+        hints.append(FooterHint(keys: "⌘L", title: String(localized: "Large type")))
+        if detail?.uris.isEmpty == false {
+            hints.append(FooterHint(keys: "⌘O", title: String(localized: "Open URL")))
+        }
+        hints.append(FooterHint(keys: "⌘R", title: String(localized: "Show/Hide")))
+        hints.append(focus == .list
+            ? FooterHint(keys: "→", title: String(localized: "Details"))
+            : FooterHint(keys: "←", title: String(localized: "List")))
+        hints.append(FooterHint(keys: "esc", title: String(localized: "Close")))
+        return hints
     }
 }

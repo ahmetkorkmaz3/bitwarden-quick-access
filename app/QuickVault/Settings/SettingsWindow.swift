@@ -161,6 +161,12 @@ private struct SecuritySettingsView: View {
                 }
             }
             .accessibilityLabel(Text("Clear clipboard after"))
+            Toggle(
+                "Copy the verification code after fill",
+                isOn: Binding(
+                    get: { model.settings.copyTOTPAfterFill },
+                    set: { model.setCopyTOTPAfterFill($0) }))
+                .accessibilityLabel(Text("Copy the verification code after fill"))
             VStack(alignment: .leading, spacing: 4) {
                 Toggle(
                     "Unlock with Touch ID",

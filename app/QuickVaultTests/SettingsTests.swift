@@ -73,4 +73,19 @@ final class SettingsTests: XCTestCase {
             XCTAssertEqual(Settings.load(from: defaults).clipboardSeconds, seconds)
         }
     }
+
+    func testCopyTOTPAfterFillDefaultsOn() {
+        XCTAssertTrue(Settings().copyTOTPAfterFill)
+        XCTAssertTrue(Settings.load(from: defaults).copyTOTPAfterFill)
+        XCTAssertEqual(Settings.Key.copyTOTPAfterFill, "copyTOTPAfterFill")
+
+        var settings = Settings()
+        settings.copyTOTPAfterFill = false
+        settings.save(to: defaults)
+        XCTAssertFalse(Settings.load(from: defaults).copyTOTPAfterFill)
+
+        settings.copyTOTPAfterFill = true
+        settings.save(to: defaults)
+        XCTAssertTrue(Settings.load(from: defaults).copyTOTPAfterFill)
+    }
 }
