@@ -271,9 +271,13 @@ struct SearchField: NSViewRepresentable {
         // states, so the keyboard goes to their own controls.
         let searching = model.state == .ready && model.unlock == nil
         if field.isEnabled != searching { field.isEnabled = searching }
-        let placeholder = searching
-            ? String(localized: "Search vault")
-            : String(localized: "Unlock to search")
+        let placeholder = if searching {
+            String(localized: "Search vault")
+        } else if model.state == .noAccounts {
+            String(localized: "Add an account to search")
+        } else {
+            String(localized: "Unlock to search")
+        }
         if field.placeholderString != placeholder { field.placeholderString = placeholder }
     }
 

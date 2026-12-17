@@ -75,7 +75,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 /// Accounts) over the grouped form of the selected tab. A `TabView` cannot color its icons.
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
-    @State private var tab: SettingsTab = .general
+    @State private var tab: SettingsTab
+
+    init(model: SettingsModel, tab: SettingsTab = .general) {
+        self.model = model
+        _tab = State(initialValue: tab)
+    }
 
     var body: some View {
         VStack(spacing: 0) {

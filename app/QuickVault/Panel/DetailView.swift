@@ -211,9 +211,9 @@ private struct FieldRowView: View {
             }
             Spacer(minLength: 0)
             if selected {
-                Text(isCopyable
-                    ? String(localized: "↩ Copy · ⌘R Show")
-                    : String(localized: "Not copyable"))
+                Text(!isCopyable
+                    ? String(localized: "Not copyable")
+                    : isMasked ? String(localized: "↩ Copy · ⌘R Show") : String(localized: "↩ Copy"))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(isCopyable ? Theme.brand : Theme.textSecondary)
                     .accessibilityHidden(true)
