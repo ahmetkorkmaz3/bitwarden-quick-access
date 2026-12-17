@@ -6,8 +6,8 @@ Spec: `docs/superpowers/specs/2026-12-17-ui-refresh-design.md`
 
 ## Sonuç
 
-- `xcodebuild test`: 348 test çalıştı. 345 test geçti, 0 test başarısız. 3 görüntü testi `QV_SNAPSHOT_DIR` olmadan atlanır.
-- Plan 6 öncesi test sayısı 295. Yeni testler: 50.
+- `xcodebuild test`: 354 test çalıştı. 351 test geçti, 0 test başarısız. 3 görüntü testi `QV_SNAPSHOT_DIR` olmadan atlanır.
+- Plan 6 öncesi test sayısı 295. Yeni testler: 56.
 - Ekran görüntüleri açık ve koyu modda alındı (`build/screenshots/`, git'e girmez).
 
 ## Ekran görüntüsü yöntemi
