@@ -14,6 +14,9 @@ struct HotKeyRecorder: View {
     /// The recording started (true) or stopped (false). The settings release the live
     /// shortcut while it records, so the current combo can be typed too.
     var onRecordingChanged: (Bool) -> Void = { _ in }
+    /// A change stops a running recording (the owner ended it, for example when the app
+    /// resigned active).
+    var stopSignal = 0
 
     @State private var recording = false
     @State private var message: String?
@@ -36,6 +39,7 @@ struct HotKeyRecorder: View {
             }
         }
         .onDisappear(perform: stopRecording)
+        .onChange(of: stopSignal) { stopRecording() }
     }
 
     private func toggleRecording() {

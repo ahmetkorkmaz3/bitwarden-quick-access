@@ -477,4 +477,44 @@ final class LoginModelTests: XCTestCase {
         model.requestClose()
         XCTAssertEqual(closes, 1)
     }
+
+    // MARK: Task 11 fix round 1
+
+    func testLockDuringLoginWithUnlockedAccountFinishesNormally() async {
+        var needsUnlock: [AccountView] = []
+        let model = modelAtCredentials()
+        model.onNeedsUnlock = { needsUnlock.append($0) }
+        login.holdFinish = true
+        // The lock came, but the refreshed account is unlocked: the normal path.
+        listAccountAtFinish(unlocked: true)
+
+        let task = Task { await startPasswordLogin(model) }
+        while !login.isFinishHeld { await Task.yield() }
+        state.lockAll()
+        login.releaseFinish()
+        await task.value
+
+        XCTAssertEqual(finished, ["new-account"], "\"Signed in.\"")
+        XCTAssertTrue(needsUnlock.isEmpty)
+        XCTAssertFalse(model.signedInLocked)
+        XCTAssertNil(model.error)
+    }
+
+    func testResumeEndingLockedClearsSignInAgainWarning() async {
+        let account = FakeVault.account("a1", email: "user@example.test", unlocked: false)
+        vault.accountList = [account]
+        state.refreshAccounts()
+        state.markSessionExpired("a1")
+        var needsUnlock: [AccountView] = []
+        let model = makeModel(resume: account)
+        model.onNeedsUnlock = { needsUnlock.append($0) }
+
+        model.password = "test-password"
+        await model.start()
+
+        XCTAssertEqual(vault.resumedSessions, ["a1"])
+        XCTAssertTrue(model.signedInLocked)
+        XCTAssertEqual(needsUnlock.map(\.id), ["a1"])
+        XCTAssertFalse(state.sessionExpiredAccounts.contains("a1"), "The new session was taken")
+    }
 }

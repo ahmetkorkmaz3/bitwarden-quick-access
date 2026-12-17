@@ -285,4 +285,23 @@ final class SyncSchedulerTests: XCTestCase {
 
         XCTAssertEqual(Array(vault.syncedAccountIds.dropFirst(before)), ["a2"])
     }
+
+    // MARK: Task 11 fix round 1
+
+    func testSyncErrorOfRemovedAccountIsDropped() async throws {
+        setUpScheduler(unlocked: true)
+        vault.holdSyncs = true
+        vault.syncError = .sessionExpired
+        scheduler.sync(accountId: "a1")
+        while vault.heldSyncCount == 0 { await Task.yield() }
+
+        try vault.removeAccount(accountId: "a1")
+        vault.releaseSyncs()
+        await scheduler.waitUntilIdle()
+
+        XCTAssertNotEqual(state.syncStatus, .failed(.sessionExpired), "No \"Sync failed\" for a removed account")
+        XCTAssertNil(state.lastError)
+        XCTAssertFalse(state.sessionExpiredAccounts.contains("a1"))
+        XCTAssertFalse(state.isAccountBusy("a1"))
+    }
 }

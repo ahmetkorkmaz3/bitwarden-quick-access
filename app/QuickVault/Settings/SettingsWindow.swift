@@ -5,27 +5,27 @@ import SwiftUI
 /// The settings window: one instance, a normal titled window with the tabs General,
 /// Security and Accounts.
 ///
-/// Opening it activates the app (unlike the panel). When it closes and no other window of
-/// the app is on screen, the app that was active before is activated again, so no
-/// window-less app stays active.
+/// Opening it activates the app (unlike the panel). When it closes, `WindowActivation`
+/// keeps the app active while another own window or the panel is on screen; otherwise the
+/// app that was active before is activated again, so no window-less app stays active.
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let makeModel: () -> SettingsModel
+    private let activation: WindowActivation
     private var window: NSWindow?
     private var model: SettingsModel?
-    private var previousApp: NSRunningApplication?
 
-    init(makeModel: @escaping () -> SettingsModel) {
+    init(activation: WindowActivation, makeModel: @escaping () -> SettingsModel) {
+        self.activation = activation
         self.makeModel = makeModel
     }
 
     var isOpen: Bool { window != nil }
 
     func show() {
-        rememberPreviousApp()
+        activation.windowWillOpen()
         if let window, let model {
             model.refresh()
-            NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             return
         }
@@ -40,7 +40,6 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.delegate = self
         self.window = window
         self.model = model
-        NSApp.activate(ignoringOtherApps: true)
         window.center()
         window.makeKeyAndOrderFront(nil)
     }
@@ -52,32 +51,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let window, notification.object as? NSWindow === window else { return }
         self.window = nil
+        // A running shortcut recording ends: the live shortcut is registered again.
+        model?.windowWillClose()
         model = nil
-        // The SwiftUI view goes with the window (and stops a running shortcut recording).
+        // The SwiftUI view goes with the window.
         window.contentViewController = nil
-        // The check waits one turn: the closing window is still on screen now.
-        Task { @MainActor [weak self] in
-            // A window opened again in between keeps the app active.
-            guard let self, self.window == nil else { return }
-            let otherWindowOpen = NSApp.windows.contains { candidate in
-                candidate.isVisible && (candidate.styleMask.contains(.titled) || candidate is NSPanel)
-            }
-            if !otherWindowOpen {
-                if let previousApp, !previousApp.isTerminated {
-                    previousApp.activate()
-                } else {
-                    NSApp.deactivate()
-                }
-            }
-            previousApp = nil
-        }
-    }
-
-    private func rememberPreviousApp() {
-        let front = NSWorkspace.shared.frontmostApplication
-        if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            previousApp = front
-        }
+        activation.windowDidClose()
     }
 
     /// The confirmation of "Remove…" (a modal alert).
@@ -121,7 +100,8 @@ private struct GeneralSettingsView: View {
                 HotKeyRecorder(
                     combo: model.settings.hotkey,
                     onRecord: { combo throws(HotKeyError) in try model.changeHotkey(to: combo) },
-                    onRecordingChanged: model.hotkeyRecordingChanged)
+                    onRecordingChanged: model.hotkeyRecordingChanged,
+                    stopSignal: model.hotkeyRecordingResets)
             }
             VStack(alignment: .leading, spacing: 4) {
                 Toggle(
@@ -229,7 +209,7 @@ private struct AccountsSettingsView: View {
                 Button("Sync Now", action: model.syncSelected)
                     .disabled(model.selectedAccount?.unlocked != true)
                 Button("Remove…", action: model.removeSelected)
-                    .disabled(model.selectedAccount == nil)
+                    .disabled(!model.canRemoveSelected)
             }
         }
     }

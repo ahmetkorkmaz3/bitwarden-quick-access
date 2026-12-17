@@ -5,8 +5,9 @@ import SwiftUI
 /// Opens and closes the login and unlock windows.
 ///
 /// They are normal titled windows: opening one activates the app (unlike the panel). When
-/// the last one closes and the panel is not on screen, the app that was active before is
-/// activated again, so no window-less app stays active.
+/// one closes, `WindowActivation` keeps the app active while another own window (the other
+/// account window, the settings) or the panel is on screen; otherwise the app that was
+/// active before is activated again, so no window-less app stays active.
 @MainActor
 final class AccountWindows {
     /// Shows the search panel (after an unlock that started in the panel).
@@ -17,17 +18,18 @@ final class AccountWindows {
     private let appState: AppState
     private let touchID: any TouchIDUnlocking
     private let openURL: (URL) -> Void
+    private let activation: WindowActivation
     private var login: (window: AccountWindowController, model: LoginModel)?
     private var unlock: (window: AccountWindowController, model: UnlockModel)?
-    /// The app that was active before the first window opened.
-    private var previousApp: NSRunningApplication?
 
     init(
         appState: AppState, touchID: any TouchIDUnlocking,
+        activation: WindowActivation = WindowActivation(),
         openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }
     ) {
         self.appState = appState
         self.touchID = touchID
+        self.activation = activation
         self.openURL = openURL
     }
 
@@ -38,7 +40,7 @@ final class AccountWindows {
 
     /// Opens the login window: a new account, or a new session for `resume` (R3).
     func showLogin(resume: AccountView? = nil) {
-        rememberPreviousApp()
+        activation.windowWillOpen()
         if let login, login.model.resumeAccount?.id == resume?.id {
             login.window.show()
             return
@@ -84,7 +86,7 @@ final class AccountWindows {
 
     /// Opens the unlock window for `account` (`nil`: the user chooses, R15).
     func showUnlock(account: AccountView?, notice: String? = nil) {
-        rememberPreviousApp()
+        activation.windowWillOpen()
         let reopenPanel = isPanelVisible()
         closeUnlock()
         hidePanel()
@@ -118,8 +120,7 @@ final class AccountWindows {
     /// The key changed (spec 9): after a confirmation, the account goes from this Mac and
     /// the login window opens.
     func removeAndAddAgain(_ account: AccountView) {
-        rememberPreviousApp()
-        NSApp.activate(ignoringOtherApps: true)
+        activation.windowWillOpen()
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = String(localized: "Remove \(account.email) from this Mac?")
@@ -149,6 +150,12 @@ final class AccountWindows {
         closeUnlock()
     }
 
+    /// The account is gone from this Mac: a window that works on it closes.
+    func accountRemoved(_ accountId: String) {
+        if login?.model.resumeAccount?.id == accountId { closeLogin() }
+        if let unlock, unlock.model.selectedAccountId == accountId { closeUnlock() }
+    }
+
     private func closeLogin() {
         guard let login else { return }
         self.login = nil
@@ -163,26 +170,8 @@ final class AccountWindows {
         unlock.window.close()
     }
 
-    /// The check waits one turn: a window that closes to open the next one (unlock to
-    /// login) does not hide the app in between.
     private func windowDidClose() {
-        Task { @MainActor [weak self] in
-            guard let self, login == nil, unlock == nil, !isPanelVisible() else { return }
-            if let previousApp, !previousApp.isTerminated {
-                previousApp.activate()
-            } else {
-                NSApp.deactivate()
-            }
-            previousApp = nil
-        }
-    }
-
-    private func rememberPreviousApp() {
-        guard login == nil, unlock == nil else { return }
-        let front = NSWorkspace.shared.frontmostApplication
-        if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            previousApp = front
-        }
+        activation.windowDidClose()
     }
 }
 
@@ -204,8 +193,8 @@ final class AccountWindowController: NSObject, NSWindowDelegate {
         window.delegate = self
     }
 
+    /// Shows the window. `AccountWindows` activates the app first (`WindowActivation`).
     func show() {
-        NSApp.activate(ignoringOtherApps: true)
         if !window.isVisible { window.center() }
         window.makeKeyAndOrderFront(nil)
     }

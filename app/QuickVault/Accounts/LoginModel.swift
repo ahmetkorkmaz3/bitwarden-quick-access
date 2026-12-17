@@ -345,11 +345,15 @@ final class LoginModel: ObservableObject {
             self.login = nil
             guard !closed else { return }
             let account = appState.accounts.first { $0.id == accountId }
-            let lockedNow = account.map { !$0.unlocked } ?? false
-            guard appState.lockGeneration == generation, !lockedNow else {
+            // The refreshed flag decides (R20). Without the account in the list, a lock
+            // since the start does (R19).
+            let lockedNow = account.map { !$0.unlocked } ?? (appState.lockGeneration != generation)
+            guard !lockedNow else {
                 // A lock came during the login: the core added (or kept) the account
                 // locked. No Touch ID enrollment, no panel: the unlock window opens (R20).
                 clearSecrets()
+                // A resume took the new session: the "Sign in again" warning goes.
+                if resumeAccount != nil { appState.clearAccountWarnings(accountId) }
                 error = account == nil ? .locked : nil
                 signedInLocked = account != nil
                 screen = .done

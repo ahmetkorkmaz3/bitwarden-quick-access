@@ -44,6 +44,9 @@ final class AppState: ObservableObject {
     /// an idle lock). Code that awaits an unlock or a login reads it before the await: a
     /// different value after it means a lock won the race, so nothing may open (R19).
     private(set) var lockGeneration: UInt64 = 0
+    /// The running syncs and unlocks per account (`SyncScheduler`, `UnlockModel`). The
+    /// settings do not remove an account while work on it runs.
+    @Published private(set) var accountWork: [String: Int] = [:]
 
     /// Opens the search panel (the menu's "Open QuickVault").
     var onOpenPanel: () -> Void = {}
@@ -79,6 +82,18 @@ final class AppState: ObservableObject {
             Task { await self.syncNow() }
         }
     }
+
+    func beginAccountWork(_ accountId: String) {
+        accountWork[accountId, default: 0] += 1
+    }
+
+    func endAccountWork(_ accountId: String) {
+        guard let count = accountWork[accountId] else { return }
+        accountWork[accountId] = count > 1 ? count - 1 : nil
+    }
+
+    /// True while a sync or an unlock of the account runs.
+    func isAccountBusy(_ accountId: String) -> Bool { accountWork[accountId] != nil }
 
     /// A lock happened (see `lockGeneration`).
     func noteLock() {

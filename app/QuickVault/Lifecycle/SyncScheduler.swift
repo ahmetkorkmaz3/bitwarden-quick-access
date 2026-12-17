@@ -12,7 +12,8 @@ import QuickVaultCore
 ///   it (menu: a warning with "Remove and add again"). An unexpected error (`.other`) locks
 ///   the account (spec 9).
 /// - A sync with `changed == true` tells the panel to reload (R17).
-/// - `locked` (a lock event came during the sync) is silent: no "Sync failed".
+/// - `locked` (a lock event came during the sync) is silent: no "Sync failed". So is any
+///   result of an account that was removed during its sync.
 /// - A new account (one that was not listed before) does not sync on its unlock: the
 ///   core's `finish` synced it to make it. A later unlock syncs it as usual.
 @MainActor
@@ -40,6 +41,9 @@ final class SyncScheduler {
     }
 
     var isTimerScheduled: Bool { timer != nil }
+
+    /// The accounts whose sync runs now.
+    var inFlightAccounts: Set<String> { Set(running.keys) }
 
     /// Starts watching the accounts and takes over the menu's "Sync Now". The accounts open
     /// now do not sync (no unlock happened).
@@ -78,6 +82,7 @@ final class SyncScheduler {
             roundSucceeded = false
         }
         if appState.syncStatus != .syncing { appState.syncStatus = .syncing }
+        appState.beginAccountWork(accountId)
         running[accountId] = Task { [weak self] in
             let result: Result<SyncReport, UserFacingError>
             do {
@@ -101,7 +106,10 @@ final class SyncScheduler {
 
     private func finish(accountId: String, result: Result<SyncReport, UserFacingError>) {
         running[accountId] = nil
-        switch result {
+        appState.endAccountWork(accountId)
+        // The account was removed during the sync: its result means nothing to the user.
+        let removed = !appState.vault.accounts().contains { $0.id == accountId }
+        switch removed ? .failure(.locked) : result {
         case .success(let report):
             roundSucceeded = true
             appState.clearAccountWarnings(accountId)

@@ -41,6 +41,20 @@ final class UnlockModel: ObservableObject {
     private let appState: AppState
     private let touchID: any TouchIDUnlocking
     private var closed = false
+    /// The account of the running unlock (`AppState.accountWork`).
+    private var busyAccountId: String?
+
+    private func beginBusy(_ accountId: String) {
+        isBusy = true
+        busyAccountId = accountId
+        appState.beginAccountWork(accountId)
+    }
+
+    private func endBusy() {
+        isBusy = false
+        if let busyAccountId { appState.endAccountWork(busyAccountId) }
+        busyAccountId = nil
+    }
 
     /// `account` nil: the window lists every locked account (the panel's hint, R15).
     init(appState: AppState, touchID: any TouchIDUnlocking, account: AccountView?, notice: String? = nil) {
@@ -75,9 +89,9 @@ final class UnlockModel: ObservableObject {
         let password = password
         self.password = ""
         guard !password.isEmpty else { return }
-        isBusy = true
+        beginBusy(account.id)
         error = nil
-        defer { isBusy = false }
+        defer { endBusy() }
         let generation = appState.lockGeneration
         do {
             try await appState.vault.unlockPassword(accountId: account.id, password: password)
@@ -99,13 +113,13 @@ final class UnlockModel: ObservableObject {
 
     func unlockWithTouchID() async {
         guard let account = selectedAccount, canUseTouchID else { return }
-        isBusy = true
+        beginBusy(account.id)
         error = nil
         let generation = appState.lockGeneration
         let outcome = await touchID.unlock(account: account.id) { [weak self] in
             self?.isCurrent(generation) ?? false
         }
-        isBusy = false
+        endBusy()
         guard isCurrent(generation) else {
             if outcome == .unlocked { relock(account) } else { appState.refreshAccounts() }
             return

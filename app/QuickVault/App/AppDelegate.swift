@@ -17,6 +17,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lockMonitor: LockMonitor?
     private var syncScheduler: SyncScheduler?
     private var settingsWindow: SettingsWindowController?
+    /// Shared by the account windows and the settings window: the app gives the focus back
+    /// only when none of them (and not the panel) is on screen.
+    private let windowActivation = WindowActivation()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // The unit tests run inside the app (hosted tests). They build their own state with a
@@ -117,7 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The login and unlock windows, the lock events and the background sync (Task 10).
     private func installAccounts(state: AppState, panel: PanelController, biometric: BiometricUnlock) {
-        let windows = AccountWindows(appState: state, touchID: biometric)
+        windowActivation.isPanelVisible = { [weak panel] in panel?.isVisible ?? false }
+        let windows = AccountWindows(appState: state, touchID: biometric, activation: windowActivation)
         windows.showPanel = { [weak panel] in panel?.show() }
         windows.hidePanel = { [weak panel] in panel?.hide() }
         windows.isPanelVisible = { [weak panel] in panel?.isVisible ?? false }
@@ -126,7 +130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onUnlockRequested = { [weak windows] account in windows?.showUnlock(account: account) }
         state.onSignInAgain = { [weak windows] account in windows?.showLogin(resume: account) }
         state.onRemoveAndAddAgain = { [weak windows] account in windows?.removeAndAddAgain(account) }
-        state.onAccountRemoved = { [weak biometric] accountId in biometric?.remove(account: accountId) }
+        state.onAccountRemoved = { [weak biometric, weak windows] accountId in
+            biometric?.remove(account: accountId)
+            windows?.accountRemoved(accountId)
+        }
 
         let clock = SystemClock()
         let monitor = LockMonitor(appState: state, searchModel: panel.content, clock: clock)
@@ -148,7 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installSettings(state: AppState, panel: PanelController, biometric: BiometricUnlock) {
         let loginItem = MainAppLoginItem()
         // No cycle: the state holds the window weakly (`onOpenSettings`).
-        let window = SettingsWindowController {
+        let window = SettingsWindowController(activation: windowActivation) {
             SettingsModel(
                 appState: state, touchID: biometric, loginItem: loginItem,
                 save: { $0.save(to: .standard) },

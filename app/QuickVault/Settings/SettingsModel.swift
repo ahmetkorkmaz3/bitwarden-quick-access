@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import LocalAuthentication
@@ -40,7 +41,10 @@ protocol TouchIDEntries: AnyObject {
 /// - Remove: asks for a confirmation first; then the vault, the Touch ID entry and the
 ///   account list.
 /// - Shortcut: while the recorder records, the live shortcut is released, so the old combo
-///   can be typed; it is registered again when the recording stops.
+///   can be typed; it is registered again when the recording stops, when the window
+///   closes, and when the app resigns active (then `hotkeyRecordingResets` tells the
+///   recorder to stop).
+/// - Remove is off while a sync or an unlock of the account runs.
 /// - Nothing here logs: no secret passes through this model.
 @MainActor
 final class SettingsModel: ObservableObject {
@@ -58,6 +62,9 @@ final class SettingsModel: ObservableObject {
     /// The last failed removal.
     @Published private(set) var accountError: UserFacingError?
     @Published private(set) var isTouchIDAvailable: Bool
+    /// Bumped when the model ends a recording itself (the app resigned active): the
+    /// recorder stops too.
+    @Published private(set) var hotkeyRecordingResets = 0
 
     private let appState: AppState
     private let touchID: any TouchIDEntries
@@ -74,7 +81,8 @@ final class SettingsModel: ObservableObject {
         loginItem: any LoginItemService,
         biometryAvailable: @escaping @MainActor () -> Bool = SettingsModel.systemHasBiometry,
         save: @escaping (Settings) -> Void,
-        confirmRemove: @escaping (AccountView, String) -> Bool
+        confirmRemove: @escaping (AccountView, String) -> Bool,
+        notificationCenter: NotificationCenter = .default
     ) {
         self.appState = appState
         self.touchID = touchID
@@ -88,6 +96,11 @@ final class SettingsModel: ObservableObject {
         // The view reads the settings and the accounts of `AppState`.
         appState.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        notificationCenter.publisher(for: NSApplication.didResignActiveNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.endHotkeyRecording() }
+            }
             .store(in: &cancellables)
     }
 
@@ -119,6 +132,18 @@ final class SettingsModel: ObservableObject {
         } else if appState.hotkeyStatus != .registered {
             appState.registerHotkey()
         }
+    }
+
+    /// The window closes: a running recording ends and the live shortcut comes back.
+    func windowWillClose() {
+        endHotkeyRecording()
+    }
+
+    /// Ends a running recording from outside the recorder (window close, app inactive).
+    private func endHotkeyRecording() {
+        guard recordingHotkey else { return }
+        hotkeyRecordingChanged(false)
+        hotkeyRecordingResets += 1
     }
 
     /// Registers the recorded combo. A failure keeps the old combo (registered again) and
@@ -207,8 +232,14 @@ final class SettingsModel: ObservableObject {
 
     /// Asks first; then removes the account from this Mac (its files and its Touch ID
     /// entry). The vault on the server does not change.
+    /// False while a sync or an unlock of the selected account runs.
+    var canRemoveSelected: Bool {
+        guard let account = selectedAccount else { return false }
+        return !appState.isAccountBusy(account.id)
+    }
+
     func removeSelected() {
-        guard let account = selectedAccount else { return }
+        guard let account = selectedAccount, canRemoveSelected else { return }
         guard confirmRemove(account, Self.removeConfirmationMessage) else { return }
         accountError = nil
         do {
@@ -217,6 +248,8 @@ final class SettingsModel: ObservableObject {
             accountError = error
             return
         }
+        // `AppState.removeAccount` removed the entry already (`onAccountRemoved`). This
+        // second call is intended: it does not depend on that hook, and it is idempotent.
         touchID.remove(account: account.id)
         selectedAccountId = accounts.first?.id
     }

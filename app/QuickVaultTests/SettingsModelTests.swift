@@ -1,3 +1,4 @@
+import AppKit
 import Carbon.HIToolbox
 import Foundation
 import XCTest
@@ -69,6 +70,9 @@ final class SettingsModelTests: XCTestCase {
         biometryAvailable = true
     }
 
+    /// A private center: the tests post `didResignActive` without touching the app.
+    private let notifications = NotificationCenter()
+
     private func makeModel() -> SettingsModel {
         SettingsModel(
             appState: state, touchID: touchID, loginItem: loginItem,
@@ -77,7 +81,8 @@ final class SettingsModelTests: XCTestCase {
             confirmRemove: { [unowned self] account, message in
                 confirmations.append((account.id, message))
                 return confirmAnswer
-            })
+            },
+            notificationCenter: notifications)
     }
 
     // MARK: Brief tests
@@ -261,5 +266,83 @@ final class SettingsModelTests: XCTestCase {
         model.lockSelected()
         XCTAssertEqual(vault.lockedAccountIds, ["a1"])
         XCTAssertEqual(state.accounts.first { $0.id == "a1" }?.unlocked, false)
+    }
+
+    // MARK: Fix round 1
+
+    func testRemoveIsOffWhileSyncRuns() async {
+        let scheduler = SyncScheduler(appState: state, clock: ManualClock())
+        scheduler.start()
+        vault.holdSyncs = true
+        let model = makeModel()
+        model.selectedAccountId = "a1"
+        confirmAnswer = true
+
+        scheduler.sync(accountId: "a1")
+        while vault.heldSyncCount == 0 { await Task.yield() }
+        XCTAssertEqual(scheduler.inFlightAccounts, ["a1"])
+        XCTAssertFalse(model.canRemoveSelected)
+        model.removeSelected()
+        XCTAssertTrue(confirmations.isEmpty, "No confirmation while the sync runs")
+        XCTAssertTrue(vault.removedAccountIds.isEmpty)
+
+        vault.releaseSyncs()
+        await scheduler.waitUntilIdle()
+        XCTAssertTrue(model.canRemoveSelected)
+        model.removeSelected()
+        XCTAssertEqual(vault.removedAccountIds, ["a1"])
+        scheduler.stop()
+    }
+
+    func testRemoveIsOffWhileUnlockRuns() async {
+        vault.unlockPasswords = ["a3": "test-password"]
+        vault.holdUnlock = true
+        let unlock = UnlockModel(appState: state, touchID: FakeTouchID(), account: state.accounts[2])
+        let model = makeModel()
+        model.selectedAccountId = "a3"
+
+        unlock.password = "test-password"
+        let task = Task { await unlock.unlock() }
+        while !vault.isUnlockHeld { await Task.yield() }
+        XCTAssertFalse(model.canRemoveSelected)
+
+        vault.releaseUnlock()
+        await task.value
+        XCTAssertTrue(model.canRemoveSelected)
+    }
+
+    func testAppResignActiveEndsHotkeyRecording() throws {
+        state.settings.hotkey = rareCombo
+        XCTAssertTrue(state.registerHotkey())
+        let model = makeModel()
+
+        model.hotkeyRecordingChanged(true)
+        XCTAssertEqual(state.hotkeyStatus, .notRegistered)
+        notifications.post(name: NSApplication.didResignActiveNotification, object: nil)
+
+        XCTAssertEqual(state.hotkeyStatus, .registered)
+        XCTAssertThrowsError(try HotKey(combo: rareCombo) {}, "The live shortcut is back")
+        XCTAssertEqual(model.hotkeyRecordingResets, 1, "The recorder is told to stop")
+        // The recorder's own stop that follows changes nothing.
+        model.hotkeyRecordingChanged(false)
+        XCTAssertEqual(state.hotkeyStatus, .registered)
+        state.unregisterHotkey()
+    }
+
+    func testWindowCloseEndsHotkeyRecording() throws {
+        state.settings.hotkey = rareCombo
+        XCTAssertTrue(state.registerHotkey())
+        let model = makeModel()
+
+        model.hotkeyRecordingChanged(true)
+        model.windowWillClose()
+
+        XCTAssertEqual(state.hotkeyStatus, .registered)
+        XCTAssertThrowsError(try HotKey(combo: rareCombo) {})
+        state.unregisterHotkey()
+
+        // Without a recording, a close does nothing to the shortcut.
+        model.windowWillClose()
+        XCTAssertEqual(state.hotkeyStatus, .notRegistered)
     }
 }
