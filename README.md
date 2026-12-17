@@ -74,6 +74,7 @@ QuickVault does not ask for the Automation permission. It reads the browser addr
 QuickVault uses Sparkle 2 for updates. Use the menu item "Check for Updates…". Or turn on the setting "Check for updates automatically".
 Each update has an EdDSA signature. QuickVault rejects an update with a wrong signature.
 With Homebrew, you can also run `brew upgrade --cask quickvault`.
+After each `brew upgrade --cask quickvault`, macOS shows the Gatekeeper block again. Click "Open Anyway" again. Sparkle updates do not need this.
 
 ## Match an item to an app
 
@@ -90,7 +91,7 @@ If no URI matches, QuickVault suggests an item with a name that matches the app 
 ## Privacy
 
 - QuickVault has no telemetry.
-- QuickVault does not write to your server. It reads your vault.
+- QuickVault does not change your vault. It reads your vault.
 - QuickVault does not write decrypted data to disk.
 - The update check connects only to GitHub. QuickVault does not send a system profile.
 - App data is in `~/Library/Application Support/QuickVault`.

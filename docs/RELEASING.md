@@ -35,12 +35,32 @@ Do not make a second certificate. A second certificate breaks the app signature.
 
 The tool keeps the private key in your login keychain. Step 8 exports a copy.
 
-### Set the three GitHub secrets
+### Save the certificate hash in the repository
 
-1. Run `base64 -i ~/quickvault-secrets/quickvault-signing.p12 | gh secret set QV_SIGNING_P12_BASE64`.
-2. Run `gh secret set QV_SIGNING_P12_PASSWORD`.
-3. Type the p12 password when `gh` asks. The value does not show on the screen.
-4. Run `gh secret set QV_SPARKLE_ED_PRIVATE_KEY < ~/quickvault-secrets/sparkle-private-key`.
+The release workflow compares the certificate of each build with a saved hash.
+The first release needs this file.
+
+1. Run `scripts/build-app.sh`. The app is signed with your local certificate.
+2. Run `scripts/signing/leaf-hash.sh build/QuickVault.app`.
+3. Copy the 40 characters that the script prints.
+4. Write them as one line in `scripts/signing/expected-leaf.txt`.
+5. Commit `scripts/signing/expected-leaf.txt` to `main`.
+
+If you make a new certificate, update this file. The command `codesign -d -r- build/QuickVault.app` shows the same hash in `certificate leaf = H"..."`.
+
+### Make the release environment and set the three secrets
+
+The secrets are environment secrets. Only a tag that matches `v*.*.*` can use them.
+Do not make repository secrets. The workflow does not use them.
+
+1. Open the repository settings on GitHub. Open "Environments".
+2. Make an environment with the name `release`.
+3. In "Deployment branches and tags", choose "Selected branches and tags".
+4. Add a tag rule with the pattern `v*.*.*`.
+5. Run `base64 -i ~/quickvault-secrets/quickvault-signing.p12 | gh secret set QV_SIGNING_P12_BASE64 --env release`.
+6. Run `gh secret set QV_SIGNING_P12_PASSWORD --env release`.
+7. Type the p12 password when `gh` asks. The value does not show on the screen.
+8. Run `gh secret set QV_SPARKLE_ED_PRIVATE_KEY --env release < ~/quickvault-secrets/sparkle-private-key`.
 
 Never put a secret value on the command line. Never commit a secret. Never paste a secret in a chat.
 
@@ -63,8 +83,13 @@ Never put a secret value on the command line. Never commit a secret. Never paste
 8. Open `Casks/quickvault.rb` on `main`. Make sure that the commit "cask: quickvault X.Y.Z" is there.
 9. Download the DMG. Open the app. Make sure that it starts.
 
+The workflow stops if the tag is not on `main`.
+It stops if the certificate hash differs from `scripts/signing/expected-leaf.txt`.
+It stops if the Sparkle public key is missing from the app, or if the DMG signature does not match that key.
 The workflow builds the app, signs it, and makes the DMG and the appcast.
 It creates the GitHub release. It commits the cask update to `main`.
+
+Branch protection on `main` blocks the commit of the bot. Then the cask step fails. Update the cask by hand, as the next section says.
 
 ### If the cask step fails
 
@@ -95,6 +120,7 @@ If the backup is lost, do these steps:
 
 1. Delete the old certificate in Keychain Access, if it is still there.
 2. Do the steps of "Make the signing certificate".
-3. Update the secrets `QV_SIGNING_P12_BASE64` and `QV_SIGNING_P12_PASSWORD`.
-4. Tell the users to give the Accessibility permission again after the next update.
-5. Make an offline backup of the new p12 file and its password.
+3. Update the environment secrets `QV_SIGNING_P12_BASE64` and `QV_SIGNING_P12_PASSWORD`.
+4. Update `scripts/signing/expected-leaf.txt` with the new hash.
+5. Tell the users to give the Accessibility permission again after the next update.
+6. Make an offline backup of the new p12 file and its password.

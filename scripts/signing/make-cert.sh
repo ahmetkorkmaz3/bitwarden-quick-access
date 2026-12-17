@@ -20,7 +20,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$HERE/identity-lib.sh"
 
 # Do not use "find-identity -v": the certificate is untrusted.
-if [ "$(security find-identity -p codesigning | qv_identity_count "$CN")" -gt 0 ]; then
+ids="$(security find-identity -p codesigning)" || { echo "error: cannot list signing identities" >&2; exit 1; }
+if [ "$(printf '%s\n' "$ids" | qv_identity_count "$CN")" -gt 0 ]; then
   echo "error: a certificate named \"$CN\" already exists in your keychains." >&2
   echo "A second certificate changes the app signature and breaks updates." >&2
   echo "Keep using the old certificate, or delete it in Keychain Access first." >&2

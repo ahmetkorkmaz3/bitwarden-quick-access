@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   schedule:
     # Weekly run. It finds a break against the newest Vaultwarden behavior.

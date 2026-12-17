@@ -79,6 +79,21 @@ case "$DR1" in
   *) fail "designated requirement has no certificate leaf: $DR1" ;;
 esac
 
+# leaf-hash.sh prints a 40 character hash that is in the requirement.
+LEAF="$("$ROOT/scripts/signing/leaf-hash.sh" "$APP")" || fail "leaf-hash.sh failed on a signed app"
+printf '%s' "$LEAF" | grep -Eq '^[0-9a-f]{40}$' || fail "leaf hash is not 40 hex characters: $LEAF"
+case "$DR1" in
+  *"certificate leaf = H\"$LEAF\""*) ;;
+  *) fail "leaf hash is not in the requirement: $LEAF vs $DR1" ;;
+esac
+# An ad-hoc signed copy has no certificate leaf. The script must fail.
+ADHOC="$TMP/adhoc.app"
+cp -R "$APP_SRC" "$ADHOC"
+codesign --force --deep --sign - "$ADHOC" >/dev/null 2>&1
+if "$ROOT/scripts/signing/leaf-hash.sh" "$ADHOC" >/dev/null 2>&1; then
+  fail "leaf-hash.sh accepted an app without a certificate leaf"
+fi
+
 # Second build: add a file, then sign again.
 echo "second build" > "$APP/Contents/Resources/qv-test-marker.txt"
 "$ROOT/scripts/sign-app.sh" "$CN" "$APP" "$KC" >/dev/null

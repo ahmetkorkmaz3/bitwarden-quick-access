@@ -17,7 +17,7 @@ These problems are in scope:
 
 - QuickVault types a password into the wrong field or the wrong app.
 - QuickVault writes decrypted data to disk.
-- QuickVault writes to your Bitwarden server.
+- QuickVault changes your vault on your Bitwarden server.
 - QuickVault skips the check of an update signature.
 
 QuickVault is not affiliated with or endorsed by Bitwarden, Inc.

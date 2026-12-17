@@ -17,6 +17,8 @@ defaults:
 jobs:
   release:
     runs-on: macos-latest
+    # Secrets come from the "release" environment. It allows only the tags v*.*.*.
+    environment: release
     env:
       SPARKLE_VERSION: "2.11.0"
       # SHA-256 of Sparkle-2.11.0.tar.xz from the official Sparkle release.
@@ -27,6 +29,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check that the tag is on main
+        # Sparkle users get every release. The build number is the commit count of main.
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "The tag is not on main." >&2
+            exit 1
+          fi
 
       - name: Check the release secrets
         # First step after the checkout. A fork or an unconfigured repository stops here.
@@ -74,6 +85,15 @@ jobs:
             -destination 'generic/platform=macOS' -derivedDataPath ../build/dd build \
             MARKETING_VERSION="$MARKETING" CURRENT_PROJECT_VERSION="$BUILD"
 
+      - name: Check the Sparkle public key in the app
+        run: |
+          app="build/dd/Build/Products/Release/QuickVault.app"
+          key="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$app/Contents/Info.plist")"
+          if [ -z "$key" ]; then
+            echo "SUPublicEDKey is empty in the app. Set QV_SPARKLE_PUBLIC_KEY in app/project.yml." >&2
+            exit 1
+          fi
+
       - name: Create the temporary keychain and import the certificate
         env:
           QV_SIGNING_P12_BASE64: ${{ secrets.QV_SIGNING_P12_BASE64 }}
@@ -117,6 +137,24 @@ jobs:
             *'certificate leaf = H"'*) echo "Designated requirement pins the certificate." ;;
             *) echo "Designated requirement does not pin the certificate leaf." >&2; exit 1 ;;
           esac
+          # The leaf hash must be the same in every release. A change breaks the Accessibility permission.
+          expected_file="scripts/signing/expected-leaf.txt"
+          if [ ! -f "$expected_file" ]; then
+            echo "Missing $expected_file. Make it as docs/RELEASING.md says." >&2
+            exit 1
+          fi
+          expected="$(tr -d '[:space:]' < "$expected_file" | tr 'A-F' 'a-f')"
+          if ! printf '%s' "$expected" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "$expected_file must have one SHA-1 hash of 40 hex characters." >&2
+            exit 1
+          fi
+          actual="$(scripts/signing/leaf-hash.sh "$app")"
+          if [ "$actual" != "$expected" ]; then
+            echo "The certificate leaf hash of the app is $actual." >&2
+            echo "$expected_file has $expected. The signing certificate changed." >&2
+            exit 1
+          fi
+          echo "Certificate leaf hash matches $expected_file."
 
       - name: Build the DMG
         env:
@@ -125,6 +163,10 @@ jobs:
           mkdir -p build/release
           scripts/make-dmg.sh build/dd/Build/Products/Release/QuickVault.app "$MARKETING" build/release "$CERT_NAME"
           ls -l build/release
+
+      - name: Install openssl 3
+        # The system openssl cannot check Ed25519 signatures.
+        run: brew install openssl@3
 
       - name: Download the Sparkle tools
         run: |
@@ -154,6 +196,9 @@ jobs:
           fi
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/QuickVault-${MARKETING}.dmg"
           scripts/make-appcast.sh "$MARKETING" "$BUILD" "$url" "$length" "$sig" > build/release/appcast.xml
+          # Check the signature with the public key from the app. A wrong key stops the release here.
+          pubkey="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "build/dd/Build/Products/Release/QuickVault.app/Contents/Info.plist")"
+          scripts/verify-ed-signature.sh "$pubkey" "$dmg" "$sig"
           sha="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
           if ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{64}$'; then
             echo "The DMG SHA-256 is not 64 hex characters." >&2
@@ -182,7 +227,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin main
-          git checkout -B main origin/main
+          # A separate worktree keeps this step safe if the build changed a tracked file.
+          git worktree add -B main "$RUNNER_TEMP/main" origin/main
+          cd "$RUNNER_TEMP/main"
           # A failure here fails the job (bash -e).
           bash "$RUNNER_TEMP/update-cask.sh" "$MARKETING" "$DMG_SHA256" Casks/quickvault.rb
           git add Casks/quickvault.rb
