@@ -94,9 +94,71 @@ final class PanelControllerTests: XCTestCase {
         defer { controller.hide() }
         let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
         let frame = panel.frame
-        XCTAssertEqual(frame.size, NSSize(width: 760, height: 460))
+        // Plan 6: 640 pt wide, as high as its content (no account: the empty state).
+        XCTAssertEqual(frame.size, NSSize(width: 640, height: controller.content.preferredHeight))
         XCTAssertEqual(frame.midX, screen.frame.midX, accuracy: 1)
         XCTAssertEqual(screen.frame.maxY - frame.maxY, screen.frame.height * 0.2, accuracy: 1)
+    }
+
+    // MARK: Plan 6: height, Esc and the new shortcuts
+
+    @MainActor
+    func testFrameKeepsTopEdgeForAnyHeight() throws {
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let short = SearchPanel.frame(on: screen, contentHeight: 56)
+        let tall = SearchPanel.frame(on: screen, contentHeight: 420)
+        XCTAssertEqual(short.maxY, tall.maxY)
+        XCTAssertEqual(short.width, 640)
+        XCTAssertEqual(tall.height, 420)
+        XCTAssertEqual(short.midX, screen.frame.midX, accuracy: 1)
+    }
+
+    @MainActor
+    func testContentHeightChangeResizesPanelKeepingTop() {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        defer { controller.hide() }
+        let top = controller.panel.frame.maxY
+        controller.contentHeightDidChange(300)
+        XCTAssertEqual(controller.panel.frame.height, 300)
+        XCTAssertEqual(controller.panel.frame.maxY, top)
+    }
+
+    @MainActor
+    func testTypingResizesPanel() {
+        let (vault, controller) = makeReadyController()
+        controller.show()
+        defer { controller.hide() }
+        vault.rows = []
+        controller.content.query = "nothing"
+        XCTAssertTrue(waitUntil { controller.panel.frame.height == controller.content.preferredHeight })
+    }
+
+    @MainActor
+    func testEscapeClosesDetailBeforePanel() throws {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        controller.content.openDetail()
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: controller.panel.windowNumber, context: nil,
+            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+        controller.panel.sendEvent(escape)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertFalse(controller.content.isDetailOpen)
+        controller.panel.sendEvent(escape)
+        XCTAssertFalse(controller.isVisible)
+    }
+
+    @MainActor
+    func testCommandKAndSlashReachModel() {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        defer { controller.hide() }
+        XCTAssertTrue(controller.panel.onShortcut(.actions))
+        XCTAssertEqual(controller.content.overlay, .actions)
+        XCTAssertTrue(controller.panel.onShortcut(.shortcuts))
+        XCTAssertEqual(controller.content.overlay, .shortcuts)
     }
 
     /// Spins the run loop until `condition` holds or `timeout` passes.
@@ -129,7 +191,9 @@ final class PanelControllerTests: XCTestCase {
 
     @MainActor
     func testFocusReturnsOnEveryShow() {
-        let (_, controller) = makeController()
+        // Plan 6: the search field takes text only while the panel searches (an open
+        // account). Without an account the "Sign In" button takes Enter.
+        let (_, controller) = makeReadyController()
         let panel = controller.panel
         for _ in 0..<2 {
             controller.show()
@@ -219,7 +283,10 @@ final class PanelControllerTests: XCTestCase {
     @MainActor
     private func makeReadyController() -> (FakeVault, PanelController) {
         let (vault, state) = makeReadyState()
-        return (vault, PanelController(appState: state, contextReader: FakeContextReader()))
+        let controller = PanelController(appState: state, contextReader: FakeContextReader())
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        controller.content.query = "item"
+        return (vault, controller)
     }
 
     @MainActor
@@ -256,6 +323,8 @@ final class PanelControllerTests: XCTestCase {
         let item = ItemRef(accountId: "a1", cipherId: "1")
         vault.fieldValues[item] = [.username: "user-1", .password: "test-pass"]
         let controller = PanelController(appState: state, contextReader: FakeContextReader())
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        controller.content.query = "item"
         let name = NSPasteboard.Name("qv-test-\(UUID().uuidString)")
         addTeardownBlock { @MainActor in NSPasteboard(name: name).releaseGlobally() }
         let actions = ItemActions(
@@ -452,6 +521,8 @@ final class PanelControllerTests: XCTestCase {
     func testPanelShowAfterTimeoutLocksInsteadOfTouch() {
         let (vault, state) = makeReadyState()
         let controller = PanelController(appState: state, contextReader: FakeContextReader())
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        controller.content.query = "item"
         let monitor = LockMonitor(
             appState: state, searchModel: controller.content, clock: ManualClock(),
             workspaceCenter: NotificationCenter(), distributedCenter: NotificationCenter())
@@ -487,7 +558,9 @@ final class PanelControllerTests: XCTestCase {
         // The field keeps the keyboard.
         XCTAssertTrue(panel.firstResponder === editor)
 
-        // → at the end of the (empty) text moves to the detail, ← comes back.
+        // → at the end of the text moves to the detail, ← comes back.
+        // Plan 6: the field holds the typed query, so the caret goes to its end first.
+        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
         editor.doCommand(by: #selector(NSResponder.moveRight(_:)))
         XCTAssertEqual(controller.content.focus, .detail)
         editor.doCommand(by: #selector(NSResponder.moveLeft(_:)))

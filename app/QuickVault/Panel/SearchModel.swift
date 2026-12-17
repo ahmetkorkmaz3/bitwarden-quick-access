@@ -38,6 +38,14 @@ enum PanelShortcut: Equatable {
     case fillAndSubmit
     /// ⌥↩: fills the TOTP code.
     case fillTOTP
+    /// ⌘I: opens the detail of the selected item.
+    case showDetails
+    /// ⌘K: shows the action menu.
+    case actions
+    /// ⌘/: shows the shortcut list.
+    case shortcuts
+    /// ⌘U: shows the unlock screen for the locked accounts.
+    case unlock
 
     /// The shortcut of a key press, or `nil`. `characters` is the event's
     /// `charactersIgnoringModifiers` (it follows the keyboard layout).
@@ -50,6 +58,10 @@ enum PanelShortcut: Equatable {
         case ("l", [.command]): self = .largeType
         case ("o", [.command]): self = .openURL
         case ("r", [.command]): self = .toggleReveal
+        case ("i", [.command]): self = .showDetails
+        case ("k", [.command]): self = .actions
+        case ("/", [.command]): self = .shortcuts
+        case ("u", [.command]): self = .unlock
         // Return, or Enter of the keypad.
         case ("\r", [.command]), ("\u{3}", [.command]): self = .fillAndSubmit
         case ("\r", [.option]), ("\u{3}", [.option]): self = .fillTOTP
@@ -73,13 +85,6 @@ enum TotpDisplay: Equatable {
 struct NoticeAction {
     let title: String
     let perform: @MainActor () -> Void
-}
-
-/// One hint of the footer: the keys and what they do.
-struct FooterHint: Equatable, Identifiable {
-    let keys: String
-    let title: String
-    var id: String { keys }
 }
 
 /// The state of the search panel: the query, the result rows, the selection and the detail
@@ -109,6 +114,8 @@ final class SearchModel: ObservableObject {
     /// The text of a plain field whose value could not be read.
     static let unavailable = "—"
     static let searchLimit: UInt32 = 50
+    /// The most suggestions the panel shows for an empty query (spec 2.2).
+    static let suggestionLimit = 3
     /// How long `notice` stays.
     static let noticeDuration: Duration = .seconds(2)
     /// The interval of the one-time code reads.
@@ -120,10 +127,25 @@ final class SearchModel: ObservableObject {
         didSet {
             if query != oldValue {
                 userMoved = true
+                closeOverlay()
                 runSearch(waits: false)
             }
         }
     }
+    /// The action menu or the shortcut list over the panel (Plan 6).
+    @Published private(set) var overlay: PanelOverlay = .none
+    /// The selected entry of the action menu.
+    @Published private(set) var actionSelection = 0
+    /// The unlock screen inside the panel (Plan 6), or `nil`.
+    @Published private(set) var unlock: UnlockModel?
+    /// Makes the model of the panel's unlock screen. `nil` (the tests of Plan 3): the panel
+    /// asks for the unlock window (`onUnlockRequested`) as before.
+    var makeUnlockModel: ((AccountView?) -> UnlockModel)?
+    /// The panel's unlock screen opened an account: the search field gets the keyboard.
+    var onUnlockFinished: () -> Void = {}
+    /// An unlock attempt on the panel's unlock screen ended without an unlock (Touch ID
+    /// cancelled, a wrong password): the panel takes the keyboard back.
+    var onUnlockAttemptEnded: () -> Void = {}
     @Published private(set) var rows: [ItemRow] = []
     /// The selected result row (`ready`) or unlock row (`allLocked`).
     @Published private(set) var selection = 0
@@ -188,6 +210,7 @@ final class SearchModel: ObservableObject {
     private let clock: any ClockProtocol
     /// The item whose detail and values are loaded (`nil`: none).
     private var loadedItem: ItemRef?
+    private var unlockBusySubscription: AnyCancellable?
     private var accountsSubscription: AnyCancellable?
     private var vaultSubscription: AnyCancellable?
     /// True from `panelDidShow(target:)` to `panelDidHide()`.
@@ -267,8 +290,8 @@ final class SearchModel: ObservableObject {
         }
         let item = selectedRow?.item
         if state == .ready {
-            rows = appState.vault.search(
-                query: query, context: searchContext, limit: Self.searchLimit)
+            rows = visibleRows(appState.vault.search(
+                query: query, context: searchContext, limit: Self.searchLimit))
         }
         let index = item.flatMap { item in rows.firstIndex { $0.item == item } } ?? 0
         select(index, reload: true)
@@ -296,7 +319,10 @@ final class SearchModel: ObservableObject {
         clearSearchPending()
         clearValues()
         clearNotice()
+        closeOverlay()
+        closeUnlock()
         focus = .list
+        if selectedField != 0 { selectedField = 0 }
     }
 
     /// Shows `text` in the panel for `noticeDuration`. With an `action` the notice has a
@@ -336,6 +362,7 @@ final class SearchModel: ObservableObject {
             state = .ready
             lockedAccounts = accounts.filter { !$0.unlocked }
         }
+        syncUnlock()
         // The accounts changed or the panel shows: load the detail again.
         runSearch(reload: true)
     }
@@ -351,13 +378,13 @@ final class SearchModel: ObservableObject {
         if state == .ready {
             let perf = Perf.begin("SearchKeystroke")
             if waits {
-                rows = appState.vault.search(
-                    query: query, context: searchContext, limit: Self.searchLimit)
+                rows = visibleRows(appState.vault.search(
+                    query: query, context: searchContext, limit: Self.searchLimit))
                 Perf.end(perf)
             } else if let found = appState.vault.trySearch(
                 query: query, context: searchContext, limit: Self.searchLimit)
             {
-                rows = found
+                rows = visibleRows(found)
                 Perf.end(perf)
             } else {
                 markSearchPending()
@@ -367,9 +394,17 @@ final class SearchModel: ObservableObject {
             rows = []
         }
         clearSearchPending()
+        closeOverlay()
         select(0, reload: reload)
-        if focus != .list { focus = .list }
+        if isDetailOpen { closeDetail() }
         if selectedField != 0 { selectedField = 0 }
+    }
+
+    /// The rows the panel shows for a search result: all of them for a query, and for an
+    /// empty query only the first `suggestionLimit` items that match the front app or page.
+    private func visibleRows(_ found: [ItemRow]) -> [ItemRow] {
+        guard query.isEmpty else { return found }
+        return Array(found.filter(\.contextMatch).prefix(Self.suggestionLimit))
     }
 
     private func markSearchPending() {
@@ -415,6 +450,9 @@ final class SearchModel: ObservableObject {
         let item = selectedRow?.item
         if !reload, item != nil, item == loadedItem { return }
 
+        // A reload of the item in the open detail (a sync) keeps the detail open.
+        let keepsDetail = reload && isDetailOpen && item != nil && item == loadedItem
+        let field = selectedField
         loadedItem = item
         clearValues()
         if focus != .list { focus = .list }
@@ -432,8 +470,10 @@ final class SearchModel: ObservableObject {
             detail = nil
         }
         if detailLoadFailed != failed { detailLoadFailed = failed }
-        loadPlainValues()
-        reloadTOTP()
+        if keepsDetail, let fields = detail?.fields {
+            openDetail()
+            if fields.indices.contains(field) { selectedField = field }
+        }
     }
 
     /// Forgets every shown value: the plain values, the revealed secrets and the code. The
@@ -450,7 +490,7 @@ final class SearchModel: ObservableObject {
     /// reprompt grant). Does nothing while the panel is hidden or the item has no TOTP.
     func reloadTOTP() {
         stopTOTP()
-        guard isShown, let row = detail?.row, row.hasTotp else { return }
+        guard isShown, isDetailOpen, let row = detail?.row, row.hasTotp else { return }
         readTOTP(row.item)
     }
 
@@ -491,7 +531,9 @@ final class SearchModel: ObservableObject {
 
     func moveUp() {
         userMoved = true
-        if focus == .detail {
+        if overlay == .actions {
+            actionSelection = max(actionSelection - 1, 0)
+        } else if focus == .detail {
             selectedField = max(selectedField - 1, 0)
         } else if selection > 0 {
             select(selection - 1)
@@ -500,28 +542,58 @@ final class SearchModel: ObservableObject {
 
     func moveDown() {
         userMoved = true
-        if focus == .detail {
+        if overlay == .actions {
+            actionSelection = min(actionSelection + 1, max(actions.count - 1, 0))
+        } else if focus == .detail {
             selectedField = min(selectedField + 1, max((detail?.fields.count ?? 0) - 1, 0))
         } else if selection < rowCount - 1 {
             select(selection + 1)
         }
     }
 
-    /// `→`: the arrow keys move in the detail.
+    /// True while the detail of the selected item is open (in place of the list).
+    var isDetailOpen: Bool { focus == .detail }
+
+    /// Opens the detail of the selected item and reads its plain values and TOTP code. The
+    /// values load only here (Plan 6): a selection in the list reads no value. `reveal`
+    /// selects that field, when the item has it.
+    func openDetail(reveal: FieldKey? = nil) {
+        // An item that could not be loaded opens too: the detail shows the error.
+        guard detail != nil || detailLoadFailed else { return }
+        // A late page URL does not close the detail the user opened.
+        userMoved = true
+        if !isDetailOpen {
+            focus = .detail
+            selectedField = 0
+            loadPlainValues()
+            reloadTOTP()
+        }
+        if let reveal, let index = detail?.fields.firstIndex(where: { $0.field == reveal }) {
+            selectedField = index
+        }
+    }
+
+    /// Closes the detail: the values are forgotten and the TOTP timer stops.
+    func closeDetail() {
+        clearValues()
+        focus = .list
+        if selectedField != 0 { selectedField = 0 }
+    }
+
+    /// `→`: opens the detail.
     func focusDetail() {
-        guard detail?.fields.isEmpty == false else { return }
-        focus = .detail
+        openDetail()
     }
 
     /// `←`: back to the list.
     func focusList() {
-        focus = .list
+        closeDetail()
     }
 
     func selectField(_ index: Int) {
         guard let detail, detail.fields.indices.contains(index) else { return }
+        openDetail()
         selectedField = index
-        focus = .detail
     }
 
     // MARK: Actions
@@ -530,6 +602,21 @@ final class SearchModel: ObservableObject {
     /// target app (`canFill`) is filled from the list. Otherwise the `defaultCopyField` is
     /// copied, or the focus moves to the detail.
     func performDefaultAction() {
+        switch overlay {
+        case .actions:
+            let list = actions
+            if list.indices.contains(actionSelection) {
+                performAction(list[actionSelection].kind)
+            } else {
+                closeOverlay()
+            }
+            return
+        case .shortcuts:
+            closeOverlay()
+            return
+        case .none:
+            break
+        }
         switch state {
         case .noAccounts:
             onAddAccountRequested()
@@ -542,12 +629,105 @@ final class SearchModel: ObservableObject {
                 return
             }
             if fill(.login) { return }
-            if let field = defaultCopyField {
-                copy(field, of: row)
+            if defaultCopyField != nil {
+                copyDefaultField()
             } else {
                 focusDetail()
             }
         }
+    }
+
+    /// Copies the field Enter copies from the list (`defaultCopyField`).
+    func copyDefaultField() {
+        guard let row = selectedRow, let field = defaultCopyField else { return }
+        copy(field, of: row)
+    }
+
+    // MARK: Overlays (Plan 6)
+
+    /// ⌘K: the action menu of the selected item.
+    func showActions() {
+        guard !isDetailOpen, !actions.isEmpty else { return }
+        // A late page URL does not reorder the rows under the open menu.
+        userMoved = true
+        actionSelection = 0
+        overlay = .actions
+    }
+
+    /// ⌘/: the shortcut list.
+    func showShortcuts() {
+        userMoved = true
+        overlay = .shortcuts
+    }
+
+    // MARK: Unlock inside the panel (Plan 6)
+
+    /// Shows the unlock screen for `account` (`nil`: the first locked account). Without
+    /// `makeUnlockModel` the unlock window opens instead.
+    func showUnlock(account: AccountView? = nil) {
+        guard let makeUnlockModel else {
+            onUnlockRequested(account ?? lockedAccounts.first)
+            return
+        }
+        closeUnlock()
+        closeOverlay()
+        // No value of the item stays in memory behind the unlock screen.
+        if isDetailOpen { closeDetail() }
+        let model = makeUnlockModel(account)
+        guard model.selectedAccount != nil else { return }
+        model.onUnlocked = { [weak self] _ in self?.unlockDidFinish() }
+        // An attempt ended (Touch ID or a password check): the system dialog or a click
+        // elsewhere may have taken the keyboard, so the panel takes it back.
+        unlockBusySubscription = model.$isBusy
+            .removeDuplicates()
+            .dropFirst()
+            .filter { !$0 }
+            .sink { [weak self, weak model] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let model, self.unlock === model else { return }
+                    self.onUnlockAttemptEnded()
+                }
+            }
+        let sessionExpired = model.onSessionExpired
+        model.onSessionExpired = { [weak self] account in
+            self?.closeUnlock()
+            sessionExpired(account)
+        }
+        unlock = model
+    }
+
+    /// Closes the unlock screen. The typed password is emptied.
+    func closeUnlock() {
+        unlockBusySubscription = nil
+        guard let unlock else { return }
+        unlock.close()
+        self.unlock = nil
+    }
+
+    private func unlockDidFinish() {
+        closeUnlock()
+        refresh()
+        onUnlockFinished()
+    }
+
+    /// Keeps the unlock screen in step with the accounts: it shows while the panel is on
+    /// screen and every account is locked. It closes when no locked account is left.
+    private func syncUnlock() {
+        switch state {
+        case .allLocked:
+            // The account is passed: during the `$accounts` update `appState.accounts` still
+            // holds the old list, so the unlock model could not find a locked account.
+            if isShown, unlock == nil, makeUnlockModel != nil { showUnlock(account: lockedAccounts.first) }
+        case .noAccounts:
+            closeUnlock()
+        case .ready:
+            if lockedAccounts.isEmpty { closeUnlock() }
+        }
+    }
+
+    func closeOverlay() {
+        if overlay != .none { overlay = .none }
+        if actionSelection != 0 { actionSelection = 0 }
     }
 
     /// The field Enter copies from the list: a login's password (its username when the
@@ -576,6 +756,17 @@ final class SearchModel: ObservableObject {
     /// A ⌘ shortcut. True when the panel used it (an item is selected).
     @discardableResult
     func handle(_ shortcut: PanelShortcut) -> Bool {
+        // The unlock screen covers the search: no item shortcut acts on the hidden item.
+        if unlock != nil { return false }
+        if shortcut == .shortcuts {
+            showShortcuts()
+            return true
+        }
+        if shortcut == .unlock {
+            guard !lockedAccounts.isEmpty else { return false }
+            showUnlock()
+            return true
+        }
         guard let row = selectedRow else { return false }
         switch shortcut {
         case .copyPrimary:
@@ -593,6 +784,8 @@ final class SearchModel: ObservableObject {
         case .openURL:
             if let index = urlIndex { onOpenURL(row.item, index) }
         case .toggleReveal:
+            // In the list, ⌘R opens the detail on the main field: no value shows in a row.
+            if !isDetailOpen { openDetail(reveal: primaryField?.field) }
             if let field = targetField, !isHiddenByOrganization(field) {
                 onToggleReveal(row.item, field.field)
             }
@@ -600,6 +793,14 @@ final class SearchModel: ObservableObject {
             fill(.loginAndSubmit)
         case .fillTOTP:
             if row.hasTotp { fill(.totp) }
+        case .showDetails:
+            openDetail()
+        case .actions:
+            // The menu belongs to the list: in the detail, ↩ copies the selected field.
+            if isDetailOpen { return false }
+            showActions()
+        case .shortcuts, .unlock:
+            return false
         }
         return true
     }
@@ -620,7 +821,7 @@ final class SearchModel: ObservableObject {
     private var targetField: FieldView? { currentField ?? primaryField }
 
     /// The password, or the main secret field of the item's type.
-    private var primaryField: FieldView? {
+    var primaryField: FieldView? {
         guard let detail else { return nil }
         let preferred: FieldKey? = switch detail.row.kind {
         case .login: .password
@@ -658,59 +859,5 @@ final class SearchModel: ObservableObject {
         if isHiddenByOrganization(field) { return String(localized: "Hidden by your organization") }
         if field.sensitivity == .plain { return plainValues[field.field] ?? Self.unavailable }
         return revealed[field.field] ?? Self.mask
-    }
-
-    // MARK: Footer
-
-    var footerHints: [FooterHint] {
-        let close = FooterHint(keys: "esc", title: String(localized: "Close"))
-        switch state {
-        case .noAccounts:
-            return [FooterHint(keys: "↩", title: String(localized: "Add account")), close]
-        case .allLocked:
-            return [
-                FooterHint(keys: "↑↓", title: String(localized: "Select")),
-                FooterHint(keys: "↩", title: String(localized: "Unlock")), close,
-            ]
-        case .ready:
-            guard let row = selectedRow else { return [close] }
-            if canFill { return fillFooterHints(row: row) + commonHints(row: row) }
-            let enter: String = if focus == .detail {
-                String(localized: "Copy")
-            } else {
-                switch defaultCopyField?.field {
-                case .password: String(localized: "Copy password")
-                case .username: String(localized: "Copy username")
-                case .cardNumber: String(localized: "Copy number")
-                default: String(localized: "Show details")
-                }
-            }
-            return [
-                FooterHint(keys: "↩", title: enter),
-                FooterHint(keys: "⌘C", title: String(localized: "Copy")),
-            ] + commonHints(row: row)
-        }
-    }
-
-    /// The hints after ↩ and ⌘C: the other copy keys, large type, URL, show/hide, the detail
-    /// and Esc.
-    private func commonHints(row: ItemRow) -> [FooterHint] {
-        var hints: [FooterHint] = []
-        if detail?.fields.contains(where: { $0.field == .username }) == true {
-            hints.append(FooterHint(keys: "⇧⌘C", title: String(localized: "Copy username")))
-        }
-        if row.hasTotp {
-            hints.append(FooterHint(keys: "⌥⌘C", title: String(localized: "Copy code")))
-        }
-        hints.append(FooterHint(keys: "⌘L", title: String(localized: "Large type")))
-        if detail?.uris.isEmpty == false {
-            hints.append(FooterHint(keys: "⌘O", title: String(localized: "Open URL")))
-        }
-        hints.append(FooterHint(keys: "⌘R", title: String(localized: "Show/Hide")))
-        hints.append(focus == .list
-            ? FooterHint(keys: "→", title: String(localized: "Details"))
-            : FooterHint(keys: "←", title: String(localized: "List")))
-        hints.append(FooterHint(keys: "esc", title: String(localized: "Close")))
-        return hints
     }
 }

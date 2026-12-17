@@ -71,21 +71,97 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 }
 
-/// The settings window's content.
+/// The settings window's content: a tab strip with colored icons (General, Security,
+/// Accounts) over the grouped form of the selected tab. A `TabView` cannot color its icons.
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
+    @State private var tab: SettingsTab
+
+    init(model: SettingsModel, tab: SettingsTab = .general) {
+        self.model = model
+        _tab = State(initialValue: tab)
+    }
 
     var body: some View {
-        TabView {
-            GeneralSettingsView(model: model)
-                .tabItem { Label("General", systemImage: "gearshape") }
-            SecuritySettingsView(model: model)
-                .tabItem { Label("Security", systemImage: "lock") }
-            AccountsSettingsView(model: model)
-                .tabItem { Label("Accounts", systemImage: "person.2") }
+        VStack(spacing: 0) {
+            HStack(spacing: Theme.Space.xl) {
+                ForEach(SettingsTab.allCases, id: \.self) { item in
+                    SettingsTabButton(tab: item, selected: tab == item) { tab = item }
+                }
+            }
+            .padding(.vertical, Theme.Space.m)
+            .frame(maxWidth: .infinity)
+            .background(Theme.surfaceRaised)
+            Rectangle().fill(Theme.border).frame(height: 1)
+            Group {
+                switch tab {
+                case .general: GeneralSettingsView(model: model)
+                case .security: SecuritySettingsView(model: model)
+                case .accounts: AccountsSettingsView(model: model).padding(Theme.Space.xxl)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(20)
-        .frame(width: 520, height: 360)
+        .frame(width: 540, height: 400)
+        .tint(Theme.brand)
+    }
+}
+
+enum SettingsTab: CaseIterable {
+    case general, security, accounts
+
+    var title: String {
+        switch self {
+        case .general: String(localized: "General")
+        case .security: String(localized: "Security")
+        case .accounts: String(localized: "Accounts")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .general: "gearshape.fill"
+        case .security: "lock.fill"
+        case .accounts: "person.2.fill"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .general: Color("KindOther")
+        case .security: Theme.brandFill
+        case .accounts: Color("KindIdentity")
+        }
+    }
+}
+
+private struct SettingsTabButton: View {
+    let tab: SettingsTab
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: tab.symbol)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(tab.color, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text(tab.title)
+                    .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? Theme.brand : Theme.textSecondary)
+            }
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Space.xs)
+            .background(
+                selected ? Theme.brandSoft : Color.clear,
+                in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(tab.title)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
 }
 
@@ -111,7 +187,7 @@ private struct GeneralSettingsView: View {
                 if let error = model.startAtLoginError {
                     Text(error)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Theme.danger)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityLabel(error)
                 }
@@ -210,8 +286,8 @@ private struct AccountsSettingsView: View {
             }
             .accessibilityLabel(Text("Accounts"))
             if let error = model.accountError {
-                Label(error.message, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
+                Label(error.message, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Theme.danger)
                     .accessibilityLabel(error.message)
             }
             HStack {
@@ -233,8 +309,9 @@ private struct AccountRow: View {
 
     var body: some View {
         HStack {
-            Image(systemName: account.unlocked ? "lock.open.fill" : "lock.fill")
-                .foregroundStyle(.secondary)
+            Circle()
+                .fill(account.unlocked ? Theme.success : Theme.warning)
+                .frame(width: 8, height: 8)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: account.email)
@@ -244,8 +321,8 @@ private struct AccountRow: View {
             }
             Spacer()
             Text(account.unlocked ? String(localized: "Unlocked") : String(localized: "Locked"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(account.unlocked ? Theme.success : Theme.warning)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text(verbatim: "\(account.email), \(account.serverLabel), ")

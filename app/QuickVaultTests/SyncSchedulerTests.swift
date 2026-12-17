@@ -160,6 +160,8 @@ final class SyncSchedulerTests: XCTestCase {
         vault.rows = [row("Old")]
         vault.details[ref] = detail("Old")
         let model = SearchModel(appState: state)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         model.refresh()
         XCTAssertEqual(model.detail?.row.name, "Old")
 
@@ -216,6 +218,8 @@ final class SyncSchedulerTests: XCTestCase {
             viewPassword: true)
         vault.fieldValues[ref] = [.username: "user", .password: "test-secret"]
         let model = SearchModel(appState: state)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         model.refresh()
         model.revealed[.password] = "test-secret"
         let monitor = LockMonitor(

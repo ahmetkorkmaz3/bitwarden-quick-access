@@ -18,19 +18,4 @@ extension SearchModel {
         onFill(row.item, mode, target)
         return true
     }
-
-    /// The first hints while `canFill`: ↩ (fill from the list, copy from the detail), ⌘↩,
-    /// ⌥↩ (only with TOTP: it does nothing without) and ⌘C.
-    func fillFooterHints(row: ItemRow) -> [FooterHint] {
-        let enter = focus == .detail ? String(localized: "Copy") : String(localized: "Fill")
-        var hints = [
-            FooterHint(keys: "↩", title: enter),
-            FooterHint(keys: "⌘↩", title: String(localized: "Fill and submit")),
-        ]
-        if row.hasTotp {
-            hints.append(FooterHint(keys: "⌥↩", title: String(localized: "Fill code")))
-        }
-        hints.append(FooterHint(keys: "⌘C", title: String(localized: "Copy password")))
-        return hints
-    }
 }

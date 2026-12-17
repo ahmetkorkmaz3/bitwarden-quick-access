@@ -6,27 +6,43 @@ struct LoginView: View {
     @ObservedObject var model: LoginModel
 
     var body: some View {
+        VStack(spacing: 0) {
+            HeroHeader(
+                title: model.resumeAccount == nil
+                    ? String(localized: "Sign in to Bitwarden")
+                    : String(localized: "Sign in again"),
+                subtitle: model.stepIndex.map { String(localized: "Step \($0.current) of \($0.total)") }
+                    ?? model.resumeAccount?.email,
+                step: model.stepIndex)
+            form
+        }
+        .frame(width: 400)
+        .background(Theme.surface)
+        .disabled(model.isBusy && model.screen != .waitingForBrowser)
+    }
+
+    private var form: some View {
         VStack(alignment: .leading, spacing: 14) {
             content
             if model.needsRestart {
-                Label(LoginModel.restartMessage, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
+                Label(LoginModel.restartMessage, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Theme.danger)
                     .accessibilityLabel(LoginModel.restartMessage)
                 HStack {
                     Spacer()
                     Button("Start again", action: model.startAgain)
                         .keyboardShortcut(.defaultAction)
+                        .buttonStyle(PrimaryButtonStyle())
                 }
             }
             if let error = model.error {
-                Label(error.message, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
+                Label(error.message, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Theme.danger)
                     .accessibilityLabel(error.message)
             }
         }
-        .padding(20)
-        .frame(width: 400)
-        .disabled(model.isBusy && model.screen != .waitingForBrowser)
+        .padding(Theme.Space.xxl)
+        .tint(Theme.brand)
     }
 
     @ViewBuilder
@@ -55,6 +71,7 @@ struct LoginView: View {
                 Spacer()
                 Button("Close", action: model.requestClose)
                     .keyboardShortcut(.defaultAction)
+                    .buttonStyle(PrimaryButtonStyle())
             }
         }
     }
@@ -69,7 +86,7 @@ struct LoginView: View {
                 Text("bitwarden.eu (EU)").tag(LoginModel.ServerOption.eu)
                 Text("Self-hosted").tag(LoginModel.ServerOption.selfHosted)
             }
-            .pickerStyle(.radioGroup)
+            .pickerStyle(.segmented)
             .labelsHidden()
             .accessibilityLabel(Text("Server"))
             if model.serverOption == .selfHosted {
@@ -82,6 +99,7 @@ struct LoginView: View {
                 Spacer()
                 Button("Continue", action: model.continueFromServer)
                     .keyboardShortcut(.defaultAction)
+                    .buttonStyle(PrimaryButtonStyle())
             }
         }
     }
@@ -131,6 +149,7 @@ struct LoginView: View {
                 if model.isBusy { ProgressView().controlSize(.small) }
                 Button("Sign In", action: start)
                     .keyboardShortcut(.defaultAction)
+                    .buttonStyle(PrimaryButtonStyle())
             }
         }
     }
@@ -190,6 +209,7 @@ struct LoginView: View {
                 Spacer()
                 Button("Continue") { run(model.submitTwoFactor) }
                     .keyboardShortcut(.defaultAction)
+                    .buttonStyle(PrimaryButtonStyle())
             }
         }
     }
@@ -214,6 +234,7 @@ struct LoginView: View {
                     Spacer()
                     Button("Continue") { run(model.submitPastedAddress) }
                         .keyboardShortcut(.defaultAction)
+                        .buttonStyle(PrimaryButtonStyle())
                 }
             }
         }
@@ -230,6 +251,7 @@ struct LoginView: View {
                 Spacer()
                 Button("Continue") { run(model.submitNewDeviceCode) }
                     .keyboardShortcut(.defaultAction)
+                    .buttonStyle(PrimaryButtonStyle())
             }
         }
     }
@@ -244,6 +266,7 @@ struct LoginView: View {
                 Spacer()
                 Button("Continue") { run(model.submitMasterPassword) }
                     .keyboardShortcut(.defaultAction)
+                    .buttonStyle(PrimaryButtonStyle())
             }
         }
     }

@@ -2,133 +2,198 @@ import AppKit
 import QuickVaultCore
 import SwiftUI
 
-/// The panel content: the search field on top, the result list on the left, the detail of
-/// the selected item on the right and the shortcut hints at the bottom.
+/// The panel content (Plan 6): the search bar on top and, under it, the suggestions, the
+/// results, the detail, the shortcut list, the unlock screen or an empty state. With an
+/// empty query and no suggestion the panel is only the bar.
 struct SearchView: View {
     @ObservedObject var model: SearchModel
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
-                    .font(.title2)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                SearchField(model: model)
+            SearchBar(model: model)
+            if model.preferredHeight > SearchPanel.barHeight {
+                Rectangle().fill(Theme.border).frame(height: 1)
+                content
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
-            Divider()
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
-            FooterHintsView(hints: model.footerHints)
         }
-        .frame(width: SearchPanel.size.width, height: SearchPanel.size.height)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .frame(width: SearchPanel.width, height: model.preferredHeight, alignment: .top)
+        .background(Theme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
+                .strokeBorder(Theme.brand.opacity(0.18), lineWidth: 1))
+        .overlay(alignment: .bottom) {
+            if let notice = model.notice {
+                NoticeView(text: notice, action: model.noticeAction)
+                    .padding(Theme.Space.ml)
+                    .transition(.opacity)
+            }
+        }
     }
 
     @ViewBuilder
     private var content: some View {
-        switch model.state {
-        case .noAccounts:
-            StatusRowsView {
-                StatusRow(
+        if let unlock = model.unlock {
+            PanelUnlockView(model: unlock)
+        } else {
+            switch model.state {
+            case .noAccounts:
+                EmptyStateView(
                     symbol: "person.crop.circle.badge.plus",
-                    title: String(localized: "Add an account"),
-                    subtitle: String(localized: "Sign in to a Bitwarden account to search it."),
-                    selected: true,
+                    title: String(localized: "Add your Bitwarden account"),
+                    message: String(localized: "Sign in once. Then search your vault from any app."),
+                    buttonTitle: String(localized: "Sign In"),
                     action: { model.onAddAccountRequested() })
-            }
-        case .allLocked(let accounts):
-            StatusRowsView {
-                ForEach(Array(accounts.enumerated()), id: \.element.id) { index, account in
-                    StatusRow(
-                        symbol: "lock.fill",
-                        title: String(localized: "Unlock \(account.email)"),
-                        subtitle: account.serverLabel,
-                        selected: index == model.selection,
-                        action: { model.onUnlockRequested(account) })
+            case .allLocked(let accounts):
+                // Without the unlock screen (no `makeUnlockModel`): a row for each account.
+                VStack(spacing: 2) {
+                    ForEach(Array(accounts.enumerated()), id: \.element.id) { index, account in
+                        StatusRow(
+                            symbol: "lock.fill",
+                            title: String(localized: "Unlock \(account.email)"),
+                            subtitle: account.serverLabel,
+                            selected: index == model.selection,
+                            action: { model.onUnlockRequested(account) })
+                    }
                 }
+                .padding(Theme.Space.s)
+            case .ready:
+                readyContent
             }
-        case .ready:
-            HStack(spacing: 0) {
-                ResultListView(model: model)
-                    .frame(width: 300)
-                Divider()
-                DetailView(model: model)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var readyContent: some View {
+        if model.overlay == .shortcuts {
+            ShortcutSheetView()
+        } else if model.isDetailOpen {
+            DetailView(model: model)
+        } else if model.rows.isEmpty {
+            if !model.query.isEmpty {
+                EmptyStateView(
+                    symbol: "magnifyingglass",
+                    title: String(localized: "No items match “\(model.query)”"),
+                    message: String(localized: "Check the spelling, or search by website or username."),
+                    compact: true)
             }
+        } else {
+            ResultListView(model: model)
+                .overlay(alignment: .topTrailing) {
+                    if model.overlay == .actions {
+                        ActionMenuView(model: model)
+                            .padding(Theme.Space.s)
+                    }
+                }
         }
     }
 }
 
-/// The result rows, and the "N locked accounts" hint when some accounts are locked.
+/// The search bar: the search symbol, the field, the locked accounts and the shortcut list
+/// button.
+private struct SearchBar: View {
+    @ObservedObject var model: SearchModel
+
+    var body: some View {
+        HStack(spacing: Theme.Space.ml) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 24, height: 24)
+                .background(Theme.brandFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .accessibilityHidden(true)
+            SearchField(model: model)
+            if model.state == .ready, !model.lockedAccounts.isEmpty, model.unlock == nil {
+                Button(action: { model.showUnlock() }) {
+                    Label(
+                        String(localized: "\(model.lockedAccounts.count) locked"),
+                        systemImage: "lock.fill")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, Theme.Space.m)
+                        .padding(.vertical, 3)
+                        .foregroundStyle(Theme.warning)
+                        .background(Theme.warning.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(String(localized: "Unlock accounts (⌘U)"))
+                .accessibilityLabel(String(localized: "\(model.lockedAccounts.count) locked accounts"))
+                .accessibilityHint(String(localized: "Unlock"))
+            }
+            Button(action: { model.showShortcuts() }) {
+                Image(systemName: "questionmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 22, height: 22)
+                    .overlay(Circle().strokeBorder(Theme.border, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help(String(localized: "Keyboard shortcuts (⌘/)"))
+            .accessibilityLabel(String(localized: "Keyboard shortcuts"))
+        }
+        .padding(.horizontal, Theme.Space.xl)
+        .frame(height: SearchPanel.barHeight)
+    }
+}
+
+/// The result rows. With an empty query they are the suggestions, under a title.
 private struct ResultListView: View {
     @ObservedObject var model: SearchModel
 
     var body: some View {
-        VStack(spacing: 0) {
-            if model.rows.isEmpty {
-                Text(String(localized: "No results"))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 2) {
-                            ForEach(Array(model.rows.enumerated()), id: \.element.item) { index, row in
-                                ResultRowView(
-                                    row: row,
-                                    showsAccount: model.showsAccountLabel,
-                                    selected: index == model.selection
-                                )
-                                .contentShape(Rectangle())
-                                .onTapGesture { model.select(index) }
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if model.query.isEmpty {
+                        Text(String(localized: "Suggested"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .textCase(.uppercase)
+                            .tracking(0.4)
+                            .foregroundStyle(Theme.brand)
+                            .padding(.horizontal, Theme.Space.ml)
+                            .frame(height: SearchPanel.sectionHeaderHeight, alignment: .bottomLeading)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    ForEach(Array(model.rows.enumerated()), id: \.element.item) { index, row in
+                        let selected = index == model.selection
+                        ResultRowView(
+                            row: row,
+                            showsAccount: model.showsAccountLabel,
+                            showsSuggestedTag: !model.query.isEmpty,
+                            selected: selected,
+                            hint: selected ? model.rowHint : nil
+                        )
+                        .frame(height: SearchPanel.rowHeight)
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            model.select(index)
+                            model.openDetail()
+                        }
+                        .onTapGesture { model.select(index) }
+                        .contextMenu {
+                            ForEach(model.actions) { action in
+                                Button(action.title) {
+                                    model.select(index)
+                                    model.performAction(action.kind)
+                                }
                             }
                         }
-                        .padding(6)
-                    }
-                    .onChange(of: model.selection) { _, index in
-                        if model.rows.indices.contains(index) { proxy.scrollTo(model.rows[index].item) }
                     }
                 }
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel(String(localized: "Results"))
+                .padding(.horizontal, Theme.Space.s)
+                .padding(.vertical, SearchPanel.listPadding / 2)
             }
-            if !model.lockedAccounts.isEmpty {
-                Divider()
-                Button(action: { model.unlockLockedAccounts() }) {
-                    Label(
-                        String(localized: "\(model.lockedAccounts.count) locked accounts"),
-                        systemImage: "lock")
-                        .font(.caption)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .accessibilityHint(String(localized: "Unlock"))
+            .scrollIndicators(.automatic)
+            .onChange(of: model.selection) { _, index in
+                if model.rows.indices.contains(index) { proxy.scrollTo(model.rows[index].item) }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(model.query.isEmpty ? String(localized: "Suggestions") : String(localized: "Results"))
     }
 }
 
-/// The rows of the `noAccounts` and `allLocked` states.
-private struct StatusRowsView<Rows: View>: View {
-    @ViewBuilder let rows: () -> Rows
-
-    var body: some View {
-        VStack(spacing: 2) {
-            rows()
-            Spacer(minLength: 0)
-        }
-        .padding(6)
-    }
-}
-
+/// A row of the locked state without the unlock screen.
 private struct StatusRow: View {
     let symbol: String
     let title: String
@@ -138,25 +203,28 @@ private struct StatusRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
+            HStack(spacing: Theme.Space.ml) {
                 Image(systemName: symbol)
-                    .font(.title3)
-                    .frame(width: 24)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(Theme.warning, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).lineLimit(1)
+                    Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(selected ? Color.white.opacity(0.85) : Theme.textSecondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .foregroundStyle(selected ? Color.white : Theme.textPrimary)
+            .padding(.horizontal, Theme.Space.ml)
+            .frame(height: SearchPanel.rowHeight)
             .background(
-                selected ? Color.accentColor.opacity(0.25) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                selected ? Theme.brandFill : Color.clear,
+                in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -168,7 +236,7 @@ private struct StatusRow: View {
 
 /// The search text field. It is an `NSTextField` so the panel can make it the first
 /// responder directly (SwiftUI focus does not reach a field in a non-activating panel). It
-/// looks like a plain SwiftUI `TextField` with the `.title2` font.
+/// looks like a plain SwiftUI `TextField` with a 20 pt font.
 ///
 /// The field keeps the keyboard: its delegate takes ↑, ↓, ←, → and Enter and sends them to
 /// the model. Esc is taken by `SearchPanel.sendEvent`, the ⌘ shortcuts by
@@ -184,7 +252,8 @@ struct SearchField: NSViewRepresentable {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = .preferredFont(forTextStyle: .title2)
+        field.font = .systemFont(ofSize: 20)
+        field.textColor = NSColor(named: "TextPrimary")
         field.placeholderString = String(localized: "Search vault")
         field.setAccessibilityLabel(String(localized: "Search vault"))
         field.cell?.usesSingleLineMode = true
@@ -198,6 +267,18 @@ struct SearchField: NSViewRepresentable {
 
     func updateNSView(_ field: NSTextField, context: Context) {
         if field.stringValue != model.query { field.stringValue = model.query }
+        // Only a search takes text: the field is off on the unlock screen and the other
+        // states, so the keyboard goes to their own controls.
+        let searching = model.state == .ready && model.unlock == nil
+        if field.isEnabled != searching { field.isEnabled = searching }
+        let placeholder = if searching {
+            String(localized: "Search vault")
+        } else if model.state == .noAccounts {
+            String(localized: "Add an account to search")
+        } else {
+            String(localized: "Unlock to search")
+        }
+        if field.placeholderString != placeholder { field.placeholderString = placeholder }
     }
 
     @MainActor
@@ -229,15 +310,15 @@ struct SearchField: NSViewRepresentable {
             case #selector(NSResponder.moveRight(_:)):
                 // → moves to the detail only from the end of the text; else it moves the caret.
                 let range = textView.selectedRange()
-                guard model.focus == .list, range.length == 0,
+                guard !model.isDetailOpen, model.overlay == .none, range.length == 0,
                       range.location == (textView.string as NSString).length,
                       model.detail != nil
                 else { return false }
-                model.focusDetail()
-                return model.focus == .detail
+                model.openDetail()
+                return model.isDetailOpen
             case #selector(NSResponder.moveLeft(_:)):
-                guard model.focus == .detail else { return false }
-                model.focusList()
+                guard model.isDetailOpen else { return false }
+                model.closeDetail()
                 return true
             default:
                 // Esc (`cancelOperation`) is taken by `SearchPanel.sendEvent`.

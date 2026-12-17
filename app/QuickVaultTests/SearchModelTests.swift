@@ -12,6 +12,8 @@ final class SearchModelTests: XCTestCase {
         let state = AppState(vault: vault, settings: Settings())
         state.refreshAccounts()
         let model = SearchModel(appState: state)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         return (vault, state, model)
     }
 
@@ -56,8 +58,10 @@ final class SearchModelTests: XCTestCase {
 
     func testEmptyQueryShowsCoreOrder() {
         let (vault, _, model) = makeModel(accounts: [alice])
-        vault.rows = [Self.row("recent"), Self.row("frequent")]
-        model.refresh()
+        // Plan 6: an empty query shows only the items that match the context, in core order.
+        vault.rows = [Self.row("recent"), Self.row("other"), Self.row("frequent")]
+        vault.contextMatches = ["recent", "frequent"]
+        model.query = ""
         XCTAssertEqual(vault.searchQueries.last, "")
         XCTAssertEqual(model.rows.map(\.item.cipherId), ["recent", "frequent"])
     }
@@ -267,6 +271,8 @@ final class SearchModelTests: XCTestCase {
         vault.details = [row.item: detail]
         vault.fieldValues = [row.item: values]
         model.refresh()
+        // Plan 6: values load only in the open detail.
+        model.openDetail()
         return (vault, model, try XCTUnwrap(model.detail))
     }
 
@@ -315,8 +321,14 @@ final class SearchModelTests: XCTestCase {
         vault.details[second.item] = Self.loginDetail(second)
         vault.fieldValues[second.item] = [.username: "user-2"]
         model.refresh()
+        // Plan 6: values load only in the open detail.
+        XCTAssertTrue(model.plainValues.isEmpty)
+        model.openDetail()
         XCTAssertEqual(model.plainValues, [.username: "user-1"])
+        model.closeDetail()
         model.moveDown()
+        XCTAssertTrue(model.plainValues.isEmpty)
+        model.openDetail()
         XCTAssertEqual(model.plainValues, [.username: "user-2"])
     }
 
@@ -354,14 +366,15 @@ final class SearchModelTests: XCTestCase {
         model.refresh()
 
         XCTAssertEqual(model.defaultCopyField?.field, .username)
-        XCTAssertEqual(model.footerHints.first, FooterHint(keys: "↩", title: String(localized: "Copy username")))
+        // Plan 6: the row hint takes the place of the footer.
+        XCTAssertEqual(model.rowHint, "↩ " + String(localized: "Copy username"))
         model.performDefaultAction()
         XCTAssertEqual(copies, [.username])
 
         // A login that allows the password: Enter and the footer say "Copy password".
         vault.details = [row.item: Self.loginDetail(row)]
         model.refresh()
-        XCTAssertEqual(model.footerHints.first, FooterHint(keys: "↩", title: String(localized: "Copy password")))
+        XCTAssertEqual(model.rowHint, "↩ " + String(localized: "Copy password"))
         model.performDefaultAction()
         XCTAssertEqual(copies, [.username, .password])
     }
@@ -392,16 +405,17 @@ final class SearchModelTests: XCTestCase {
         vault.fieldValues = [first.item: [.username: "user-1"]]
         model.refresh()
         let items = vault.itemRequests.count
+        model.focusDetail()
         let reveals = vault.revealRequests.count
         model.revealed[.password] = "test-value"
-        model.focusDetail()
 
         // The next keystroke keeps the same top row: nothing reloads. The focus goes back
         // to the list (R16).
+        // Plan 6: going back to the list closes the detail, so the revealed value goes.
         model.query = "i"
         XCTAssertEqual(vault.itemRequests.count, items)
         XCTAssertEqual(vault.revealRequests.count, reveals)
-        XCTAssertEqual(model.revealed, [.password: "test-value"])
+        XCTAssertTrue(model.revealed.isEmpty)
         XCTAssertEqual(model.focus, .list)
 
         // Another top row loads and clears.
@@ -465,6 +479,8 @@ final class SearchModelTests: XCTestCase {
         state.refreshAccounts()
         let clock = ManualClock()
         let model = SearchModel(appState: state, clock: clock)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         vault.rows = [Self.row("old")]
         model.refresh()
 
@@ -490,6 +506,8 @@ final class SearchModelTests: XCTestCase {
         state.refreshAccounts()
         let clock = ManualClock()
         let model = SearchModel(appState: state, clock: clock)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         let withCode = Self.row("1", totp: true)
         let without = Self.row("2")
         vault.rows = [withCode, without]
@@ -505,6 +523,9 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(model.totp, .none)
 
         model.panelDidShow(target: nil)
+        // Plan 6: values load only in the open detail.
+        XCTAssertTrue(vault.totpRequests.isEmpty)
+        model.openDetail()
         XCTAssertEqual(vault.totpRequests.count, 1)
         XCTAssertEqual(model.totp, .code(TotpCode(code: "123456", secondsLeft: 20)))
         vault.totpCodes[withCode.item] = TotpCode(code: "123456", secondsLeft: 19)
@@ -515,14 +536,18 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(vault.totpRequests.count, 5)
 
         // An item without TOTP: the timer stops.
+        model.closeDetail()
         model.moveDown()
+        model.openDetail()
         XCTAssertEqual(model.totp, .none)
         XCTAssertEqual(clock.pendingCount, 0)
         clock.advance(by: .seconds(5))
         XCTAssertEqual(vault.totpRequests.count, 5)
 
         // Back to the item, then the panel hides: the timer stops and the code is dropped.
+        model.closeDetail()
         model.moveUp()
+        model.openDetail()
         XCTAssertEqual(vault.totpRequests.count, 6)
         model.panelDidHide()
         XCTAssertEqual(model.totp, .none)
@@ -537,6 +562,8 @@ final class SearchModelTests: XCTestCase {
         state.refreshAccounts()
         let clock = ManualClock()
         let model = SearchModel(appState: state, clock: clock)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         let first = Self.row("1", reprompt: true, totp: true)
         vault.rows = [first]
         vault.details = [first.item: Self.loginDetail(first)]
@@ -544,6 +571,8 @@ final class SearchModelTests: XCTestCase {
         vault.repromptItems = [first.item]
 
         model.panelDidShow(target: nil)
+        // Plan 6: values load only in the open detail.
+        model.openDetail()
         XCTAssertEqual(model.totp, .needsReprompt)
         XCTAssertEqual(clock.pendingCount, 0)
 
@@ -560,11 +589,15 @@ final class SearchModelTests: XCTestCase {
         state.refreshAccounts()
         let clock = ManualClock()
         let model = SearchModel(appState: state, clock: clock)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         let first = Self.row("1", totp: true)
         vault.rows = [first]
         vault.details = [first.item: Self.loginDetail(first)]
         vault.totpCodes[first.item] = TotpCode(code: "123456", secondsLeft: 20)
         model.panelDidShow(target: nil)
+        // Plan 6: values load only in the open detail.
+        model.openDetail()
         model.revealed[.password] = "test-value"
         XCTAssertEqual(clock.pendingCount, 1)
 
@@ -578,6 +611,8 @@ final class SearchModelTests: XCTestCase {
         let (_, state, _) = makeModel(accounts: [alice])
         let clock = ManualClock()
         let model = SearchModel(appState: state, clock: clock)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         model.showNotice("A notice")
         XCTAssertEqual(model.notice, "A notice")
         clock.advance(by: SearchModel.noticeDuration)
@@ -644,6 +679,8 @@ extension SearchModelTests {
         let clock = ManualClock()
         let model = SearchModel(appState: state, clock: clock)
         vault.rows = [Self.row("other"), Self.row("github")]
+        // Plan 6: an empty query shows only suggestions. Both items match the app.
+        vault.contextMatches = ["other", "github"]
         model.panelDidShow(target: Self.safari)
         return (vault, model, clock)
     }
@@ -663,7 +700,8 @@ extension SearchModelTests {
             vault.searchContexts.last,
             SearchContext(
                 url: "https://github.com/login", appBundleId: "com.apple.Safari", appName: "Safari"))
-        XCTAssertEqual(model.rows.map(\.item.cipherId), ["github", "other"])
+        // Plan 6: only the item that matches the page stays as a suggestion.
+        XCTAssertEqual(model.rows.map(\.item.cipherId), ["github"])
         XCTAssertTrue(model.rows[0].contextMatch)
         XCTAssertEqual(model.selection, 0)
         XCTAssertEqual(model.pageURL, Self.page)
@@ -835,25 +873,22 @@ extension SearchModelTests {
         XCTAssertEqual(noCopies(), [])
     }
 
-    func testFooterShowsFillHints() {
+    // Plan 6: the action menu and the row hint take the place of the footer hints.
+    func testRowHintInFillModeSaysFill() {
         let (model, _, _, _) = makeFillModel(target: Self.fillTarget)
-        let hints = model.footerHints
-        XCTAssertEqual(Array(hints.prefix(4)), [
-            FooterHint(keys: "↩", title: String(localized: "Fill")),
-            FooterHint(keys: "⌘↩", title: String(localized: "Fill and submit")),
-            FooterHint(keys: "⌥↩", title: String(localized: "Fill code")),
-            FooterHint(keys: "⌘C", title: String(localized: "Copy password")),
-        ])
+        XCTAssertEqual(model.rowHint, "↩ " + String(localized: "Fill"))
+        XCTAssertEqual(Array(model.actions.prefix(4)).map(\.keys), ["↩", "⌘↩", "⌥↩", "⌘C"])
+        XCTAssertEqual(model.actions[3].title, String(localized: "Copy password"))
 
-        // No TOTP: no code hint.
+        // No TOTP: no code action.
         model.moveDown()
-        XCTAssertFalse(model.footerHints.contains { $0.keys == "⌥↩" })
-        XCTAssertTrue(model.footerHints.contains { $0.keys == "⌘↩" })
+        XCTAssertFalse(model.actions.contains { $0.keys == "⌥↩" })
+        XCTAssertTrue(model.actions.contains { $0.keys == "⌘↩" })
 
-        // No target: the hints of Plan 3.
+        // No target: Enter copies, no fill action.
         let (noTarget, _, _, _) = makeFillModel(target: nil)
-        XCTAssertEqual(noTarget.footerHints.first, FooterHint(keys: "↩", title: String(localized: "Copy password")))
-        XCTAssertFalse(noTarget.footerHints.contains { $0.keys == "⌘↩" })
+        XCTAssertEqual(noTarget.rowHint, "↩ " + String(localized: "Copy password"))
+        XCTAssertFalse(noTarget.actions.contains { $0.keys == "⌘↩" })
     }
 
     /// A notice with a button stays until the panel hides.
@@ -861,6 +896,8 @@ extension SearchModelTests {
         let (_, state, _) = makeModel(accounts: [alice])
         let clock = ManualClock()
         let model = SearchModel(appState: state, clock: clock)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         model.panelDidShow(target: nil)
         var performed = 0
         model.showNotice("Message", action: NoticeAction(title: "Button") { performed += 1 })

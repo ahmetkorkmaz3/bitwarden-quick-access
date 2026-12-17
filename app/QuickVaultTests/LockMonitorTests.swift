@@ -25,6 +25,8 @@ final class LockMonitorTests: XCTestCase {
         state = AppState(vault: vault, settings: Settings())
         state.refreshAccounts()
         model = SearchModel(appState: state)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         clock = ManualClock()
         workspace = NotificationCenter()
         distributed = NotificationCenter()
@@ -115,6 +117,8 @@ final class LockMonitorTests: XCTestCase {
             viewPassword: true)
         vault.fieldValues[ref] = [.username: "user", .password: "test-secret"]
         model.refresh()
+        // Plan 6: values load only in the open detail.
+        model.openDetail()
         model.revealed[.password] = "test-secret"
         XCTAssertNotNil(model.detail)
         XCTAssertFalse(model.plainValues.isEmpty)

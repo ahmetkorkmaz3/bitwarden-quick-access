@@ -42,9 +42,19 @@ final class StatusMenuTests: XCTestCase {
         XCTAssertEqual(bob.image?.accessibilityDescription, String(localized: "Locked"))
         XCTAssertEqual(bob.accessibilityLabel(), "bob@example.com, vault.example.org, \(String(localized: "Locked"))")
 
-        // The fixed items, in the order of the brief.
+        // Plan 6: the rows show a colored dot (green open, orange locked), 8 pt.
+        XCTAssertEqual(alice.image?.size, NSSize(width: 8, height: 8))
+        XCTAssertFalse(alice.image?.isTemplate ?? true)
+
+        // Plan 6: the fixed items, in the order of the design (spec 7.6).
         let fixed = menu.items.compactMap { $0.identifier?.rawValue }.filter { !$0.hasPrefix("account.") }
-        XCTAssertEqual(fixed, ["openPanel", "lockAll", "syncNow", "addAccount", "checkForUpdates", "settings", "quit"])
+        XCTAssertEqual(fixed, [
+            "openPanel", "accountsHeader", "addAccount", "syncNow", "lockAll", "settings",
+            "checkForUpdates", "quit",
+        ])
+        XCTAssertEqual(item(menu, "openPanel")?.title, String(localized: "Search Vault"))
+        XCTAssertEqual(item(menu, "quit")?.title, String(localized: "Quit QuickVault"))
+        XCTAssertFalse(item(menu, "accountsHeader")?.isEnabled ?? true)
         for menuItem in menu.items where !menuItem.isSeparatorItem {
             XCTAssertFalse(menuItem.accessibilityLabel()?.isEmpty ?? true, "no label: \(menuItem.title)")
         }
@@ -57,7 +67,8 @@ final class StatusMenuTests: XCTestCase {
         let menu = controller.makeMenu()
         let check = try XCTUnwrap(item(menu, "checkForUpdates"))
         let settings = try XCTUnwrap(item(menu, "settings"))
-        XCTAssertLessThan(menu.index(of: check), menu.index(of: settings))
+        // Plan 6: "Check for Updates…" follows "Settings…" (spec 7.6).
+        XCTAssertGreaterThan(menu.index(of: check), menu.index(of: settings))
         XCTAssertEqual(check.title, String(localized: "Check for Updates…"))
         XCTAssertFalse(check.accessibilityLabel()?.isEmpty ?? true)
         XCTAssertTrue(check.isEnabled)
@@ -91,7 +102,7 @@ final class StatusMenuTests: XCTestCase {
             FakeVault.account("a1", email: "alice@example.com", unlocked: true),
         ])
         let (state, controller) = makeController(vault)
-        XCTAssertEqual(controller.iconSymbolName, "lock.open.fill")
+        XCTAssertEqual(controller.iconName, "StatusIcon")
 
         let menu = controller.makeMenu()
         let lockAll = try XCTUnwrap(item(menu, "lockAll"))
@@ -100,25 +111,26 @@ final class StatusMenuTests: XCTestCase {
 
         XCTAssertEqual(vault.lockAllCalls, 1)
         XCTAssertEqual(state.accounts.map(\.unlocked), [false])
-        XCTAssertEqual(controller.iconSymbolName, "lock.fill")
+        XCTAssertEqual(controller.iconName, "StatusIconLocked")
     }
 
     @MainActor
+    // Plan 6: the status item shows the QuickVault glyph, not a lock symbol.
     func testIconShowsUnlockedWhenAnyAccountOpen() {
         let vault = FakeVault(accounts: [
             FakeVault.account("a1", email: "alice@example.com", unlocked: false),
             FakeVault.account("a2", email: "bob@example.com", unlocked: false),
         ])
         let (state, controller) = makeController(vault)
-        XCTAssertEqual(controller.iconSymbolName, "lock.fill")
+        XCTAssertEqual(controller.iconName, "StatusIconLocked")
 
         vault.accountList[1].unlocked = true
         state.refreshAccounts()
-        XCTAssertEqual(controller.iconSymbolName, "lock.open.fill")
+        XCTAssertEqual(controller.iconName, "StatusIcon")
 
         vault.accountList[1].unlocked = false
         state.refreshAccounts()
-        XCTAssertEqual(controller.iconSymbolName, "lock.fill")
+        XCTAssertEqual(controller.iconName, "StatusIconLocked")
     }
 
     @MainActor
@@ -231,6 +243,6 @@ final class StatusMenuTests: XCTestCase {
         XCTAssertEqual(vault.lockedAccountIds, ["a1"])
         XCTAssertEqual(state.accounts.map(\.unlocked), [false])
         XCTAssertEqual(unlockRequests, 0)
-        XCTAssertEqual(controller.iconSymbolName, "lock.fill")
+        XCTAssertEqual(controller.iconName, "StatusIconLocked")
     }
 }

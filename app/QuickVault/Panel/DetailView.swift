@@ -1,104 +1,127 @@
 import QuickVaultCore
 import SwiftUI
 
-/// The detail of the selected item: its fields in the core's order. A value that is not
-/// revealed shows the mask. A password the organization hides reads "Hidden by your
-/// organization" and cannot be copied. An item with TOTP shows its one-time code and the
-/// seconds left. The panel's short notice shows at the bottom.
+/// The detail of the selected item (Plan 6). It opens in place of the list with ⌘I, →,
+/// a double click or the menu, and Esc or ← closes it. The fields show as cards in the
+/// core's order. A value that is not revealed shows the mask. A password the organization
+/// hides reads "Hidden by your organization" and cannot be copied. An item with TOTP shows
+/// its one-time code and a ring with the seconds left.
 struct DetailView: View {
     @ObservedObject var model: SearchModel
 
     var body: some View {
-        content
-            .overlay(alignment: .bottom) {
-                if let notice = model.notice {
-                    NoticeView(text: notice, action: model.noticeAction)
-                        .padding(10)
-                        .transition(.opacity)
-                }
-            }
-    }
-
-    @ViewBuilder
-    private var content: some View {
         if let detail = model.detail {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 10) {
-                        Image(systemName: detail.row.kind.symbolName)
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(detail.row.name)
-                                .font(.headline)
-                                .lineLimit(2)
-                            if let subtitle = detail.row.subtitle, !subtitle.isEmpty {
-                                Text(subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 0) {
+                Button(action: { model.closeDetail() }) {
+                    Label(detail.row.name, systemImage: "chevron.left")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.brand)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, Theme.Space.xl)
+                .padding(.top, Theme.Space.m)
+                .help(String(localized: "Back to the list (Esc)"))
+                .accessibilityLabel(String(localized: "Back to the list"))
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: Theme.Space.s) {
+                            header(detail)
+                                .padding(.bottom, Theme.Space.s)
+                            ForEach(Array(detail.fields.enumerated()), id: \.element.field) { index, field in
+                                let value = model.displayValue(for: field)
+                                FieldRowView(
+                                    label: field.localizedLabel,
+                                    value: value,
+                                    isMasked: value == SearchModel.mask,
+                                    isCopyable: model.isCopyable(field),
+                                    selected: index == model.selectedField
+                                )
+                                .id(index)
+                                .contentShape(Rectangle())
+                                .onTapGesture { model.selectField(index) }
+                            }
+                            if detail.row.hasTotp {
+                                TotpRowView(display: model.totp)
+                            }
+                            if detail.fields.isEmpty, !detail.row.hasTotp {
+                                Text(String(localized: "This item has no fields."))
+                                    .font(.callout)
+                                    .foregroundStyle(Theme.textSecondary)
                             }
                         }
+                        .padding(.horizontal, Theme.Space.xl)
+                        .padding(.vertical, Theme.Space.l)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .accessibilityElement(children: .combine)
-
-                    ForEach(Array(detail.fields.enumerated()), id: \.element.field) { index, field in
-                        FieldRowView(
-                            label: field.localizedLabel,
-                            value: model.displayValue(for: field),
-                            isMasked: model.displayValue(for: field) == SearchModel.mask,
-                            isCopyable: model.isCopyable(field),
-                            selected: model.focus == .detail && index == model.selectedField
-                        )
-                        .contentShape(Rectangle())
-                        .onTapGesture { model.selectField(index) }
-                    }
-
-                    if detail.row.hasTotp {
-                        TotpRowView(display: model.totp)
-                    }
+                    .onChange(of: model.selectedField) { _, index in proxy.scrollTo(index) }
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(String(localized: "Item details"))
         } else if model.detailLoadFailed {
-            Label(String(localized: "This item could not be loaded."), systemImage: "exclamationmark.triangle")
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            Text(String(localized: "Select an item to see its details."))
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            EmptyStateView(
+                symbol: "exclamationmark.triangle",
+                title: String(localized: "This item could not be loaded."),
+                message: "", compact: true)
         }
+    }
+
+    private func header(_ detail: ItemDetail) -> some View {
+        HStack(spacing: Theme.Space.l) {
+            KindIcon(kind: detail.row.kind, size: 36)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(detail.row.name)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(2)
+                let parts = [detail.row.subtitle, model.showsAccountLabel ? detail.row.accountLabel : nil]
+                    .compactMap { $0 }.filter { !$0.isEmpty }
+                if !parts.isEmpty {
+                    Text(parts.joined(separator: " · "))
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
-/// The one-time code, in two groups of digits, and the seconds left.
+/// The one-time code, in two groups of digits, and a ring with the seconds left.
 private struct TotpRowView: View {
     let display: TotpDisplay
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(String(localized: "One-time code"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            HStack(spacing: 8) {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                FieldLabel(text: String(localized: "One-time code"))
                 Text(codeText)
-                    .font(.body.monospaced())
+                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.textPrimary)
                     .textSelection(.disabled)
-                if case .code(let code) = display {
-                    Text(String(localized: "\(Int(code.secondsLeft)) seconds left"))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(code.secondsLeft <= 5 ? Color.red : Color.secondary)
+            }
+            Spacer()
+            if case .code(let code) = display {
+                let urgent = code.secondsLeft <= 5
+                ZStack {
+                    Circle().stroke(Theme.border, lineWidth: 3)
+                    Circle()
+                        .trim(from: 0, to: min(max(CGFloat(code.secondsLeft) / 30, 0), 1))
+                        .stroke(urgent ? Theme.danger : Theme.brand, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Text("\(Int(code.secondsLeft))")
+                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(urgent ? Theme.danger : Theme.textSecondary)
                 }
+                .frame(width: 24, height: 24)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Theme.Space.ml)
+        .padding(.vertical, Theme.Space.s)
+        .cardBackground()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(String(localized: "One-time code"))
         .accessibilityValue(accessibilityValue)
@@ -129,16 +152,17 @@ private struct TotpRowView: View {
     }
 }
 
-/// A short message over the bottom of the detail.
-private struct NoticeView: View {
+/// A short message over the bottom of the panel.
+struct NoticeView: View {
     let text: String
     /// A button after the text ("Open System Settings").
     let action: NoticeAction?
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Theme.Space.m) {
             Text(text)
                 .font(.callout)
+                .foregroundStyle(Theme.textPrimary)
                 .accessibilityAddTraits(.isStaticText)
                 .accessibilityLabel(text)
             if let action {
@@ -147,9 +171,24 @@ private struct NoticeView: View {
                     .accessibilityLabel(action.title)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.thickMaterial, in: Capsule())
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.vertical, Theme.Space.s)
+        .background(Theme.surfaceRaised, in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 1))
+        .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+    }
+}
+
+/// The small upper-case title of a field card.
+struct FieldLabel: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold))
+            .textCase(.uppercase)
+            .tracking(0.3)
+            .foregroundStyle(Theme.textSecondary)
     }
 }
 
@@ -161,22 +200,29 @@ private struct FieldRowView: View {
     let selected: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.body.monospaced())
-                .foregroundStyle(isCopyable ? .primary : .secondary)
-                .lineLimit(3)
-                .textSelection(.disabled)
+        HStack(alignment: .center, spacing: Theme.Space.m) {
+            VStack(alignment: .leading, spacing: 2) {
+                FieldLabel(text: label)
+                Text(value)
+                    .font(isMasked ? .system(size: 13, design: .monospaced) : .system(size: 13))
+                    .foregroundStyle(isCopyable ? Theme.textPrimary : Theme.textSecondary)
+                    .lineLimit(3)
+                    .textSelection(.disabled)
+            }
+            Spacer(minLength: 0)
+            if selected {
+                Text(!isCopyable
+                    ? String(localized: "Not copyable")
+                    : isMasked ? String(localized: "↩ Copy · ⌘R Show") : String(localized: "↩ Copy"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isCopyable ? Theme.brand : Theme.textSecondary)
+                    .accessibilityHidden(true)
+            }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, Theme.Space.ml)
+        .padding(.vertical, Theme.Space.s)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            selected ? Color.accentColor.opacity(0.2) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .cardBackground(selected: selected)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue(accessibilityValue)
