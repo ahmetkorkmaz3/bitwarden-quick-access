@@ -32,4 +32,62 @@ final class SecureEnclaveBoxTests: XCTestCase {
     func testHKDFInfo() {
         XCTAssertEqual(SecureEnclaveBox.info, Data("QuickVault Touch ID v1".utf8))
     }
+
+    // MARK: R18: the seal and open steps with a software P-256 key (no Secure Enclave)
+
+    private static let key = Data((0..<64).map { UInt8($0) })
+    private static let createdAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func cipher(
+        _ privateKey: P256.KeyAgreement.PrivateKey, accountId: String = "a1"
+    ) -> KeyBoxCipher {
+        KeyBoxCipher(
+            publicKey: privateKey.publicKey,
+            associatedData: SecureEnclaveBox.associatedData(accountId: accountId, createdAt: Self.createdAt))
+    }
+
+    func testSealOpenRoundTripWithSoftwareKey() throws {
+        let privateKey = P256.KeyAgreement.PrivateKey()
+        let cipher = cipher(privateKey)
+
+        let sealed = try cipher.seal(Self.key)
+        let opened = try cipher.open(sealed) { try privateKey.sharedSecretFromKeyAgreement(with: $0) }
+
+        XCTAssertEqual(opened, Self.key)
+        XCTAssertNil(sealed.ciphertext.range(of: Self.key))
+    }
+
+    func testOpenFailsWithWrongAssociatedData() throws {
+        let privateKey = P256.KeyAgreement.PrivateKey()
+        let sealed = try cipher(privateKey, accountId: "a1").seal(Self.key)
+
+        XCTAssertThrowsError(
+            try cipher(privateKey, accountId: "a2").open(sealed) {
+                try privateKey.sharedSecretFromKeyAgreement(with: $0)
+            }
+        ) { XCTAssertEqual($0 as? KeyBoxError, .failed) }
+    }
+
+    func testOpenFailsWithTamperedCiphertext() throws {
+        let privateKey = P256.KeyAgreement.PrivateKey()
+        let cipher = cipher(privateKey)
+        let sealed = try cipher.seal(Self.key)
+        var bytes = sealed.ciphertext
+        bytes[20] ^= 0x01
+        let tampered = SealedKey(ephemeralPublicKey: sealed.ephemeralPublicKey, ciphertext: bytes)
+
+        XCTAssertThrowsError(
+            try cipher.open(tampered) { try privateKey.sharedSecretFromKeyAgreement(with: $0) }
+        ) { XCTAssertEqual($0 as? KeyBoxError, .failed) }
+    }
+
+    func testOpenFailsWithOtherPrivateKey() throws {
+        let privateKey = P256.KeyAgreement.PrivateKey()
+        let other = P256.KeyAgreement.PrivateKey()
+        let sealed = try cipher(privateKey).seal(Self.key)
+
+        XCTAssertThrowsError(
+            try cipher(privateKey).open(sealed) { try other.sharedSecretFromKeyAgreement(with: $0) }
+        ) { XCTAssertEqual($0 as? KeyBoxError, .failed) }
+    }
 }

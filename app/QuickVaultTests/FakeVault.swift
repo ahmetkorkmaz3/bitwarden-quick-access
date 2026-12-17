@@ -117,12 +117,28 @@ final class FakeVault: VaultAPI {
         for index in accountList.indices { accountList[index].unlocked = false }
     }
 
+    private(set) var removedAccountIds: [String] = []
+
     func removeAccount(accountId: String) throws(UserFacingError) {
+        removedAccountIds.append(accountId)
         accountList.removeAll { $0.id == accountId }
     }
 
+    /// The password `unlockPassword` accepts per account; a wrong one throws
+    /// `invalidCredentials`. `unlockPasswordError` wins when set.
+    var unlockPasswords: [String: String] = [:]
+    var unlockPasswordError: UserFacingError?
+    private(set) var unlockPasswordCalls: [String] = []
+
     func unlockPassword(accountId: String, password: String) async throws(UserFacingError) {
-        throw .invalidCredentials
+        unlockPasswordCalls.append(accountId)
+        if let unlockPasswordError { throw unlockPasswordError }
+        guard let expected = unlockPasswords[accountId], expected == password else {
+            throw .invalidCredentials
+        }
+        if let index = accountList.firstIndex(where: { $0.id == accountId }) {
+            accountList[index].unlocked = true
+        }
     }
 
     func unlockUserKey(accountId: String, key: Data) throws(UserFacingError) {
@@ -154,23 +170,75 @@ final class FakeVault: VaultAPI {
         return exportUserKeyHandler(accountId)
     }
 
-    func sync(accountId: String) async throws(UserFacingError) -> SyncReport {
-        syncedAccountIds.append(accountId)
-        if let syncError { throw syncError }
-        return SyncReport(changed: false, items: 0, skipped: 0, failedOrgs: 0)
+    /// Per-account sync errors (win over `syncError`).
+    var syncErrors: [String: UserFacingError] = [:]
+    /// The report a successful sync returns.
+    var syncReport = SyncReport(changed: false, items: 0, skipped: 0, failedOrgs: 0)
+    /// True: each sync waits until `releaseSyncs()`.
+    var holdSyncs = false
+    private var heldSyncs: [CheckedContinuation<Void, Never>] = []
+    var heldSyncCount: Int { heldSyncs.count }
+
+    func releaseSyncs() {
+        let held = heldSyncs
+        heldSyncs = []
+        for continuation in held { continuation.resume() }
     }
 
-    func makeLogin(server: ServerChoice) throws(UserFacingError) -> Login { throw .other }
+    func sync(accountId: String) async throws(UserFacingError) -> SyncReport {
+        syncedAccountIds.append(accountId)
+        if holdSyncs {
+            await withCheckedContinuation { heldSyncs.append($0) }
+        }
+        if let error = syncErrors[accountId] ?? syncError { throw error }
+        return syncReport
+    }
 
-    func makeResumeLogin(accountId: String) throws(UserFacingError) -> Login { throw .other }
+    /// The login `makeLogin` and `makeResumeLogin` return (`nil`: they throw
+    /// `makeLoginError ?? .other`).
+    var login: FakeLogin?
+    var makeLoginError: UserFacingError?
+    private(set) var madeLogins: [ServerChoice] = []
+    private(set) var resumeLoginAccounts: [String] = []
+    private(set) var resumedSessions: [String] = []
+    var resumeSessionError: UserFacingError?
 
-    func resumeSession(accountId: String, login: Login) async throws(UserFacingError) {
-        throw .other
+    func makeLogin(server: ServerChoice) throws(UserFacingError) -> any LoginAPI {
+        madeLogins.append(server)
+        if let makeLoginError { throw makeLoginError }
+        guard let login else { throw .other }
+        return login
+    }
+
+    func makeResumeLogin(accountId: String) throws(UserFacingError) -> any LoginAPI {
+        resumeLoginAccounts.append(accountId)
+        if let makeLoginError { throw makeLoginError }
+        guard let login else { throw .other }
+        return login
+    }
+
+    func resumeSession(accountId: String, login: any LoginAPI) async throws(UserFacingError) {
+        resumedSessions.append(accountId)
+        if let resumeSessionError { throw resumeSessionError }
     }
 
     func setTimeoutMinutes(_ minutes: UInt32) { timeoutMinutes = minutes }
 
-    func tick() -> [TimedOut] { [] }
+    /// What `tick` returns; it also locks those accounts, as the core does.
+    var timeouts: [TimedOut] = []
+    private(set) var tickCalls = 0
+
+    func tick() -> [TimedOut] {
+        tickCalls += 1
+        let result = timeouts
+        timeouts = []
+        for timedOut in result {
+            if let index = accountList.firstIndex(where: { $0.id == timedOut.accountId }) {
+                accountList[index].unlocked = false
+            }
+        }
+        return result
+    }
 
     func touch() { touchCalls += 1 }
 }

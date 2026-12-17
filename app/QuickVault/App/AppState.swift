@@ -31,6 +31,15 @@ final class AppState: ObservableObject {
     @Published var hotkeyStatus: HotkeyStatus = .notRegistered
     @Published var syncStatus: SyncStatus = .idle
     @Published var lastError: UserFacingError?
+    /// Accounts whose session ended (a sync gave `sessionExpired`, or a policy logged them
+    /// out). The vault stays open; the menu shows "Sign in again" (ruling R3).
+    @Published private(set) var sessionExpiredAccounts: Set<String> = []
+    /// Accounts whose encryption key changed (`keyRotated`). The vault stays open; the menu
+    /// shows a warning with "Remove and add again" (spec 9).
+    @Published private(set) var keyRotatedAccounts: Set<String> = []
+    /// Sends when the vault content changed without an account change (a sync with
+    /// `changed == true`): the panel reloads the selected item (ruling R17).
+    let vaultChanges = PassthroughSubject<Void, Never>()
 
     /// Opens the search panel (the menu's "Open QuickVault").
     var onOpenPanel: () -> Void = {}
@@ -43,10 +52,61 @@ final class AppState: ObservableObject {
     /// Opens the unlock window for a locked account (Task 10). `nil`: the window lets the
     /// user choose the account (the panel's "N locked accounts" hint).
     var onUnlockRequested: (AccountView?) -> Void = { _ in }
+    /// The menu's "Lock All". `LockMonitor` replaces it (it also clears the panel and
+    /// closes the windows).
+    var onLockAll: () -> Void = {}
+    /// The menu's "Sync Now". `SyncScheduler` replaces it.
+    var onSyncNow: () -> Void = {}
+    /// "Sign in again" for an account with an ended session (Task 10's login window).
+    var onSignInAgain: (AccountView) -> Void = { _ in }
+    /// "Remove and add again" for an account with a changed key.
+    var onRemoveAndAddAgain: (AccountView) -> Void = { _ in }
+    /// An account was removed from this Mac (its Touch ID entry goes too).
+    var onAccountRemoved: (String) -> Void = { _ in }
 
     init(vault: any VaultAPI, settings: Settings) {
         self.vault = vault
         self.settings = settings
+        onLockAll = { [weak self] in self?.lockAll() }
+        onSyncNow = { [weak self] in
+            guard let self else { return }
+            Task { await self.syncNow() }
+        }
+    }
+
+    // MARK: Account flags
+
+    func markSessionExpired(_ accountId: String) {
+        sessionExpiredAccounts.insert(accountId)
+    }
+
+    func markKeyRotated(_ accountId: String) {
+        keyRotatedAccounts.insert(accountId)
+    }
+
+    /// A sync or a new session worked: the account's warnings go.
+    func clearAccountWarnings(_ accountId: String) {
+        if sessionExpiredAccounts.contains(accountId) { sessionExpiredAccounts.remove(accountId) }
+        if keyRotatedAccounts.contains(accountId) { keyRotatedAccounts.remove(accountId) }
+    }
+
+    /// The vault content changed (ruling R17).
+    func vaultDidChange() {
+        vaultChanges.send()
+    }
+
+    /// Locks the account and deletes its files on this Mac. The Touch ID entry goes too.
+    func removeAccount(accountId: String) throws(UserFacingError) {
+        do {
+            try vault.removeAccount(accountId: accountId)
+        } catch {
+            lastError = error
+            refreshAccounts()
+            throw error
+        }
+        clearAccountWarnings(accountId)
+        onAccountRemoved(accountId)
+        refreshAccounts()
     }
 
     var anyUnlocked: Bool { accounts.contains(where: \.unlocked) }

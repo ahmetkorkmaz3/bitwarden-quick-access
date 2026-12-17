@@ -13,8 +13,18 @@ import os
 ///   Touch ID fails for any reason other than a cancel (for example a change of the enrolled
 ///   fingers), when the vault refuses the key, and when Touch ID is off in the settings.
 ///   A cancel keeps the entry and shows nothing.
+/// What the unlock window and the lock events need of Touch ID (a fake in the tests).
 @MainActor
-final class BiometricUnlock: BiometricVerifier {
+protocol TouchIDUnlocking: AnyObject {
+    func hasEntry(account: String) -> Bool
+    @discardableResult
+    func enroll(account: String) -> Bool
+    func unlock(account: String) async -> BiometricUnlock.Outcome
+    func remove(account: String)
+}
+
+@MainActor
+final class BiometricUnlock: BiometricVerifier, TouchIDUnlocking {
     enum Outcome: Equatable, Sendable {
         case unlocked
         /// The user cancelled Touch ID. The entry stays. Show nothing alarming.
@@ -37,6 +47,8 @@ final class BiometricUnlock: BiometricVerifier {
     private let now: @MainActor () -> Date
     private let makeBox: @MainActor (String, Date) throws -> any KeyBox
     private var entries: [String: Entry] = [:]
+    /// The accounts with an open Touch ID prompt. One prompt per account at a time (R18).
+    private var inUse: Set<String> = []
 
     init(
         vault: any VaultAPI,
@@ -116,11 +128,15 @@ final class BiometricUnlock: BiometricVerifier {
     }
 
     /// Opens the entry (the Touch ID prompt), gives the key to `call` and zeroes it.
+    /// A second use for the same account while a prompt is open gets `.cancelled` and shows
+    /// no second prompt (ruling R18): the first use does the work.
     private func use(
         account: String, reason: String,
         call: @MainActor (any VaultAPI, Data) throws(UserFacingError) -> Void
     ) async -> Outcome {
         guard let entry = liveEntry(account: account) else { return .passwordRequired }
+        guard inUse.insert(account).inserted else { return .cancelled }
+        defer { inUse.remove(account) }
         var key: Data
         do {
             key = try await entry.box.open(entry.sealed, reason: reason)

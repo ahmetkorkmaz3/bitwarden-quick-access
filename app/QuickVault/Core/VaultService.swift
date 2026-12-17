@@ -96,16 +96,18 @@ final class VaultService: VaultAPI {
         try await Self.mappedAsync { try await vault.sync(accountId: accountId) }
     }
 
-    func makeLogin(server: ServerChoice) throws(UserFacingError) -> Login {
-        try Self.mapped { try Login(vault: vault, server: server) }
+    func makeLogin(server: ServerChoice) throws(UserFacingError) -> any LoginAPI {
+        CoreLogin(try Self.mapped { try Login(vault: vault, server: server) })
     }
 
-    func makeResumeLogin(accountId: String) throws(UserFacingError) -> Login {
-        try Self.mapped { try Login.forAccount(vault: vault, accountId: accountId) }
+    func makeResumeLogin(accountId: String) throws(UserFacingError) -> any LoginAPI {
+        CoreLogin(try Self.mapped { try Login.forAccount(vault: vault, accountId: accountId) })
     }
 
-    func resumeSession(accountId: String, login: Login) async throws(UserFacingError) {
-        try await Self.mappedAsync { try await vault.resumeSession(accountId: accountId, login: login) }
+    func resumeSession(accountId: String, login: any LoginAPI) async throws(UserFacingError) {
+        // Only a login this vault made can carry a session.
+        guard let core = (login as? CoreLogin)?.login else { throw .other }
+        try await Self.mappedAsync { try await vault.resumeSession(accountId: accountId, login: core) }
     }
 
     func setTimeoutMinutes(_ minutes: UInt32) { vault.setTimeoutMinutes(minutes: minutes) }

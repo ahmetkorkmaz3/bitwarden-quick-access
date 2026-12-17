@@ -55,9 +55,8 @@ final class SecureEnclaveBox: KeyBox, @unchecked Sendable {
     static let info = Data("QuickVault Touch ID v1".utf8)
 
     private let keyReference: Data
-    private let publicKey: P256.KeyAgreement.PublicKey
     private let accessControl: SecAccessControl
-    private let associatedData: Data
+    private let cipher: KeyBoxCipher
 
     init(accountId: String, createdAt: Date) throws {
         guard SecureEnclave.isAvailable else { throw KeyBoxError.unavailable }
@@ -78,8 +77,9 @@ final class SecureEnclaveBox: KeyBox, @unchecked Sendable {
         }
         self.accessControl = accessControl
         keyReference = key.dataRepresentation
-        publicKey = key.publicKey
-        associatedData = Self.associatedData(accountId: accountId, createdAt: createdAt)
+        cipher = KeyBoxCipher(
+            publicKey: key.publicKey,
+            associatedData: Self.associatedData(accountId: accountId, createdAt: createdAt))
     }
 
     static func associatedData(accountId: String, createdAt: Date) -> Data {
@@ -90,17 +90,7 @@ final class SecureEnclaveBox: KeyBox, @unchecked Sendable {
     }
 
     func seal(_ data: Data) throws -> SealedKey {
-        let ephemeral = P256.KeyAgreement.PrivateKey()
-        let salt = ephemeral.publicKey.rawRepresentation
-        do {
-            let shared = try ephemeral.sharedSecretFromKeyAgreement(with: publicKey)
-            let key = Self.symmetricKey(shared, salt: salt)
-            let box = try AES.GCM.seal(data, using: key, authenticating: associatedData)
-            guard let combined = box.combined else { throw KeyBoxError.failed }
-            return SealedKey(ephemeralPublicKey: salt, ciphertext: combined)
-        } catch {
-            throw KeyBoxError.failed
-        }
+        try cipher.seal(data)
     }
 
     @concurrent
@@ -132,22 +122,13 @@ final class SecureEnclaveBox: KeyBox, @unchecked Sendable {
         do {
             let privateKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(
                 dataRepresentation: keyReference, authenticationContext: context)
-            let ephemeral = try P256.KeyAgreement.PublicKey(rawRepresentation: sealed.ephemeralPublicKey)
-            let shared = try privateKey.sharedSecretFromKeyAgreement(with: ephemeral)
-            let key = Self.symmetricKey(shared, salt: sealed.ephemeralPublicKey)
-            let box = try AES.GCM.SealedBox(combined: sealed.ciphertext)
-            return try AES.GCM.open(box, using: key, authenticating: associatedData)
+            return try cipher.open(sealed) { try privateKey.sharedSecretFromKeyAgreement(with: $0) }
         } catch {
             TouchIDSignpost.end()
             if Task.isCancelled { throw KeyBoxError.cancelled }
             Self.logger.error("Secure Enclave open failed")
             throw KeyBoxError.failed
         }
-    }
-
-    private static func symmetricKey(_ shared: SharedSecret, salt: Data) -> SymmetricKey {
-        shared.hkdfDerivedSymmetricKey(
-            using: SHA256.self, salt: salt, sharedInfo: info, outputByteCount: 32)
     }
 
     /// Cancel (the user, the app, the system) and the password choice keep the entry. Every
@@ -164,6 +145,53 @@ final class SecureEnclaveBox: KeyBox, @unchecked Sendable {
     }
 
     private static let logger = Logger(subsystem: "org.quickvault.QuickVault", category: "touchid")
+}
+
+/// The seal and open steps of `SecureEnclaveBox`, without the Secure Enclave: the private
+/// key agreement is a parameter of `open`, so the tests run it with a software P-256 key
+/// (ruling R18).
+///
+/// Seal: an ephemeral P-256 key agreement with `publicKey`, HKDF-SHA256 (info
+/// `SecureEnclaveBox.info`, salt: the ephemeral public key), then AES-GCM with
+/// `associatedData`. Every failure is `KeyBoxError.failed`.
+struct KeyBoxCipher: Sendable {
+    let publicKey: P256.KeyAgreement.PublicKey
+    let associatedData: Data
+
+    func seal(_ data: Data) throws(KeyBoxError) -> SealedKey {
+        let ephemeral = P256.KeyAgreement.PrivateKey()
+        let salt = ephemeral.publicKey.rawRepresentation
+        do {
+            let shared = try ephemeral.sharedSecretFromKeyAgreement(with: publicKey)
+            let key = Self.symmetricKey(shared, salt: salt)
+            let box = try AES.GCM.seal(data, using: key, authenticating: associatedData)
+            guard let combined = box.combined else { throw KeyBoxError.failed }
+            return SealedKey(ephemeralPublicKey: salt, ciphertext: combined)
+        } catch {
+            throw .failed
+        }
+    }
+
+    /// `agree` is the private half of the key agreement with the sealed ephemeral public key.
+    func open(
+        _ sealed: SealedKey,
+        agree: (P256.KeyAgreement.PublicKey) throws -> SharedSecret
+    ) throws(KeyBoxError) -> Data {
+        do {
+            let ephemeral = try P256.KeyAgreement.PublicKey(rawRepresentation: sealed.ephemeralPublicKey)
+            let shared = try agree(ephemeral)
+            let key = Self.symmetricKey(shared, salt: sealed.ephemeralPublicKey)
+            let box = try AES.GCM.SealedBox(combined: sealed.ciphertext)
+            return try AES.GCM.open(box, using: key, authenticating: associatedData)
+        } catch {
+            throw .failed
+        }
+    }
+
+    private static func symmetricKey(_ shared: SharedSecret, salt: Data) -> SymmetricKey {
+        shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self, salt: salt, sharedInfo: SecureEnclaveBox.info, outputByteCount: 32)
+    }
 }
 
 /// Lets the cancellation handler invalidate the context from another thread.

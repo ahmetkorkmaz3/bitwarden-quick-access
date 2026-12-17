@@ -154,6 +154,7 @@ final class SearchModel: ObservableObject {
     /// The item whose detail and values are loaded (`nil`: none).
     private var loadedItem: ItemRef?
     private var accountsSubscription: AnyCancellable?
+    private var vaultSubscription: AnyCancellable?
     /// True from `panelDidShow()` to `panelDidHide()`.
     private var isShown = false
     private var totpTimer: (any ScheduledAction)?
@@ -171,6 +172,10 @@ final class SearchModel: ObservableObject {
             .sink { [weak self] accounts in
                 MainActor.assumeIsolated { self?.apply(accounts: accounts) }
             }
+        vaultSubscription = appState.vaultChanges
+            .sink { [weak self] in
+                MainActor.assumeIsolated { self?.vaultDidChange() }
+            }
     }
 
     // MARK: State
@@ -183,6 +188,30 @@ final class SearchModel: ObservableObject {
     /// The panel shows: read the state again and start the code of the selected item.
     func panelDidShow() {
         isShown = true
+        refresh()
+    }
+
+    /// The vault content changed (a sync applied changes): search again and load the
+    /// selected item's detail again, also when its `ItemRef` is the same (ruling R17). The
+    /// selection stays on that item when it is still in the results.
+    func vaultDidChange() {
+        let item = selectedRow?.item
+        if state == .ready {
+            rows = appState.vault.search(query: query, limit: Self.searchLimit)
+        }
+        let index = item.flatMap { item in rows.firstIndex { $0.item == item } } ?? 0
+        select(index, reload: true)
+    }
+
+    /// A lock event: forget every shown value and the detail now, before the accounts are
+    /// read again.
+    func clearForLock() {
+        clearValues()
+        clearNotice()
+        loadedItem = nil
+        if detail != nil { detail = nil }
+        if detailLoadFailed { detailLoadFailed = false }
+        focus = .list
         refresh()
     }
 

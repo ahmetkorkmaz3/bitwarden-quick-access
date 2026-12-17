@@ -1,0 +1,129 @@
+import Foundation
+import QuickVaultCore
+
+/// The unlock window: the account, the master password field and the Touch ID button
+/// (when the account has an entry).
+///
+/// - A master password unlock enrolls Touch ID when it is on in the settings.
+/// - `sessionExpired`: the login window opens for a new session (`resumeSession`, R3).
+/// - `keyRotated`: the message and "Remove and add again".
+/// - The typed password is emptied on each submit and on `close()`. Nothing is logged.
+@MainActor
+final class UnlockModel: ObservableObject {
+    /// The locked accounts the window offers.
+    @Published private(set) var accounts: [AccountView]
+    @Published var selectedAccountId: String? {
+        didSet {
+            if selectedAccountId != oldValue {
+                error = nil
+                password = ""
+            }
+        }
+    }
+    @Published var password = ""
+    @Published private(set) var error: UserFacingError?
+    @Published private(set) var isBusy = false
+
+    /// The account unlocked (it is open now).
+    var onUnlocked: (String) -> Void = { _ in }
+    /// The account's session ended: open the login window for it.
+    var onSessionExpired: (AccountView) -> Void = { _ in }
+    /// "Remove and add again" (the key changed).
+    var onRemoveAndAddAgain: (AccountView) -> Void = { _ in }
+
+    private let appState: AppState
+    private let touchID: any TouchIDUnlocking
+
+    /// `account` nil: the window lists every locked account (the panel's hint, R15).
+    init(appState: AppState, touchID: any TouchIDUnlocking, account: AccountView?) {
+        self.appState = appState
+        self.touchID = touchID
+        let locked = appState.accounts.filter { !$0.unlocked }
+        if let account, !locked.contains(where: { $0.id == account.id }) {
+            accounts = locked + [account]
+        } else {
+            accounts = locked
+        }
+        selectedAccountId = account?.id ?? locked.first?.id
+    }
+
+    var selectedAccount: AccountView? {
+        accounts.first { $0.id == selectedAccountId }
+    }
+
+    var canUseTouchID: Bool {
+        guard let id = selectedAccountId, !isBusy else { return false }
+        return touchID.hasEntry(account: id)
+    }
+
+    /// The key changed: the window offers "Remove and add again".
+    var offersRemove: Bool { error == .keyRotated }
+
+    // MARK: Actions
+
+    func unlock() async {
+        guard let account = selectedAccount, !isBusy else { return }
+        let password = password
+        self.password = ""
+        guard !password.isEmpty else { return }
+        isBusy = true
+        error = nil
+        defer { isBusy = false }
+        do {
+            try await appState.vault.unlockPassword(accountId: account.id, password: password)
+        } catch {
+            handle(error, account: account)
+            return
+        }
+        if appState.settings.touchIDEnabled {
+            touchID.enroll(account: account.id)
+        }
+        didUnlock(account)
+    }
+
+    func unlockWithTouchID() async {
+        guard let account = selectedAccount, canUseTouchID else { return }
+        isBusy = true
+        error = nil
+        let outcome = await touchID.unlock(account: account.id)
+        isBusy = false
+        switch outcome {
+        case .unlocked:
+            didUnlock(account)
+        case .cancelled:
+            break
+        case .passwordRequired:
+            // The entry is gone (expired, changed fingers, refused key): the password field
+            // stays. `objectWillChange` updates the button.
+            objectWillChange.send()
+        }
+    }
+
+    func removeAndAddAgain() {
+        guard let account = selectedAccount, offersRemove else { return }
+        onRemoveAndAddAgain(account)
+    }
+
+    /// The window closes: the typed password goes.
+    func close() {
+        password = ""
+    }
+
+    // MARK: Internals
+
+    private func didUnlock(_ account: AccountView) {
+        // An unlock does not end a session warning: only a sync or a new session does.
+        appState.refreshAccounts()
+        onUnlocked(account.id)
+    }
+
+    private func handle(_ error: UserFacingError, account: AccountView) {
+        switch error {
+        case .sessionExpired:
+            appState.markSessionExpired(account.id)
+            onSessionExpired(account)
+        default:
+            self.error = error
+        }
+    }
+}

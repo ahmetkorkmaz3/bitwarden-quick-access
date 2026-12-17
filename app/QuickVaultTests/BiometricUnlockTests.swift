@@ -313,6 +313,40 @@ final class BiometricUnlockTests: XCTestCase {
         XCTAssertTrue(vault.verifyUserKeyCalls.isEmpty)
     }
 
+    /// R18: one Touch ID prompt per account at a time. A second use while the first prompt
+    /// is open does not prompt again.
+    func testSecondConcurrentUseDoesNotPromptAgain() async {
+        let unlock = makeUnlock()
+        unlock.enroll(account: "a1")
+        control.openResult = .waitForCancel
+
+        let first = Task { @MainActor in await unlock.unlock(account: "a1") }
+        while control.openReasons.isEmpty { await Task.yield() }
+
+        // In tasks, so a regression (a second prompt that waits) fails instead of hanging.
+        let second = Task { @MainActor in await unlock.unlock(account: "a1") }
+        let verified = Task { @MainActor in await unlock.verify(account: "a1") }
+        for _ in 0..<50 { await Task.yield() }
+
+        XCTAssertEqual(control.openReasons.count, 1, "One prompt only")
+        first.cancel()
+        second.cancel()
+        verified.cancel()
+        let secondOutcome = await second.value
+        let verifiedOutcome = await verified.value
+        _ = await first.value
+
+        XCTAssertEqual(secondOutcome, .cancelled)
+        XCTAssertFalse(verifiedOutcome)
+        XCTAssertTrue(unlock.hasEntry(account: "a1"))
+
+        // The first use is over: a new use prompts again.
+        control.openResult = .succeed
+        let again = await unlock.unlock(account: "a1")
+        XCTAssertEqual(again, .unlocked)
+        XCTAssertEqual(control.openReasons.count, 2)
+    }
+
     func testRemoveAccountReleasesBox() {
         let unlock = makeUnlock()
         unlock.enroll(account: "a1")

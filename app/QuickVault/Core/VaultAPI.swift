@@ -42,12 +42,14 @@ protocol VaultAPI: AnyObject, Sendable {
 
     func sync(accountId: String) async throws(UserFacingError) -> SyncReport
 
-    /// A new login (add an account). A `Login` needs the real `Vault`, so the vault makes it.
-    func makeLogin(server: ServerChoice) throws(UserFacingError) -> Login
+    /// A new login (add an account). A core `Login` needs the real `Vault`, so the vault
+    /// makes it.
+    func makeLogin(server: ServerChoice) throws(UserFacingError) -> any LoginAPI
     /// A login for `resumeSession` (after `sessionExpired`), bound to the account's server
     /// and device.
-    func makeResumeLogin(accountId: String) throws(UserFacingError) -> Login
-    func resumeSession(accountId: String, login: Login) async throws(UserFacingError)
+    func makeResumeLogin(accountId: String) throws(UserFacingError) -> any LoginAPI
+    /// Gives the account the new session of `login` (after its `.done` step).
+    func resumeSession(accountId: String, login: any LoginAPI) async throws(UserFacingError)
 
     /// The user's lock timeout. A policy may shorten it per account.
     func setTimeoutMinutes(_ minutes: UInt32)

@@ -87,6 +87,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             row.setAccessibilityLabel(row.title)
             menu.addItem(row)
         }
+        addAccountWarnings(to: menu)
         if case .failed = appState.hotkeyStatus {
             let row = NSMenuItem(
                 title: String(localized: "Shortcut could not be registered"), action: nil, keyEquivalent: "")
@@ -122,6 +123,39 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let quit = command("quit", String(localized: "Quit"), #selector(quit(_:)))
         quit.keyEquivalent = "q"
         menu.addItem(quit)
+    }
+
+    /// "Sign in again" for each account with an ended session, and a warning with "Remove
+    /// and add again" for each account with a changed key. Both vaults stay open.
+    private func addAccountWarnings(to menu: NSMenu) {
+        for account in appState.accounts where appState.sessionExpiredAccounts.contains(account.id) {
+            let item = command(
+                "signInAgain.\(account.id)", String(localized: "Sign in again: \(account.email)"),
+                #selector(signInAgain(_:)))
+            item.representedObject = account.id
+            item.image = NSImage(
+                systemSymbolName: "person.crop.circle.badge.exclamationmark",
+                accessibilityDescription: String(localized: "Session expired"))
+            menu.addItem(item)
+        }
+        for account in appState.accounts where appState.keyRotatedAccounts.contains(account.id) {
+            let warning = NSMenuItem(
+                title: String(localized: "Encryption key changed: \(account.email)"), action: nil,
+                keyEquivalent: "")
+            warning.identifier = NSUserInterfaceItemIdentifier("keyRotated.\(account.id)")
+            warning.isEnabled = false
+            warning.image = NSImage(
+                systemSymbolName: "exclamationmark.triangle", accessibilityDescription: String(localized: "Error"))
+            warning.setAccessibilityLabel(warning.title)
+            menu.addItem(warning)
+            let remove = command(
+                "removeAndAddAgain.\(account.id)", String(localized: "Remove and add again"),
+                #selector(removeAndAddAgain(_:)))
+            remove.representedObject = account.id
+            remove.indentationLevel = 1
+            remove.setAccessibilityLabel(String(localized: "Remove and add again: \(account.email)"))
+            menu.addItem(remove)
+        }
     }
 
     private func command(_ id: String, _ title: String, _ action: Selector) -> NSMenuItem {
@@ -180,11 +214,23 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     @objc private func openPanel(_ sender: NSMenuItem) { appState.onOpenPanel() }
 
-    @objc private func lockAll(_ sender: NSMenuItem) { appState.lockAll() }
+    @objc private func lockAll(_ sender: NSMenuItem) { appState.onLockAll() }
 
-    @objc private func syncNow(_ sender: NSMenuItem) {
-        let state = appState
-        Task { await state.syncNow() }
+    @objc private func syncNow(_ sender: NSMenuItem) { appState.onSyncNow() }
+
+    @objc private func signInAgain(_ sender: NSMenuItem) {
+        guard let account = account(of: sender) else { return }
+        appState.onSignInAgain(account)
+    }
+
+    @objc private func removeAndAddAgain(_ sender: NSMenuItem) {
+        guard let account = account(of: sender) else { return }
+        appState.onRemoveAndAddAgain(account)
+    }
+
+    private func account(of item: NSMenuItem) -> AccountView? {
+        guard let id = item.representedObject as? String else { return nil }
+        return appState.accounts.first { $0.id == id }
     }
 
     @objc private func addAccount(_ sender: NSMenuItem) { appState.onAddAccount() }

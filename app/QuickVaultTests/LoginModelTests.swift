@@ -1,0 +1,296 @@
+import Foundation
+import QuickVaultCore
+import XCTest
+@testable import QuickVault
+
+/// The login steps with a fake login: no network, no browser (the URL opener records).
+/// The passwords and codes here are test values only.
+@MainActor
+final class LoginModelTests: XCTestCase {
+    private var vault: FakeVault!
+    private var login: FakeLogin!
+    private var opened: [URL] = []
+    private var finished: [String] = []
+
+    override func setUp() async throws {
+        vault = FakeVault()
+        login = FakeLogin()
+        vault.login = login
+        opened = []
+        finished = []
+    }
+
+    private func makeModel(resume: AccountView? = nil) -> LoginModel {
+        let model = LoginModel(
+            vault: vault, resume: resume, openURL: { [unowned self] in opened.append($0) })
+        model.onFinished = { [unowned self] in finished.append($0) }
+        return model
+    }
+
+    /// A model on the credentials screen for the US server.
+    private func modelAtCredentials() -> LoginModel {
+        let model = makeModel()
+        model.serverOption = .us
+        model.continueFromServer()
+        return model
+    }
+
+    private func twoFactor(
+        _ providers: [TwoFactorProvider], emailSent: Bool = false, selfHostedWebauthn: Bool = false
+    ) -> LoginStep {
+        .needsTwoFactor(providers: providers, emailSentByServer: emailSent, selfHostedWebauthn: selfHostedWebauthn)
+    }
+
+    private func startPasswordLogin(_ model: LoginModel) async {
+        model.email = "user@example.test"
+        model.password = "test-password"
+        await model.start()
+    }
+
+    // MARK: Brief tests
+
+    func testPasswordLoginHappyPath() async {
+        let model = makeModel()
+        XCTAssertEqual(model.screen, .server)
+        model.serverOption = .eu
+        model.continueFromServer()
+        XCTAssertEqual(vault.madeLogins, [.eu])
+        XCTAssertEqual(model.screen, .credentials)
+
+        await startPasswordLogin(model)
+
+        XCTAssertEqual(login.calls, [
+            .startPassword(email: "user@example.test", password: "test-password"), .finish,
+        ])
+        XCTAssertEqual(finished, ["new-account"])
+        XCTAssertEqual(model.screen, .done)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.password, "", "The password is cleared after the submit")
+        XCTAssertFalse(model.isBusy)
+    }
+
+    func testTwoFactorStepShowsProviders() async {
+        let model = modelAtCredentials()
+        login.steps = [twoFactor([.authenticator, .email, .duo])]
+
+        await startPasswordLogin(model)
+
+        XCTAssertEqual(model.screen, .twoFactor)
+        XCTAssertEqual(model.providers, [.authenticator, .email, .duo])
+        XCTAssertEqual(model.selectedProvider, .authenticator)
+        XCTAssertTrue(model.needsCode)
+        XCTAssertTrue(finished.isEmpty)
+
+        model.code = "123456"
+        await model.submitTwoFactor()
+
+        XCTAssertEqual(login.calls.suffix(2), [.submitTwoFactor(.authenticator, token: "123456"), .finish])
+        XCTAssertEqual(model.code, "")
+        XCTAssertEqual(finished, ["new-account"])
+    }
+
+    func testEmailResendCallsSendCode() async {
+        let model = modelAtCredentials()
+        login.steps = [twoFactor([.email], emailSent: true)]
+        await startPasswordLogin(model)
+        XCTAssertEqual(model.selectedProvider, .email)
+        XCTAssertTrue(model.emailSentByServer)
+        XCTAssertTrue(model.canResendEmail)
+
+        await model.sendEmailCodeAgain()
+
+        XCTAssertEqual(login.calls.last, .sendEmailCode)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.screen, .twoFactor)
+    }
+
+    func testDuoPasteSubmitsResult() async {
+        let model = modelAtCredentials()
+        login.steps = [twoFactor([.duo])]
+        await startPasswordLogin(model)
+        XCTAssertFalse(model.needsCode)
+        XCTAssertFalse(model.awaitingPaste)
+
+        await model.openInBrowser()
+
+        XCTAssertEqual(login.calls.last, .duoUrl(.duo))
+        XCTAssertEqual(opened, [URL(string: login.duoAddress)!])
+        XCTAssertTrue(model.awaitingPaste)
+
+        model.pastedAddress = "https://localhost:8080/duo-callback?code=test-code&state=s"
+        await model.submitPastedAddress()
+
+        XCTAssertEqual(login.calls.suffix(2), [
+            .submitDuoResult("https://localhost:8080/duo-callback?code=test-code&state=s"), .finish,
+        ])
+        XCTAssertEqual(model.pastedAddress, "", "The pasted address holds a code: it is cleared")
+        XCTAssertEqual(finished, ["new-account"])
+    }
+
+    func testSelfHostedWebAuthnNeedsConsent() async {
+        let model = makeModel()
+        model.serverOption = .selfHosted
+        model.serverURL = "https://vault.example.test"
+        model.continueFromServer()
+        XCTAssertEqual(vault.madeLogins, [.selfHosted(url: "https://vault.example.test")])
+        login.steps = [twoFactor([.webAuthn], selfHostedWebauthn: true)]
+        await startPasswordLogin(model)
+        XCTAssertTrue(model.needsWebauthnConsent)
+        XCTAssertFalse(model.canOpenInBrowser)
+
+        await model.openInBrowser()
+        XCTAssertTrue(opened.isEmpty, "No browser without the consent")
+        XCTAssertFalse(login.calls.contains(.webauthnUrl))
+
+        model.webauthnConsent = true
+        XCTAssertTrue(model.canOpenInBrowser)
+        await model.openInBrowser()
+        XCTAssertEqual(opened, [URL(string: login.webauthnAddress)!])
+        XCTAssertTrue(model.awaitingPaste)
+
+        model.pastedAddress = "https://localhost/webauthn-callback?data=test"
+        await model.submitPastedAddress()
+        XCTAssertEqual(login.calls.suffix(2), [
+            .submitWebauthnResult("https://localhost/webauthn-callback?data=test"), .finish,
+        ])
+    }
+
+    func testNewDeviceCodeStep() async {
+        let model = modelAtCredentials()
+        login.steps = [.needsNewDeviceCode]
+        await startPasswordLogin(model)
+        XCTAssertEqual(model.screen, .newDeviceCode)
+
+        model.code = "998877"
+        await model.submitNewDeviceCode()
+
+        XCTAssertEqual(login.calls.suffix(2), [.submitNewDeviceCode("998877"), .finish])
+        XCTAssertEqual(model.code, "")
+        XCTAssertEqual(finished, ["new-account"])
+    }
+
+    func testApiKeyAsksMasterPassword() async {
+        let model = modelAtCredentials()
+        model.method = .apiKey
+        model.clientId = "user.test-client"
+        model.clientSecret = "test-secret"
+        login.steps = [.needsMasterPassword]
+
+        await model.start()
+
+        XCTAssertEqual(login.calls, [.startApiKey(clientId: "user.test-client", clientSecret: "test-secret")])
+        XCTAssertEqual(model.screen, .masterPassword)
+        XCTAssertEqual(model.clientSecret, "")
+
+        model.masterPassword = "test-master"
+        await model.submitMasterPassword()
+
+        XCTAssertEqual(login.calls.suffix(2), [.submitMasterPassword("test-master"), .finish])
+        XCTAssertEqual(model.masterPassword, "")
+        XCTAssertEqual(finished, ["new-account"])
+    }
+
+    func testInsecureServerUrlShowsError() {
+        let model = makeModel()
+        model.serverOption = .selfHosted
+        model.serverURL = "http://vault.example.test"
+        vault.makeLoginError = .insecureServerUrl
+
+        model.continueFromServer()
+
+        XCTAssertEqual(model.error, .insecureServerUrl)
+        XCTAssertEqual(model.screen, .server)
+        XCTAssertEqual(model.error?.message, String(localized: "The server address must start with https://."))
+    }
+
+    func testAccountExistsShowsError() async {
+        let model = modelAtCredentials()
+        login.finishError = .accountExists
+
+        await startPasswordLogin(model)
+
+        XCTAssertEqual(model.error, .accountExists)
+        XCTAssertNotEqual(model.screen, .done)
+        XCTAssertTrue(finished.isEmpty)
+        XCTAssertFalse(model.isBusy)
+    }
+
+    // MARK: More
+
+    func testWrongPasswordKeepsCredentialsScreen() async {
+        let model = modelAtCredentials()
+        login.nextError = .invalidCredentials
+
+        await startPasswordLogin(model)
+
+        XCTAssertEqual(model.error, .invalidCredentials)
+        XCTAssertEqual(model.screen, .credentials)
+        XCTAssertEqual(model.password, "")
+        XCTAssertEqual(model.email, "user@example.test", "The e-mail stays")
+    }
+
+    func testSsoOpensBrowserAndWaits() async throws {
+        let model = modelAtCredentials()
+        model.method = .sso
+        model.ssoIdentifier = "example-org"
+        login.steps = [.needsMasterPassword]
+
+        let task = Task { await model.start() }
+        while !login.isWaitingForSso { await Task.yield() }
+        XCTAssertEqual(model.screen, .waitingForBrowser)
+        XCTAssertEqual(opened, [URL(string: login.ssoURL)!])
+        XCTAssertEqual(login.calls, [.startSso(identifier: "example-org", email: nil), .waitSso])
+
+        login.completeSso()
+        await task.value
+        XCTAssertEqual(model.screen, .masterPassword)
+    }
+
+    func testSsoCancelCallsCancelSso() async {
+        let model = modelAtCredentials()
+        model.method = .sso
+        model.ssoIdentifier = "example-org"
+
+        let task = Task { await model.start() }
+        while !login.isWaitingForSso { await Task.yield() }
+        model.cancelBrowserWait()
+        await task.value
+
+        XCTAssertTrue(login.calls.contains(.cancelSso))
+        XCTAssertEqual(model.screen, .credentials)
+        XCTAssertNil(model.error, "A cancel shows no error")
+        XCTAssertTrue(finished.isEmpty)
+    }
+
+    func testResumeSessionUsesAccountLogin() async {
+        let account = FakeVault.account("a1", email: "user@example.test", unlocked: true)
+        let model = makeModel(resume: account)
+        XCTAssertEqual(vault.resumeLoginAccounts, ["a1"])
+        XCTAssertEqual(model.screen, .credentials)
+        XCTAssertEqual(model.email, "user@example.test")
+
+        model.password = "test-password"
+        await model.start()
+
+        XCTAssertFalse(login.calls.contains(.finish), "A resume does not make a new account")
+        XCTAssertEqual(vault.resumedSessions, ["a1"])
+        XCTAssertEqual(finished, ["a1"])
+    }
+
+    func testCloseClearsSecrets() {
+        let model = modelAtCredentials()
+        model.password = "test-password"
+        model.clientSecret = "test-secret"
+        model.code = "123456"
+        model.pastedAddress = "https://localhost/?code=x"
+        model.masterPassword = "test-master"
+
+        model.close()
+
+        XCTAssertEqual(model.password, "")
+        XCTAssertEqual(model.clientSecret, "")
+        XCTAssertEqual(model.code, "")
+        XCTAssertEqual(model.pastedAddress, "")
+        XCTAssertEqual(model.masterPassword, "")
+    }
+}

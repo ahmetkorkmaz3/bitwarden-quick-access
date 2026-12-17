@@ -1,0 +1,243 @@
+import QuickVaultCore
+import SwiftUI
+
+/// The login window's content: one screen per `LoginModel.Screen`.
+struct LoginView: View {
+    @ObservedObject var model: LoginModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            content
+            if let error = model.error {
+                Label(error.message, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+                    .accessibilityLabel(error.message)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+        .disabled(model.isBusy && model.screen != .waitingForBrowser)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch model.screen {
+        case .server: serverScreen
+        case .credentials: credentialsScreen
+        case .waitingForBrowser: waitingScreen
+        case .twoFactor: twoFactorScreen
+        case .newDeviceCode: newDeviceScreen
+        case .masterPassword: masterPasswordScreen
+        case .done: Text("Signed in.")
+        }
+    }
+
+    // MARK: Server
+
+    private var serverScreen: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Choose your server").font(.headline)
+            Picker("Server", selection: $model.serverOption) {
+                Text("bitwarden.com (US)").tag(LoginModel.ServerOption.us)
+                Text("bitwarden.eu (EU)").tag(LoginModel.ServerOption.eu)
+                Text("Self-hosted").tag(LoginModel.ServerOption.selfHosted)
+            }
+            .pickerStyle(.radioGroup)
+            .labelsHidden()
+            .accessibilityLabel(Text("Server"))
+            if model.serverOption == .selfHosted {
+                TextField("https://vault.example.com", text: $model.serverURL)
+                    .textContentType(.URL)
+                    .accessibilityLabel(Text("Server address"))
+                    .onSubmit(model.continueFromServer)
+            }
+            HStack {
+                Spacer()
+                Button("Continue", action: model.continueFromServer)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    // MARK: Credentials
+
+    private var credentialsScreen: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let account = model.resumeAccount {
+                Text("Sign in again to \(account.email)").font(.headline)
+            } else {
+                Text("Sign in").font(.headline)
+            }
+            Picker("Method", selection: $model.method) {
+                Text("Password").tag(LoginModel.Method.password)
+                Text("API key").tag(LoginModel.Method.apiKey)
+                Text("SSO").tag(LoginModel.Method.sso)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityLabel(Text("Sign-in method"))
+            switch model.method {
+            case .password:
+                TextField("E-mail", text: $model.email)
+                    .textContentType(.username)
+                    .disabled(model.resumeAccount != nil)
+                SecureField("Master password", text: $model.password)
+                    .textContentType(.password)
+                    .onSubmit(start)
+            case .apiKey:
+                TextField("client_id", text: $model.clientId)
+                    .accessibilityLabel(Text("Client ID"))
+                SecureField("client_secret", text: $model.clientSecret)
+                    .accessibilityLabel(Text("Client secret"))
+                    .onSubmit(start)
+            case .sso:
+                TextField("Organization identifier", text: $model.ssoIdentifier)
+                    .onSubmit(start)
+                TextField("E-mail (optional)", text: $model.email)
+                    .textContentType(.username)
+            }
+            HStack {
+                if model.resumeAccount == nil {
+                    Button("Back", action: model.backToServer)
+                }
+                Spacer()
+                if model.isBusy { ProgressView().controlSize(.small) }
+                Button("Sign In", action: start)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private var waitingScreen: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Waiting for the browser…")
+            }
+            .accessibilityElement(children: .combine)
+            Text("Finish the sign-in in your browser, then come back here.")
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel", action: model.cancelBrowserWait)
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+    }
+
+    // MARK: Two-step login
+
+    private var twoFactorScreen: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Two-step login").font(.headline)
+            if model.providers.count > 1 {
+                Picker("Method", selection: $model.selectedProvider) {
+                    ForEach(model.providers, id: \.self) { provider in
+                        Text(Self.name(of: provider)).tag(Optional(provider))
+                    }
+                }
+                .accessibilityLabel(Text("Two-step login method"))
+            } else if let provider = model.selectedProvider {
+                Text(Self.name(of: provider)).foregroundStyle(.secondary)
+            }
+            if model.needsCode {
+                codeEntry
+            } else if model.usesBrowser {
+                browserEntry
+            }
+        }
+    }
+
+    private var codeEntry: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if model.selectedProvider == .email, model.emailSentByServer {
+                Text("A code was sent to your e-mail.").foregroundStyle(.secondary)
+            }
+            TextField("Code", text: $model.code)
+                .textContentType(.oneTimeCode)
+                .onSubmit { run(model.submitTwoFactor) }
+            HStack {
+                if model.canResendEmail {
+                    Button("Send code again") { run(model.sendEmailCodeAgain) }
+                }
+                Spacer()
+                Button("Continue") { run(model.submitTwoFactor) }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private var browserEntry: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if model.needsWebauthnConsent {
+                Toggle(isOn: $model.webauthnConsent) {
+                    Text("I understand that the security key result passes through bitwarden.com.")
+                }
+                .toggleStyle(.checkbox)
+            }
+            Button("Open in browser") { run(model.openInBrowser) }
+                .disabled(!model.canOpenInBrowser)
+            if model.awaitingPaste {
+                Text("When the page shows an address, copy it and paste it here.")
+                    .foregroundStyle(.secondary)
+                // A secure field: the address holds a code.
+                SecureField("Paste the address", text: $model.pastedAddress)
+                    .onSubmit { run(model.submitPastedAddress) }
+                HStack {
+                    Spacer()
+                    Button("Continue") { run(model.submitPastedAddress) }
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+    }
+
+    private var newDeviceScreen: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("New device").font(.headline)
+            Text("Enter the code that was sent to your e-mail.").foregroundStyle(.secondary)
+            TextField("Code", text: $model.code)
+                .textContentType(.oneTimeCode)
+                .onSubmit { run(model.submitNewDeviceCode) }
+            HStack {
+                Spacer()
+                Button("Continue") { run(model.submitNewDeviceCode) }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private var masterPasswordScreen: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Enter your master password to decrypt your vault.").font(.headline)
+            SecureField("Master password", text: $model.masterPassword)
+                .textContentType(.password)
+                .onSubmit { run(model.submitMasterPassword) }
+            HStack {
+                Spacer()
+                Button("Continue") { run(model.submitMasterPassword) }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    // MARK: Helpers
+
+    private func start() { run(model.start) }
+
+    private func run(_ action: @escaping @MainActor () async -> Void) {
+        Task { @MainActor in await action() }
+    }
+
+    static func name(of provider: TwoFactorProvider) -> String {
+        switch provider {
+        case .authenticator: String(localized: "Authenticator app")
+        case .email: String(localized: "E-mail")
+        case .duo: String(localized: "Duo")
+        case .organizationDuo: String(localized: "Duo (organization)")
+        case .yubiKey: String(localized: "YubiKey OTP")
+        case .webAuthn: String(localized: "Security key (WebAuthn)")
+        case .other: String(localized: "Other method")
+        }
+    }
+}

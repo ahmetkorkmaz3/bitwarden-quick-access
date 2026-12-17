@@ -13,6 +13,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// after a master password unlock and `unlock(account:)` for a locked account.
     private(set) var biometricUnlock: BiometricUnlock?
     private var settingsObservation: AnyCancellable?
+    private var accountWindows: AccountWindows?
+    private var lockMonitor: LockMonitor?
+    private var syncScheduler: SyncScheduler?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // The unit tests run inside the app (hosted tests). They build their own state with a
@@ -31,8 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let state = AppState(vault: vault, settings: settings)
         state.refreshAccounts()
-        // Placeholders until the later tasks: "Add Account…" and the unlock rows (Task 10),
-        // "Settings…" (Task 11) do nothing yet.
+        // Placeholder until Task 11: "Settings…" does nothing yet.
         appState = state
 
         // The panel is made now and kept hidden, so the shortcut only has to show it.
@@ -47,12 +49,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             biometric?.settingsDidChange(settings)
         }
         installItemActions(state: state, panel: panel, biometric: biometric)
+        installAccounts(state: state, panel: panel, biometric: biometric)
         // A failure leaves the app running: the menu shows it and still opens the panel.
         state.registerHotkey()
 
         let controller = StatusItemController(appState: state)
         controller.install()
         statusItemController = controller
+
+        // First launch (no account): the login window opens. With locked accounts the
+        // shortcut opens the panel, which shows the unlock rows.
+        if state.accounts.isEmpty { accountWindows?.showLogin() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -105,6 +112,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         actions.connectHooks()
         panel.onHide = { [weak actions] in actions?.panelDidHide() }
         itemActions = actions
+    }
+
+    /// The login and unlock windows, the lock events and the background sync (Task 10).
+    private func installAccounts(state: AppState, panel: PanelController, biometric: BiometricUnlock) {
+        let windows = AccountWindows(appState: state, touchID: biometric)
+        windows.showPanel = { [weak panel] in panel?.show() }
+        windows.hidePanel = { [weak panel] in panel?.hide() }
+        windows.isPanelVisible = { [weak panel] in panel?.isVisible ?? false }
+        accountWindows = windows
+        state.onAddAccount = { [weak windows] in windows?.showLogin() }
+        state.onUnlockRequested = { [weak windows] account in windows?.showUnlock(account: account) }
+        state.onSignInAgain = { [weak windows] account in windows?.showLogin(resume: account) }
+        state.onRemoveAndAddAgain = { [weak windows] account in windows?.removeAndAddAgain(account) }
+        state.onAccountRemoved = { [weak biometric] accountId in biometric?.remove(account: accountId) }
+
+        let clock = SystemClock()
+        let monitor = LockMonitor(appState: state, searchModel: panel.content, clock: clock)
+        monitor.onLock = { [weak panel, weak windows] in
+            panel?.hide()
+            windows?.closeAll()
+        }
+        // A policy log-out: the Touch ID entry goes, so the next unlock needs the password.
+        monitor.onLoggedOut = { [weak biometric] accountId in biometric?.remove(account: accountId) }
+        monitor.start()
+        lockMonitor = monitor
+
+        let scheduler = SyncScheduler(appState: state, clock: clock)
+        scheduler.start()
+        syncScheduler = scheduler
     }
 
     private static var isRunningUnitTests: Bool {
