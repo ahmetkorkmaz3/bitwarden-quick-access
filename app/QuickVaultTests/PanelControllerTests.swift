@@ -250,7 +250,7 @@ final class PanelControllerTests: XCTestCase {
     /// The panel, wired like the app, with own windows that really take the keyboard.
     @MainActor
     private func makeWiredPanel(
-        largeType: WindowLargeType = WindowLargeType(), reprompt: WindowReprompt = WindowReprompt()
+        largeType: WindowLargeType = WindowLargeType(), reprompt: any RepromptPresenting = WindowReprompt()
     ) -> (FakeVault, AppState, PanelController, ItemActions) {
         let (vault, state) = makeReadyState()
         let item = ItemRef(accountId: "a1", cipherId: "1")
@@ -353,6 +353,118 @@ final class PanelControllerTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(100))
         XCTAssertTrue(isDefined(controller))
         XCTAssertTrue(vault.recordedUses.isEmpty)
+    }
+
+    // MARK: Touch ID reprompt (I-1)
+
+    /// The panel and a real `RepromptPrompt`, wired like the app: the panel stays while the
+    /// check runs and takes the keyboard back after a Touch ID grant.
+    @MainActor
+    private func makeTouchIDPanel(
+        askPassword: @escaping @MainActor (FakeVault) -> Bool = { _ in false }
+    ) -> (FakeVault, PanelController, ItemActions, RepromptPrompt, ControlledBiometric) {
+        var settings = Settings()
+        settings.touchIDEnabled = true
+        let biometric = ControlledBiometric()
+        let box = WeakBox<PanelController>()
+        let vaultBox = WeakBox<FakeVault>()
+        let prompt = RepromptPrompt(
+            settings: { settings }, biometric: biometric,
+            askPassword: { _ in vaultBox.value.map(askPassword) ?? false },
+            onBiometricEnd: { box.value?.auxiliaryWindowDidClose(lostKey: false) })
+        let (vault, _, controller, actions) = makeWiredPanel(reprompt: prompt)
+        box.value = controller
+        vaultBox.value = vault
+        controller.isAuxiliaryBusy = { prompt.isOpen }
+        vault.repromptItems = [ItemRef(accountId: "a1", cipherId: "1")]
+        biometric.onSuccess = { [weak vault] in vault?.grant(accountId: "a1") }
+        return (vault, controller, actions, prompt, biometric)
+    }
+
+    @MainActor
+    func testResignKeyDuringRepromptKeepsPanel() async {
+        let (_, controller, actions, prompt, biometric) = makeTouchIDPanel()
+        defer {
+            prompt.cancel()
+            controller.hide()
+        }
+        let item = ItemRef(accountId: "a1", cipherId: "1")
+        controller.show()
+        await eventually { controller.panel.isKeyWindow }
+
+        let reveal = Task { await actions.toggleReveal(field: .password, item: item) }
+        await eventually { biometric.started }
+        // The system Touch ID dialog takes the keyboard. It is not a window of this app.
+        controller.keyWindowProvider = { nil }
+        let dialog = makeOwnWindow()
+        defer { dialog.orderOut(nil) }
+        await eventually { dialog.isKeyWindow }
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(controller.isVisible, "The panel stays while the check runs")
+        XCTAssertFalse(biometric.sawCancel, "The check is not cancelled")
+
+        // The dialog goes and Touch ID gives the grant: the panel takes the keyboard back.
+        dialog.orderOut(nil)
+        controller.keyWindowProvider = { NSApp.keyWindow }
+        biometric.finish(true)
+        await reveal.value
+        XCTAssertEqual(controller.content.revealed[.password], "test-pass")
+        await eventually { controller.panel.isKeyWindow }
+        XCTAssertTrue(controller.isVisible)
+    }
+
+    @MainActor
+    func testBiometricSystemCancelFallsBackToPassword() async {
+        var asked = 0
+        let (_, controller, actions, prompt, biometric) = makeTouchIDPanel { vault in
+            asked += 1
+            vault.grant(accountId: "a1")
+            return true
+        }
+        defer {
+            prompt.cancel()
+            controller.hide()
+        }
+        let item = ItemRef(accountId: "a1", cipherId: "1")
+        controller.show()
+        await eventually { controller.panel.isKeyWindow }
+
+        let reveal = Task { await actions.toggleReveal(field: .password, item: item) }
+        await eventually { biometric.started }
+        controller.keyWindowProvider = { nil }
+        let dialog = makeOwnWindow()
+        await eventually { dialog.isKeyWindow }
+        try? await Task.sleep(for: .milliseconds(150))
+        dialog.orderOut(nil)
+        controller.keyWindowProvider = { NSApp.keyWindow }
+
+        // The system cancels the Touch ID dialog: the master password is asked.
+        biometric.finish(false)
+        await reveal.value
+        XCTAssertEqual(asked, 1, "The password prompt follows")
+        XCTAssertEqual(controller.content.revealed[.password], "test-pass")
+        XCTAssertTrue(controller.isVisible)
+    }
+
+    // MARK: Idle timeout (M-1)
+
+    @MainActor
+    func testPanelShowAfterTimeoutLocksInsteadOfTouch() {
+        let (vault, state) = makeReadyState()
+        let controller = PanelController(appState: state)
+        let monitor = LockMonitor(
+            appState: state, searchModel: controller.content, clock: ManualClock(),
+            workspaceCenter: NotificationCenter(), distributedCenter: NotificationCenter())
+        controller.idleCheck = { monitor.tick() }
+        defer { controller.hide() }
+        // The idle timeout ended before the next 30 s tick.
+        vault.timeouts = [TimedOut(accountId: "a1", logOut: false)]
+
+        controller.show()
+
+        XCTAssertEqual(vault.idleCalls, ["tick", "touch"], "The check runs before the timers restart")
+        XCTAssertFalse(state.anyUnlocked, "The account locks")
+        XCTAssertEqual(controller.content.state, .allLocked(state.accounts))
     }
 
     @MainActor
@@ -526,10 +638,10 @@ final class WindowLargeType: LargeTypePresenting {
 @MainActor
 final class WindowReprompt: RepromptPresenting {
     private(set) var window: NSPanel?
-    private var continuation: CheckedContinuation<Bool, Never>?
+    private var continuation: CheckedContinuation<RepromptOutcome, Never>?
     var isOpen: Bool { window != nil }
 
-    func confirm(accountId: String) async -> Bool {
+    func confirm(accountId: String) async -> RepromptOutcome {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
             window = makeOwnWindow()
@@ -539,7 +651,38 @@ final class WindowReprompt: RepromptPresenting {
     func cancel() {
         window?.orderOut(nil)
         window = nil
-        continuation?.resume(returning: false)
+        continuation?.resume(returning: .interrupted)
         continuation = nil
+    }
+}
+
+/// Holds a reference weakly (closures made before the object exists).
+@MainActor
+final class WeakBox<Value: AnyObject> {
+    weak var value: Value?
+}
+
+/// A Touch ID check that ends when the test calls `finish`, or when it is cancelled.
+@MainActor
+final class ControlledBiometric: BiometricVerifier {
+    private(set) var started = false
+    private(set) var sawCancel = false
+    /// Runs before a `true` answer (the fake vault records the grant).
+    var onSuccess: () -> Void = {}
+    private var result: Bool?
+
+    func finish(_ verified: Bool) { result = verified }
+
+    func verify(account: String) async -> Bool {
+        started = true
+        while result == nil {
+            if Task.isCancelled {
+                sawCancel = true
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        if result == true { onSuccess() }
+        return result ?? false
     }
 }

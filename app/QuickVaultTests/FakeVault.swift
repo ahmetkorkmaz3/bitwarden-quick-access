@@ -247,8 +247,12 @@ final class FakeVault: VaultAPI {
     var timeouts: [TimedOut] = []
     private(set) var tickCalls = 0
 
+    /// "tick" and "touch" in call order.
+    private(set) var idleCalls: [String] = []
+
     func tick() -> [TimedOut] {
         tickCalls += 1
+        idleCalls.append("tick")
         let result = timeouts
         timeouts = []
         for timedOut in result {
@@ -259,5 +263,8 @@ final class FakeVault: VaultAPI {
         return result
     }
 
-    func touch() { touchCalls += 1 }
+    func touch() {
+        touchCalls += 1
+        idleCalls.append("touch")
+    }
 }

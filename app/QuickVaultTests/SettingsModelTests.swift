@@ -30,6 +30,16 @@ final class FakeLoginItem: LoginItemService {
 final class FakeTouchIDEntries: TouchIDEntries {
     private(set) var removedAccounts: [String] = []
     private(set) var removeAllCalls = 0
+    private(set) var enrolledAccounts: [String] = []
+    /// Runs in each `enroll` (the test reads the settings at that time).
+    var onEnroll: (String) -> Void = { _ in }
+
+    @discardableResult
+    func enroll(account: String) -> Bool {
+        enrolledAccounts.append(account)
+        onEnroll(account)
+        return true
+    }
 
     func remove(account: String) { removedAccounts.append(account) }
     func removeAll() { removeAllCalls += 1 }
@@ -143,6 +153,21 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertTrue(touchID.removedAccounts.contains("a2"))
         XCTAssertEqual(state.accounts.map(\.id), ["a1", "a3"], "The account list is read again")
         XCTAssertNotEqual(model.selectedAccountId, "a2")
+    }
+
+    /// I-3: Touch ID on enrolls each open account at once (no prompt), so the next lock can
+    /// use Touch ID. A locked account is enrolled at its next password unlock.
+    func testTurningTouchIDOnEnrollsOpenAccounts() {
+        let model = makeModel()
+        var touchIDOnAtEnroll: [Bool] = []
+        touchID.onEnroll = { [unowned self] _ in touchIDOnAtEnroll.append(state.settings.touchIDEnabled) }
+
+        model.setTouchIDEnabled(true)
+        XCTAssertEqual(touchID.enrolledAccounts.sorted(), ["a1", "a2"], "a3 is locked")
+        XCTAssertEqual(touchIDOnAtEnroll, [true, true], "The setting is on before the enrollment")
+
+        model.setTouchIDEnabled(false)
+        XCTAssertEqual(touchID.enrolledAccounts.count, 2, "Off enrolls nothing")
     }
 
     func testTouchIDToggleOffClearsEntries() {

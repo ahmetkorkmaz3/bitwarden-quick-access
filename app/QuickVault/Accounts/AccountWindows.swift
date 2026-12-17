@@ -35,11 +35,29 @@ final class AccountWindows {
 
     var isLoginOpen: Bool { login != nil }
     var isUnlockOpen: Bool { unlock != nil }
+    /// The open windows' models (the tests drive them).
+    var loginModel: LoginModel? { login?.model }
+    var unlockModel: UnlockModel? { unlock?.model }
+
+    /// The unlock window's note when "Sign in again" starts on a locked account (I-2).
+    static let unlockToSignInAgainMessage = String(localized: "Unlock, then sign in again.")
 
     // MARK: Login
 
     /// Opens the login window: a new account, or a new session for `resume` (R3).
+    ///
+    /// A resume needs an open account (the core refuses it with `locked`). For a locked
+    /// account the unlock window opens first, with a note, and the login follows the unlock
+    /// (I-2).
     func showLogin(resume: AccountView? = nil) {
+        if let resume, let current = appState.accounts.first(where: { $0.id == resume.id }), !current.unlocked {
+            showUnlock(account: current, notice: Self.unlockToSignInAgainMessage) { [weak self] in
+                guard let self else { return }
+                let unlocked = appState.accounts.first { $0.id == resume.id } ?? current
+                showLogin(resume: unlocked)
+            }
+            return
+        }
         activation.windowWillOpen()
         if let login, login.model.resumeAccount?.id == resume?.id {
             login.window.show()
@@ -85,17 +103,23 @@ final class AccountWindows {
     // MARK: Unlock
 
     /// Opens the unlock window for `account` (`nil`: the user chooses, R15).
-    func showUnlock(account: AccountView?, notice: String? = nil) {
+    /// - `afterUnlock`: runs after the unlock instead of the panel show (the resume login).
+    /// - No account to unlock: nothing opens and the app is not activated (M-3).
+    func showUnlock(account: AccountView?, notice: String? = nil, afterUnlock: (() -> Void)? = nil) {
+        let model = UnlockModel(appState: appState, touchID: touchID, account: account, notice: notice)
+        guard model.selectedAccount != nil else { return }
         activation.windowWillOpen()
         let reopenPanel = isPanelVisible()
         closeUnlock()
         hidePanel()
-        let model = UnlockModel(appState: appState, touchID: touchID, account: account, notice: notice)
-        guard model.selectedAccount != nil else { return }
         let generation = appState.lockGeneration
         model.onUnlocked = { [weak self] _ in
             guard let self else { return }
             closeUnlock()
+            if let afterUnlock {
+                afterUnlock()
+                return
+            }
             // A lock since the window opened (R19): the panel stays hidden.
             if reopenPanel, appState.lockGeneration == generation { showPanel() }
         }

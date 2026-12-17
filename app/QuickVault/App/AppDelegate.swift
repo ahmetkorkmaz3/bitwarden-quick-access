@@ -98,7 +98,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             },
             cancelPassword: { promptWindow.cancel() },
-            isPasswordOpen: { promptWindow.isOpen })
+            isPasswordOpen: { promptWindow.isOpen },
+            // The system Touch ID dialog had the keyboard: the panel takes it back (I-1).
+            onBiometricEnd: { [weak panel] in panel?.auxiliaryWindowDidClose(lostKey: false) })
+        // While the reprompt runs (the Touch ID dialog of the system, the password window), a
+        // loss of the keyboard does not hide the panel: the hide would cancel the reprompt.
+        panel.isAuxiliaryBusy = { [weak reprompt] in reprompt?.isOpen ?? false }
 
         let largeType = LargeTypeController()
         largeType.onClose = { [weak panel] lostKey in panel?.auxiliaryWindowDidClose(lostKey: lostKey) }
@@ -145,6 +150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.onLoggedOut = { [weak biometric] accountId in biometric?.remove(account: accountId) }
         monitor.start()
         lockMonitor = monitor
+        // Each panel show runs the idle check before it restarts the timers (M-1).
+        panel.idleCheck = { [weak monitor] in monitor?.tick() }
 
         let scheduler = SyncScheduler(appState: state, clock: clock)
         scheduler.start()

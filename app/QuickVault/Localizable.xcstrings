@@ -2759,6 +2759,23 @@
         }
       }
     },
+    "The check stopped before it ended. Try again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The check stopped before it ended. Try again."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Doğrulama bitmeden durdu. Tekrar deneyin."
+          }
+        }
+      }
+    },
     "The item was not found." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2840,6 +2857,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Kasa kilitli."
+          }
+        }
+      }
+    },
+    "The vault locked during unlock. Try again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The vault locked during unlock. Try again."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kilit açılırken kasa kilitlendi. Tekrar deneyin."
           }
         }
       }
@@ -3146,6 +3180,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Kasanızın kilidini açın"
+          }
+        }
+      }
+    },
+    "Unlock, then sign in again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unlock, then sign in again."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kilidi açın, sonra yeniden giriş yapın."
           }
         }
       }

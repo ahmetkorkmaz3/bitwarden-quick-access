@@ -95,9 +95,25 @@ final class AppState: ObservableObject {
     /// True while a sync or an unlock of the account runs.
     func isAccountBusy(_ accountId: String) -> Bool { accountWork[accountId] != nil }
 
-    /// A lock happened (see `lockGeneration`).
-    func noteLock() {
+    /// The generation of the last lock of every account (`lockAll`).
+    private var lastLockAllGeneration: UInt64 = 0
+    /// The generation of the last lock of each account.
+    private var lastAccountLockGeneration: [String: UInt64] = [:]
+
+    /// A lock happened (see `lockGeneration`). `accounts` nil: every account.
+    func noteLock(accounts: [String]? = nil) {
         lockGeneration &+= 1
+        if let accounts {
+            for id in accounts { lastAccountLockGeneration[id] = lockGeneration }
+        } else {
+            lastLockAllGeneration = lockGeneration
+        }
+    }
+
+    /// True when a lock since `generation` was a lock of every account or of `accountId`.
+    /// False: only other accounts locked (the shared generation changed for them, M-2).
+    func lockAffects(_ accountId: String, since generation: UInt64) -> Bool {
+        lastLockAllGeneration > generation || (lastAccountLockGeneration[accountId] ?? 0) > generation
     }
 
     // MARK: Account flags
@@ -206,7 +222,7 @@ final class AppState: ObservableObject {
 
     /// Locks one account. A failure is kept in `lastError`.
     func lock(accountId: String) {
-        noteLock()
+        noteLock(accounts: [accountId])
         do {
             try vault.lock(accountId: accountId)
         } catch {

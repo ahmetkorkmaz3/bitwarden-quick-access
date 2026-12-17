@@ -128,15 +128,17 @@ final class LockMonitorTests: XCTestCase {
         XCTAssertEqual(lockEvents, 1)
     }
 
-    func testLogOutActionForgetsSession() {
+    /// I-2 (R3): a policy log-out locks the account and forgets its Touch ID entry. The
+    /// menu does not offer "Sign in again" for the locked account: the first sync after the
+    /// next unlock gives `sessionExpired`, and that marks it.
+    func testPolicyLogOutDoesNotMarkSignInAgainWhileLocked() {
         vault.timeouts = [TimedOut(accountId: "a1", logOut: true)]
 
         clock.advance(by: LockMonitor.tickInterval)
 
-        XCTAssertEqual(loggedOut, ["a1"])
-        XCTAssertTrue(state.sessionExpiredAccounts.contains("a1"), "The menu asks to sign in again")
-        XCTAssertFalse(state.sessionExpiredAccounts.contains("a2"))
+        XCTAssertEqual(loggedOut, ["a1"], "The Touch ID entry goes")
         XCTAssertFalse(state.accounts.first { $0.id == "a1" }!.unlocked)
+        XCTAssertTrue(state.sessionExpiredAccounts.isEmpty, "No \"Sign in again\" while the account is locked")
     }
 
     // MARK: More

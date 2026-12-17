@@ -29,6 +29,9 @@ final class ItemActions {
     private let closePanel: () -> Void
     private let restorePanel: () -> Void
     private let showCopied: () -> Void
+    /// The panel's note when the app stopped a reprompt before it ended (I-1).
+    static let repromptInterruptedMessage = String(localized: "The check stopped before it ended. Try again.")
+
     /// True while an action runs (it may wait for the reprompt): a second action is dropped.
     private var isRunning = false
     private var accountsSubscription: AnyCancellable?
@@ -208,15 +211,25 @@ final class ItemActions {
     }
 
     /// Runs `body`. On `repromptRequired` asks for the reprompt and runs it once more. Any
-    /// error shows its fixed message in the panel and gives `nil`. A cancelled reprompt
-    /// gives `nil` and shows nothing.
+    /// error shows its fixed message in the panel and gives `nil`. A reprompt that the user
+    /// cancelled gives `nil` and shows nothing. One that the app stopped shows a fixed message.
     private func withReprompt<Value>(
         _ item: ItemRef, _ body: () throws(UserFacingError) -> Value
     ) async -> Value? {
         do {
             return try body()
         } catch .repromptRequired {
-            guard await reprompt.confirm(accountId: item.accountId) else { return nil }
+            switch await reprompt.confirm(accountId: item.accountId) {
+            case .granted:
+                break
+            case .declined:
+                return nil
+            case .interrupted:
+                // The app stopped the check (not the user): no silent end while the panel
+                // shows (I-1).
+                if model.isShown { model.showNotice(Self.repromptInterruptedMessage) }
+                return nil
+            }
             // The grant also lets the detail show the one-time code.
             model.reloadTOTP()
             do {

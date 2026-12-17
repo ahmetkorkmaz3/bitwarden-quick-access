@@ -7,15 +7,18 @@ import XCTest
 @MainActor
 final class FakeReprompt: RepromptPresenting {
     var answer: (String) -> Bool
+    /// Set: `confirm` gives it instead of the answer's granted or declined.
+    var outcome: RepromptOutcome?
     private(set) var accountIds: [String] = []
     private(set) var cancelCalls = 0
     var isOpen: Bool { false }
 
     init(answer: @escaping (String) -> Bool) { self.answer = answer }
 
-    func confirm(accountId: String) async -> Bool {
+    func confirm(accountId: String) async -> RepromptOutcome {
         accountIds.append(accountId)
-        return answer(accountId)
+        let granted = answer(accountId)
+        return outcome ?? (granted ? .granted : .declined)
     }
 
     func cancel() { cancelCalls += 1 }
@@ -378,14 +381,14 @@ final class ItemActionsTests: XCTestCase {
             askPassword: { asked.append($0); return true })
 
         let granted = await prompt.confirm(accountId: "a1")
-        XCTAssertTrue(granted)
+        XCTAssertEqual(granted, .granted)
         XCTAssertEqual(biometric.accounts, ["a1"])
         XCTAssertTrue(asked.isEmpty)
 
         // Touch ID fails: the master password is asked.
         biometric.result = false
         let second = await prompt.confirm(accountId: "a1")
-        XCTAssertTrue(second)
+        XCTAssertEqual(second, .granted)
         XCTAssertEqual(asked, ["a1"])
     }
 
@@ -397,7 +400,7 @@ final class ItemActionsTests: XCTestCase {
             askPassword: { _ in asked += 1; return false })
 
         let granted = await prompt.confirm(accountId: "a1")
-        XCTAssertFalse(granted)
+        XCTAssertEqual(granted, .declined)
         XCTAssertTrue(biometric.accounts.isEmpty)
         XCTAssertEqual(asked, 1)
     }
@@ -418,10 +421,27 @@ final class ItemActionsTests: XCTestCase {
 
         prompt.cancel()
         let granted = await confirm.value
-        XCTAssertFalse(granted)
+        XCTAssertEqual(granted, .interrupted)
         XCTAssertTrue(biometric.sawCancel)
         XCTAssertEqual(asked, 0)
         XCTAssertFalse(prompt.isOpen)
+    }
+
+    /// I-1: a reprompt that the app stopped (not the user) does not end in silence while the
+    /// panel shows. A cancel by the user shows nothing.
+    func testInterruptedRepromptShowsMessage() async {
+        setUpActions()
+        model.panelDidShow()
+        vault.repromptItems = [item]
+
+        reprompt.outcome = .declined
+        await actions.copy(field: .password)
+        XCTAssertNil(model.notice, "The user cancelled: no message")
+
+        reprompt.outcome = .interrupted
+        await actions.copy(field: .password)
+        XCTAssertEqual(model.notice, ItemActions.repromptInterruptedMessage)
+        XCTAssertEqual(copiedNotes, 0, "Nothing was copied")
     }
 
     func testDefaultBiometricVerifierRefuses() async {

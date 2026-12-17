@@ -79,6 +79,9 @@ enum UserFacingError: Error, Equatable, Sendable {
     case noMasterPasswordKey
     case network
     case server(status: UInt16)
+    /// The app's own error, not the core's: an unlock lost two races with a lock of another
+    /// account (the lock generation is shared, R19). The user tries again (M-2).
+    case lockedDuringUnlock
     /// An unexpected error. A sync that ends with it locks the account (spec 9).
     case other
 
@@ -146,6 +149,8 @@ enum UserFacingError: Error, Equatable, Sendable {
             String(localized: "Could not connect to the server.")
         case .server(let status):
             String(localized: "The server returned an error (\(Int(status))).")
+        case .lockedDuringUnlock:
+            String(localized: "The vault locked during unlock. Try again.")
         case .other:
             String(localized: "An unexpected error occurred.")
         }

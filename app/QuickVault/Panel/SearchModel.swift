@@ -156,7 +156,7 @@ final class SearchModel: ObservableObject {
     private var accountsSubscription: AnyCancellable?
     private var vaultSubscription: AnyCancellable?
     /// True from `panelDidShow()` to `panelDidHide()`.
-    private var isShown = false
+    private(set) var isShown = false
     private var totpTimer: (any ScheduledAction)?
     private var noticeTimer: (any ScheduledAction)?
 

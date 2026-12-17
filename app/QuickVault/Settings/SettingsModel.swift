@@ -24,9 +24,12 @@ final class MainAppLoginItem: LoginItemService {
     func unregister() throws { try SMAppService.mainApp.unregister() }
 }
 
-/// What the settings remove of Touch ID (`BiometricUnlock`, a fake in the tests).
+/// What the settings do with Touch ID entries (`BiometricUnlock`, a fake in the tests).
 @MainActor
 protocol TouchIDEntries: AnyObject {
+    /// Seals the user key of an open account. It shows no prompt.
+    @discardableResult
+    func enroll(account: String) -> Bool
     func remove(account: String)
     func removeAll()
 }
@@ -212,6 +215,13 @@ final class SettingsModel: ObservableObject {
             touchID.removeAll()
         }
         update { $0.touchIDEnabled = enabled }
+        // The open accounts can use Touch ID at their next unlock: enroll them now (I-3). The
+        // enrollment shows no prompt (the account is open, so its key may be exported).
+        if enabled {
+            for account in appState.accounts where account.unlocked {
+                touchID.enroll(account: account.id)
+            }
+        }
     }
 
     // MARK: Accounts

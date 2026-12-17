@@ -12,7 +12,8 @@ import QuickVaultCore
 ///   came during the await, or the window closed, nothing follows: no Touch ID enrollment,
 ///   no `onUnlocked` (so the panel does not show), and an account that opened anyway is
 ///   locked again. The account list is always read again after the await, so the timers
-///   match the vault.
+///   match the vault. When only another account locked (the generation is shared), the
+///   password unlock runs once more, then shows "The vault locked during unlock" (M-2).
 @MainActor
 final class UnlockModel: ObservableObject {
     /// The locked accounts the window offers.
@@ -92,23 +93,37 @@ final class UnlockModel: ObservableObject {
         beginBusy(account.id)
         error = nil
         defer { endBusy() }
-        let generation = appState.lockGeneration
-        do {
-            try await appState.vault.unlockPassword(accountId: account.id, password: password)
-        } catch {
-            appState.refreshAccounts()
-            guard isCurrent(generation) else { return }
-            handle(error, account: account)
-            return
+        // At most one retry (M-2).
+        for attempt in 0..<2 {
+            let generation = appState.lockGeneration
+            var failure: UserFacingError?
+            do {
+                try await appState.vault.unlockPassword(accountId: account.id, password: password)
+            } catch {
+                failure = error
+            }
+            if isCurrent(generation) {
+                if let failure {
+                    appState.refreshAccounts()
+                    handle(failure, account: account)
+                } else {
+                    if appState.settings.touchIDEnabled {
+                        touchID.enroll(account: account.id)
+                    }
+                    didUnlock(account)
+                }
+                return
+            }
+            // A lock came during the KDF (R19): nothing opens.
+            if failure == nil { relock(account) } else { appState.refreshAccounts() }
+            // Only another account locked (the lock generation is shared), the window is open
+            // and the user still unlocks this account: try once more, then say so (M-2). A lock
+            // of this account or of every account stays silent.
+            guard !closed, selectedAccountId == account.id,
+                  !appState.lockAffects(account.id, since: generation)
+            else { return }
+            if attempt == 1 { error = .lockedDuringUnlock }
         }
-        guard isCurrent(generation) else {
-            relock(account)
-            return
-        }
-        if appState.settings.touchIDEnabled {
-            touchID.enroll(account: account.id)
-        }
-        didUnlock(account)
     }
 
     func unlockWithTouchID() async {

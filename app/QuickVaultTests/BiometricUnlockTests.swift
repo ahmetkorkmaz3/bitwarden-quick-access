@@ -242,7 +242,7 @@ final class BiometricUnlockTests: XCTestCase {
                 return false
             })
         let confirmed = await prompt.confirm(accountId: "a1")
-        XCTAssertTrue(confirmed)
+        XCTAssertEqual(confirmed, .granted)
         XCTAssertEqual(vault.verifyUserKeyCalls, ["a1", "a1"])
     }
 

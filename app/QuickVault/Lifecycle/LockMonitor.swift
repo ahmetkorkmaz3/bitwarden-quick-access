@@ -10,8 +10,9 @@ import QuickVaultCore
 ///   clears the panel's values and detail, and calls `onLock` (the panel hides, the own
 ///   windows close). Touch ID entries stay: they are for the next unlock.
 /// - Idle timeout: `vault.tick()` every 30 seconds, only while an account is open (no
-///   timer otherwise: idle CPU about 0%). A `logOut` result (a policy) marks the session as
-///   ended (the menu asks to sign in again, R3) and calls `onLoggedOut`.
+///   timer otherwise: idle CPU about 0%), and at each panel show. A `logOut` result (a
+///   policy) calls `onLoggedOut`. The account is locked: the first sync after the next
+///   unlock gives `sessionExpired`, and then the menu asks to sign in again (R3).
 @MainActor
 final class LockMonitor {
     static let tickInterval: Duration = .seconds(30)
@@ -79,9 +80,11 @@ final class LockMonitor {
     /// One idle check (`vault.tick()`).
     func tick() {
         let timedOut = appState.vault.tick()
-        if !timedOut.isEmpty { appState.noteLock() }
+        if !timedOut.isEmpty { appState.noteLock(accounts: timedOut.map(\.accountId)) }
+        // A policy log-out: the account is locked, so "Sign in again" is not offered now (a
+        // resume needs an open account). The first sync after the next unlock gives
+        // `sessionExpired` and marks it (R3, I-2).
         for entry in timedOut where entry.logOut {
-            appState.markSessionExpired(entry.accountId)
             onLoggedOut(entry.accountId)
         }
         if !timedOut.isEmpty { appState.refreshAccounts() }

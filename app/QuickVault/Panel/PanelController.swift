@@ -6,8 +6,8 @@ import os
 ///
 /// The panel is made once, at launch, and kept hidden: showing it only moves it on screen
 /// and gives it the keyboard (the plan's 50 ms target from the shortcut). Esc and a loss
-/// of the keyboard (`resignKey`) hide it. Each show restarts the vault's idle timers
-/// (`vault.touch()`).
+/// of the keyboard (`resignKey`) hide it. Each show first runs the idle check
+/// (`idleCheck`, `vault.tick()`), then restarts the vault's idle timers (`vault.touch()`).
 @MainActor
 final class PanelController {
     let panel: SearchPanel
@@ -17,6 +17,13 @@ final class PanelController {
     var onHide: () -> Void = {}
     /// The app's key window. The tests replace it.
     var keyWindowProvider: () -> NSWindow? = { NSApp.keyWindow }
+    /// True while an own check runs that may take the keyboard from the panel (the reprompt:
+    /// the system Touch ID dialog or the password window). A loss of the keyboard then keeps
+    /// the panel (I-1).
+    var isAuxiliaryBusy: () -> Bool = { false }
+    /// The idle check (`LockMonitor.tick`). It runs at each show, before `vault.touch()`, so
+    /// an idle timeout that ended locks the account instead of a restart (M-1).
+    var idleCheck: () -> Void = {}
 
     /// The `PanelShow` interval (Instruments, Points of Interest) runs from the call of
     /// `show()`, which the shortcut's handler makes in the same turn of the run loop as
@@ -71,6 +78,10 @@ final class PanelController {
             guard let self else { return }
             // A show after the resign wins (the menu's "Open QuickVault").
             guard self.showCount == showsBefore else { return }
+            // A reprompt runs: the system Touch ID dialog (not a window of this app) has the
+            // keyboard. A hide now would cancel the check (I-1). When it ends, the panel takes
+            // the keyboard back, or hides on a lock (R11).
+            if self.isAuxiliaryBusy() { return }
             // The panel or another window of this app has the keyboard: keep the panel.
             if self.keyWindowProvider() != nil { return }
             self.hide()
@@ -89,6 +100,9 @@ final class PanelController {
     func show() {
         let interval = Self.signposter.beginInterval("PanelShow")
         showCount &+= 1
+        // An idle timeout that ended since the last 30 s tick locks now. `touch()` below would
+        // restart it (M-1).
+        idleCheck()
         if !isVisible {
             // Read the accounts and repeat the search: an item may have changed since the
             // last show.

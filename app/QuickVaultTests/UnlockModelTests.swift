@@ -244,4 +244,68 @@ final class UnlockModelTests: XCTestCase {
         XCTAssertFalse(state.anyUnlocked)
         XCTAssertTrue(vault.unlockUserKeyCalls.isEmpty, "The key does not open the vault")
     }
+
+    // MARK: Lock of another account (M-2)
+
+    /// Waits for `condition` with a deadline (no hang when it never holds).
+    private func waitFor(_ condition: () -> Bool) async -> Bool {
+        let end = Date().addingTimeInterval(2)
+        while !condition() {
+            if Date() > end { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+
+    /// The core refuses the unlock (`locked`) because another account locked during the
+    /// KDF (the generation is shared). The window is open and the account is the same: the
+    /// unlock runs once more and opens the account.
+    func testUnlockRetriesOnceAfterLockOfAnotherAccount() async {
+        let model = makeModel(account: alice)
+        vault.holdUnlock = true
+        vault.unlockPasswordError = .locked
+        model.password = "test-password"
+
+        let task = Task { await model.unlock() }
+        let held = await waitFor { vault.isUnlockHeld }
+        XCTAssertTrue(held)
+        state.lock(accountId: "a2")
+        vault.releaseUnlock()
+
+        let retried = await waitFor { vault.unlockPasswordCalls.count == 2 && vault.isUnlockHeld }
+        XCTAssertTrue(retried, "The unlock runs again")
+        vault.unlockPasswordError = nil
+        vault.holdUnlock = false
+        vault.releaseUnlock()
+        await task.value
+
+        XCTAssertEqual(unlocked, ["a1"])
+        XCTAssertNil(model.error)
+        XCTAssertTrue(state.accounts.first { $0.id == "a1" }!.unlocked)
+    }
+
+    /// The retry also loses: the window shows the fixed message. No third try.
+    func testUnlockShowsMessageWhenAnotherLockWinsTwice() async {
+        let model = makeModel(account: alice)
+        vault.holdUnlock = true
+        vault.unlockPasswordError = .locked
+        model.password = "test-password"
+
+        let task = Task { await model.unlock() }
+        _ = await waitFor { vault.isUnlockHeld }
+        state.lock(accountId: "a2")
+        vault.releaseUnlock()
+        let retried = await waitFor { vault.unlockPasswordCalls.count == 2 && vault.isUnlockHeld }
+        XCTAssertTrue(retried, "The unlock runs again")
+        state.lock(accountId: "a2")
+        vault.holdUnlock = false
+        vault.releaseUnlock()
+        await task.value
+
+        XCTAssertEqual(vault.unlockPasswordCalls.count, 2)
+        XCTAssertEqual(model.error, .lockedDuringUnlock)
+        XCTAssertEqual(model.error?.message, String(localized: "The vault locked during unlock. Try again."))
+        XCTAssertTrue(unlocked.isEmpty)
+        XCTAssertFalse(state.anyUnlocked)
+    }
 }

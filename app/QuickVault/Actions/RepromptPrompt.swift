@@ -18,22 +18,33 @@ extension BiometricVerifier {
 /// The verifier until Task 9: it always refuses.
 struct NoBiometricVerifier: BiometricVerifier {}
 
-/// Asks the user to confirm a reprompt item. `true`: the core has the grant and the action
-/// may call the core again.
+/// How a reprompt ended.
+enum RepromptOutcome: Equatable, Sendable {
+    /// The core has the grant: the action may call the core again.
+    case granted
+    /// The user cancelled the password window (Cancel, Esc, a click elsewhere). Show nothing.
+    case declined
+    /// The app stopped the check (`cancel()`: an account change, a lock, the panel hid). The
+    /// action did not happen: the panel shows a fixed message when it is still on screen.
+    case interrupted
+}
+
+/// Asks the user to confirm a reprompt item.
 @MainActor
 protocol RepromptPresenting: AnyObject {
     /// True while a Touch ID check runs or the password window is open.
     var isOpen: Bool { get }
-    func confirm(accountId: String) async -> Bool
+    func confirm(accountId: String) async -> RepromptOutcome
     /// Closes an open prompt (the panel hides, an account locks). The open `confirm` returns
-    /// false.
+    /// `.interrupted`.
     func cancel()
 }
 
 /// The master password reprompt: Touch ID first when `Settings.touchIDEnabled`, then the
-/// master password (`askPassword`, which checks it with `vault.verifyPassword`). Cancel
-/// gives `false` and does nothing else. `cancel()` also stops a running Touch ID check:
-/// the password is then not asked.
+/// master password (`askPassword`, which checks it with `vault.verifyPassword`). A failed or
+/// cancelled Touch ID dialog (the user or the system) goes on to the password. The user's
+/// Cancel in the password window gives `.declined`. `cancel()` (the app) stops a running
+/// Touch ID check or closes the password window and gives `.interrupted`.
 @MainActor
 final class RepromptPrompt: RepromptPresenting {
     private let settings: @MainActor () -> Settings
@@ -41,16 +52,23 @@ final class RepromptPrompt: RepromptPresenting {
     private let askPassword: @MainActor (String) async -> Bool
     private let cancelPassword: @MainActor () -> Void
     private let isPasswordOpen: @MainActor () -> Bool
+    private let onBiometricEnd: @MainActor () -> Void
     private var biometricTask: Task<Bool, Never>?
+    /// `cancel()` closed the password window (not the user).
+    private var interrupted = false
 
+    /// - `onBiometricEnd`: a Touch ID check gave the grant. The system Touch ID dialog had
+    ///   the keyboard: the panel takes it back (I-1).
     init(
         settings: @escaping @MainActor () -> Settings,
         biometric: any BiometricVerifier = NoBiometricVerifier(),
         askPassword: @escaping @MainActor (String) async -> Bool,
         cancelPassword: @escaping @MainActor () -> Void = {},
-        isPasswordOpen: @escaping @MainActor () -> Bool = { false }
+        isPasswordOpen: @escaping @MainActor () -> Bool = { false },
+        onBiometricEnd: @escaping @MainActor () -> Void = {}
     ) {
         self.isPasswordOpen = isPasswordOpen
+        self.onBiometricEnd = onBiometricEnd
         self.settings = settings
         self.biometric = biometric
         self.askPassword = askPassword
@@ -59,7 +77,7 @@ final class RepromptPrompt: RepromptPresenting {
 
     var isOpen: Bool { biometricTask != nil || isPasswordOpen() }
 
-    func confirm(accountId: String) async -> Bool {
+    func confirm(accountId: String) async -> RepromptOutcome {
         if settings().touchIDEnabled {
             biometricTask?.cancel()
             let biometric = self.biometric
@@ -68,13 +86,21 @@ final class RepromptPrompt: RepromptPresenting {
             let verified = await task.value
             if biometricTask == task { biometricTask = nil }
             // `cancel()` ran during the check: stop, do not ask for the password.
-            if task.isCancelled { return false }
-            if verified { return true }
+            if task.isCancelled { return .interrupted }
+            if verified {
+                onBiometricEnd()
+                return .granted
+            }
+            // Touch ID failed, or the user or the system cancelled the dialog: the master
+            // password is asked.
         }
-        return await askPassword(accountId)
+        interrupted = false
+        if await askPassword(accountId) { return .granted }
+        return interrupted ? .interrupted : .declined
     }
 
     func cancel() {
+        if isOpen { interrupted = true }
         biometricTask?.cancel()
         biometricTask = nil
         cancelPassword()
