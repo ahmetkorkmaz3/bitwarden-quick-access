@@ -219,7 +219,10 @@ final class PanelControllerTests: XCTestCase {
     @MainActor
     private func makeReadyController() -> (FakeVault, PanelController) {
         let (vault, state) = makeReadyState()
-        return (vault, PanelController(appState: state, contextReader: FakeContextReader()))
+        let controller = PanelController(appState: state, contextReader: FakeContextReader())
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        controller.content.query = "item"
+        return (vault, controller)
     }
 
     @MainActor
@@ -256,6 +259,8 @@ final class PanelControllerTests: XCTestCase {
         let item = ItemRef(accountId: "a1", cipherId: "1")
         vault.fieldValues[item] = [.username: "user-1", .password: "test-pass"]
         let controller = PanelController(appState: state, contextReader: FakeContextReader())
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        controller.content.query = "item"
         let name = NSPasteboard.Name("qv-test-\(UUID().uuidString)")
         addTeardownBlock { @MainActor in NSPasteboard(name: name).releaseGlobally() }
         let actions = ItemActions(
@@ -452,6 +457,8 @@ final class PanelControllerTests: XCTestCase {
     func testPanelShowAfterTimeoutLocksInsteadOfTouch() {
         let (vault, state) = makeReadyState()
         let controller = PanelController(appState: state, contextReader: FakeContextReader())
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        controller.content.query = "item"
         let monitor = LockMonitor(
             appState: state, searchModel: controller.content, clock: ManualClock(),
             workspaceCenter: NotificationCenter(), distributedCenter: NotificationCenter())
@@ -487,7 +494,9 @@ final class PanelControllerTests: XCTestCase {
         // The field keeps the keyboard.
         XCTAssertTrue(panel.firstResponder === editor)
 
-        // → at the end of the (empty) text moves to the detail, ← comes back.
+        // → at the end of the text moves to the detail, ← comes back.
+        // Plan 6: the field holds the typed query, so the caret goes to its end first.
+        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
         editor.doCommand(by: #selector(NSResponder.moveRight(_:)))
         XCTAssertEqual(controller.content.focus, .detail)
         editor.doCommand(by: #selector(NSResponder.moveLeft(_:)))

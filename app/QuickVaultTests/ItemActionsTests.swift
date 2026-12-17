@@ -96,6 +96,8 @@ final class ItemActionsTests: XCTestCase {
         state.refreshAccounts()
         clock = ManualClock()
         model = SearchModel(appState: state, clock: clock)
+        // Plan 6: an empty query shows only suggestions. A typed query lists every row.
+        model.query = "item"
         model.refresh()
         let pasteboardName = NSPasteboard.Name("qv-test-\(UUID().uuidString)")
         pasteboard = NSPasteboard(name: pasteboardName)
