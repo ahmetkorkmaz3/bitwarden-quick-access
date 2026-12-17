@@ -1,0 +1,55 @@
+name: Bug report
+description: Report a problem in QuickVault.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste passwords, item names, site addresses or email addresses.
+        To report a security problem, read SECURITY.md.
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "14.6"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: QuickVault version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: server
+    attributes:
+      label: Server type
+      options:
+        - bitwarden.com
+        - bitwarden.eu
+        - Self-hosted Bitwarden
+        - Vaultwarden
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to repeat the problem
+      placeholder: |
+        1. Open the panel.
+        2. Type a search.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+    validations:
+      required: true
