@@ -16,6 +16,8 @@ final class SearchPanel: NSPanel {
     var onCancel: () -> Void = {}
     /// The panel lost the keyboard (a click in another app or in a window of this app).
     var onResignKey: () -> Void = {}
+    /// A ⌘ shortcut of the panel (`PanelShortcut`). Returns true when it was used.
+    var onShortcut: (PanelShortcut) -> Bool = { _ in false }
 
     init() {
         super.init(
@@ -60,6 +62,17 @@ final class SearchPanel: NSPanel {
             return
         }
         super.sendEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // The item shortcuts come before the text field's own key equivalents.
+        if event.type == .keyDown,
+           let shortcut = PanelShortcut(
+               characters: event.charactersIgnoringModifiers ?? "", modifiers: event.modifierFlags),
+           onShortcut(shortcut) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     /// The frame on `screen`: centred horizontally, the top edge 20% of the screen height

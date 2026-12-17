@@ -8,12 +8,15 @@ import QuickVaultCore
 final class FakeVault: VaultAPI {
     var accountList: [AccountView]
     var rows: [ItemRow] = []
+    /// The details `item(_:)` returns. A missing item throws `unknownItem`.
+    var details: [ItemRef: ItemDetail] = [:]
     var syncError: UserFacingError?
 
     private(set) var lockAllCalls = 0
     private(set) var lockedAccountIds: [String] = []
     private(set) var syncedAccountIds: [String] = []
     private(set) var searchQueries: [String] = []
+    private(set) var itemRequests: [ItemRef] = []
     private(set) var timeoutMinutes: UInt32?
     private(set) var touchCalls = 0
 
@@ -36,7 +39,11 @@ final class FakeVault: VaultAPI {
         return Array(rows.prefix(Int(limit)))
     }
 
-    func item(_ ref: ItemRef) throws(UserFacingError) -> ItemDetail { throw .unknownItem }
+    func item(_ ref: ItemRef) throws(UserFacingError) -> ItemDetail {
+        itemRequests.append(ref)
+        guard let detail = details[ref] else { throw .unknownItem }
+        return detail
+    }
 
     func reveal(_ ref: ItemRef, field: FieldKey, purpose: Purpose) throws(UserFacingError) -> String {
         throw .unknownItem

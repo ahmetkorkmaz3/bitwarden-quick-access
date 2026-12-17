@@ -1,0 +1,264 @@
+import QuickVaultCore
+import XCTest
+@testable import QuickVault
+
+@MainActor
+final class SearchModelTests: XCTestCase {
+    private let alice = FakeVault.account("a1", email: "alice@example.com", unlocked: true)
+    private let bob = FakeVault.account("a2", email: "bob@example.com", unlocked: true)
+
+    private func makeModel(accounts: [AccountView]) -> (FakeVault, AppState, SearchModel) {
+        let vault = FakeVault(accounts: accounts)
+        let state = AppState(vault: vault, settings: Settings())
+        state.refreshAccounts()
+        let model = SearchModel(appState: state)
+        return (vault, state, model)
+    }
+
+    private static func row(
+        _ id: String, account: String = "a1", kind: ItemKind = .login, name: String? = nil,
+        reprompt: Bool = false, totp: Bool = false
+    ) -> ItemRow {
+        ItemRow(
+            item: ItemRef(accountId: account, cipherId: id), accountLabel: "\(account)@example.com",
+            kind: kind, name: name ?? "Item \(id)", subtitle: "user-\(id)", firstHost: nil,
+            favorite: false, reprompt: reprompt, hasTotp: totp)
+    }
+
+    private static func loginDetail(_ row: ItemRow, viewPassword: Bool = true) -> ItemDetail {
+        ItemDetail(
+            row: row, uris: [],
+            fields: [
+                FieldView(field: .username, label: "Username", sensitivity: .plain, copyable: true),
+                FieldView(
+                    field: .password, label: "Password", sensitivity: .password,
+                    copyable: viewPassword),
+                FieldView(field: .notes, label: "Notes", sensitivity: .secret, copyable: true),
+            ],
+            viewPassword: viewPassword)
+    }
+
+    func testTypingUpdatesRows() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        vault.rows = (0..<60).map { Self.row("\($0)") }
+
+        model.query = "git"
+        XCTAssertEqual(vault.searchQueries.last, "git")
+        // Limit 50: the fake returns at most `limit` rows.
+        XCTAssertEqual(model.rows.count, 50)
+
+        vault.rows = [Self.row("x")]
+        model.query = "gith"
+        XCTAssertEqual(vault.searchQueries.last, "gith")
+        XCTAssertEqual(model.rows, [Self.row("x")])
+        XCTAssertEqual(model.selection, 0)
+    }
+
+    func testEmptyQueryShowsCoreOrder() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        vault.rows = [Self.row("recent"), Self.row("frequent")]
+        model.refresh()
+        XCTAssertEqual(vault.searchQueries.last, "")
+        XCTAssertEqual(model.rows.map(\.item.cipherId), ["recent", "frequent"])
+    }
+
+    func testArrowKeysMoveSelectionAndClamp() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        vault.rows = [Self.row("1"), Self.row("2"), Self.row("3")]
+        model.refresh()
+        XCTAssertEqual(model.selection, 0)
+
+        model.moveUp()
+        XCTAssertEqual(model.selection, 0)
+        model.moveDown()
+        model.moveDown()
+        XCTAssertEqual(model.selection, 2)
+        model.moveDown()
+        XCTAssertEqual(model.selection, 2)
+        model.moveUp()
+        XCTAssertEqual(model.selection, 1)
+
+        // A new query starts at the top again.
+        model.query = "a"
+        XCTAssertEqual(model.selection, 0)
+    }
+
+    func testSelectionLoadsDetail() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let first = Self.row("1")
+        let second = Self.row("2")
+        vault.rows = [first, second]
+        vault.details = [first.item: Self.loginDetail(first), second.item: Self.loginDetail(second)]
+
+        model.refresh()
+        XCTAssertEqual(model.detail, Self.loginDetail(first))
+
+        model.moveDown()
+        XCTAssertEqual(model.detail, Self.loginDetail(second))
+        XCTAssertEqual(vault.itemRequests.last, second.item)
+
+        // No rows: no detail.
+        vault.rows = []
+        model.query = "nothing"
+        XCTAssertNil(model.detail)
+    }
+
+    func testSelectionChangeClearsRevealed() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let first = Self.row("1")
+        let second = Self.row("2")
+        vault.rows = [first, second]
+        vault.details = [first.item: Self.loginDetail(first), second.item: Self.loginDetail(second)]
+        model.refresh()
+
+        model.revealed[.password] = "test-value"
+        model.moveDown()
+        XCTAssertTrue(model.revealed.isEmpty)
+
+        model.revealed[.password] = "test-value"
+        model.panelDidHide()
+        XCTAssertTrue(model.revealed.isEmpty)
+    }
+
+    func testNoAccountsState() {
+        let (vault, _, model) = makeModel(accounts: [])
+        vault.rows = [Self.row("1")]
+        var addRequests = 0
+        model.onAddAccountRequested = { addRequests += 1 }
+
+        model.refresh()
+        XCTAssertEqual(model.state, .noAccounts)
+        XCTAssertTrue(model.rows.isEmpty)
+        XCTAssertTrue(vault.searchQueries.isEmpty)
+
+        model.performDefaultAction()
+        XCTAssertEqual(addRequests, 1)
+    }
+
+    func testAllLockedShowsUnlockRow() {
+        var lockedAlice = alice
+        lockedAlice.unlocked = false
+        var lockedBob = bob
+        lockedBob.unlocked = false
+        let (_, _, model) = makeModel(accounts: [lockedAlice, lockedBob])
+        var unlockRequests: [AccountView] = []
+        model.onUnlockRequested = { unlockRequests.append($0) }
+
+        model.refresh()
+        XCTAssertEqual(model.state, .allLocked([lockedAlice, lockedBob]))
+        XCTAssertTrue(model.rows.isEmpty)
+
+        model.moveDown()
+        XCTAssertEqual(model.selection, 1)
+        model.performDefaultAction()
+        XCTAssertEqual(unlockRequests, [lockedBob])
+    }
+
+    func testOneLockedOneOpenShowsRowsAndLockedHint() {
+        var lockedBob = bob
+        lockedBob.unlocked = false
+        let (vault, _, model) = makeModel(accounts: [alice, lockedBob])
+        vault.rows = [Self.row("1")]
+        var unlockRequests: [AccountView] = []
+        model.onUnlockRequested = { unlockRequests.append($0) }
+
+        model.refresh()
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.rows, [Self.row("1")])
+        XCTAssertEqual(model.lockedAccounts, [lockedBob])
+
+        model.unlockLockedAccounts()
+        XCTAssertEqual(unlockRequests, [lockedBob])
+    }
+
+    func testAccountChangesUpdateState() {
+        let (vault, state, model) = makeModel(accounts: [alice])
+        vault.rows = [Self.row("1")]
+        model.refresh()
+        XCTAssertEqual(model.state, .ready)
+
+        state.lockAll()
+        XCTAssertEqual(model.state, .allLocked([vault.accountList[0]]))
+        XCTAssertTrue(model.rows.isEmpty)
+        XCTAssertNil(model.detail)
+    }
+
+    func testHiddenPasswordIsNotCopyable() throws {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let row = Self.row("1")
+        vault.rows = [row]
+        vault.details = [row.item: Self.loginDetail(row, viewPassword: false)]
+        var copies: [FieldKey] = []
+        model.onCopy = { _, field in copies.append(field) }
+        model.refresh()
+
+        let detail = try XCTUnwrap(model.detail)
+        let password = try XCTUnwrap(detail.fields.first { $0.field == .password })
+        XCTAssertFalse(model.isCopyable(password))
+        XCTAssertEqual(model.displayValue(for: password), "Hidden by your organization")
+
+        // Neither ⌘C nor Enter copies it.
+        XCTAssertTrue(model.handle(.copyPrimary))
+        model.performDefaultAction()
+        XCTAssertEqual(copies, [])
+
+        // The other fields stay copyable, and a hidden value shows the mask.
+        let notes = try XCTUnwrap(detail.fields.first { $0.field == .notes })
+        XCTAssertTrue(model.isCopyable(notes))
+        XCTAssertEqual(model.displayValue(for: notes), SearchModel.mask)
+    }
+
+    func testDefaultActionAndShortcutsCallHooks() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let login = Self.row("1", totp: true)
+        let note = Self.row("2", kind: .secureNote)
+        vault.rows = [login, note]
+        vault.details = [
+            login.item: Self.loginDetail(login),
+            note.item: ItemDetail(
+                row: note, uris: [],
+                fields: [FieldView(field: .notes, label: "Notes", sensitivity: .secret, copyable: true)],
+                viewPassword: true),
+        ]
+        var copies: [FieldKey] = []
+        var totps = 0
+        model.onCopy = { _, field in copies.append(field) }
+        model.onCopyTOTP = { _ in totps += 1 }
+        model.refresh()
+
+        model.performDefaultAction()  // Login: copy the password.
+        XCTAssertTrue(model.handle(.copyUsername))
+        XCTAssertTrue(model.handle(.copyTOTP))
+        XCTAssertEqual(copies, [.password, .username])
+        XCTAssertEqual(totps, 1)
+
+        model.moveDown()
+        model.performDefaultAction()  // A note: focus the detail.
+        XCTAssertEqual(model.focus, .detail)
+        XCTAssertEqual(copies, [.password, .username])
+        model.focusList()
+        XCTAssertEqual(model.focus, .list)
+    }
+
+    func testMultipleAccountsShowAccountLabel() {
+        let (_, _, single) = makeModel(accounts: [alice])
+        single.refresh()
+        XCTAssertFalse(single.showsAccountLabel)
+
+        let (_, _, multiple) = makeModel(accounts: [alice, bob])
+        multiple.refresh()
+        XCTAssertTrue(multiple.showsAccountLabel)
+    }
+
+    func testShortcutMapping() {
+        XCTAssertEqual(PanelShortcut(characters: "c", modifiers: [.command]), .copyPrimary)
+        XCTAssertEqual(PanelShortcut(characters: "C", modifiers: [.command, .shift]), .copyUsername)
+        XCTAssertEqual(PanelShortcut(characters: "c", modifiers: [.command, .option]), .copyTOTP)
+        XCTAssertEqual(PanelShortcut(characters: "l", modifiers: [.command]), .largeType)
+        XCTAssertEqual(PanelShortcut(characters: "o", modifiers: [.command]), .openURL)
+        XCTAssertEqual(PanelShortcut(characters: "r", modifiers: [.command]), .toggleReveal)
+        XCTAssertNil(PanelShortcut(characters: "c", modifiers: []))
+        XCTAssertNil(PanelShortcut(characters: "x", modifiers: [.command]))
+        XCTAssertNil(PanelShortcut(characters: "c", modifiers: [.command, .control]))
+    }
+}

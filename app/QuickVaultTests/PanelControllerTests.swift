@@ -1,4 +1,5 @@
 import AppKit
+import QuickVaultCore
 import XCTest
 @testable import QuickVault
 
@@ -153,6 +154,80 @@ final class PanelControllerTests: XCTestCase {
         XCTAssertTrue(waitUntil { own.isKeyWindow })
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         XCTAssertTrue(controller.isVisible)
+    }
+
+    @MainActor
+    private func makeReadyController() -> (FakeVault, PanelController) {
+        let vault = FakeVault(accounts: [FakeVault.account("a1", email: "a@example.com", unlocked: true)])
+        vault.rows = ["1", "2"].map {
+            ItemRow(
+                item: ItemRef(accountId: "a1", cipherId: $0), accountLabel: "a@example.com",
+                kind: .login, name: "Item \($0)", subtitle: nil, firstHost: nil,
+                favorite: false, reprompt: false, hasTotp: false)
+        }
+        for row in vault.rows {
+            vault.details[row.item] = ItemDetail(
+                row: row, uris: [],
+                fields: [
+                    FieldView(field: .username, label: "Username", sensitivity: .plain, copyable: true),
+                    FieldView(field: .password, label: "Password", sensitivity: .password, copyable: true),
+                ],
+                viewPassword: true)
+        }
+        let state = AppState(vault: vault, settings: Settings())
+        state.refreshAccounts()
+        return (vault, PanelController(appState: state))
+    }
+
+    @MainActor
+    func testArrowKeysAndEnterWorkWhileSearchFieldHasFocus() throws {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        defer { controller.hide() }
+        let panel = controller.panel
+        XCTAssertTrue(waitUntil { (panel.firstResponder as? NSTextView)?.delegate is NSTextField })
+        let editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        var copies: [FieldKey] = []
+        controller.content.onCopy = { _, field in copies.append(field) }
+
+        editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+        XCTAssertEqual(controller.content.selection, 1)
+        editor.doCommand(by: #selector(NSResponder.moveUp(_:)))
+        XCTAssertEqual(controller.content.selection, 0)
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        XCTAssertEqual(copies, [.password])
+        // The field keeps the keyboard.
+        XCTAssertTrue(panel.firstResponder === editor)
+
+        // → at the end of the (empty) text moves to the detail, ← comes back.
+        editor.doCommand(by: #selector(NSResponder.moveRight(_:)))
+        XCTAssertEqual(controller.content.focus, .detail)
+        editor.doCommand(by: #selector(NSResponder.moveLeft(_:)))
+        XCTAssertEqual(controller.content.focus, .list)
+    }
+
+    @MainActor
+    func testCommandShortcutReachesModel() throws {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        defer { controller.hide() }
+        var copies: [FieldKey] = []
+        controller.content.onCopy = { _, field in copies.append(field) }
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0,
+            windowNumber: controller.panel.windowNumber, context: nil,
+            characters: "C", charactersIgnoringModifiers: "C", isARepeat: false, keyCode: 8))
+        XCTAssertTrue(controller.panel.performKeyEquivalent(with: event))
+        XCTAssertEqual(copies, [.username])
+    }
+
+    @MainActor
+    func testHideClearsRevealedValues() {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        controller.content.revealed[.password] = "test-value"
+        controller.hide()
+        XCTAssertTrue(controller.content.revealed.isEmpty)
     }
 
     @MainActor

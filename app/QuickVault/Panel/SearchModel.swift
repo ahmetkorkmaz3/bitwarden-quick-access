@@ -1,0 +1,393 @@
+import AppKit
+import Combine
+import QuickVaultCore
+
+/// What the panel shows.
+enum PanelState: Equatable {
+    /// No account is added: the panel shows an "Add an account" row.
+    case noAccounts
+    /// Every account is locked: the panel shows an unlock row per account.
+    case allLocked([AccountView])
+    /// At least one account is open: the panel shows the search results.
+    case ready
+}
+
+/// Which side of the panel the arrow keys move in. The search field keeps the keyboard in
+/// both cases.
+enum PanelFocus: Equatable {
+    case list
+    case detail
+}
+
+/// The ⌘ shortcuts of the panel (`SearchPanel.performKeyEquivalent`).
+enum PanelShortcut: Equatable {
+    /// ⌘C: the password or the main secret field.
+    case copyPrimary
+    /// ⇧⌘C
+    case copyUsername
+    /// ⌥⌘C
+    case copyTOTP
+    /// ⌘L
+    case largeType
+    /// ⌘O
+    case openURL
+    /// ⌘R: shows or hides the selected field.
+    case toggleReveal
+
+    /// The shortcut of a key press, or `nil`. `characters` is the event's
+    /// `charactersIgnoringModifiers` (it follows the keyboard layout).
+    init?(characters: String, modifiers: NSEvent.ModifierFlags) {
+        let flags = modifiers.intersection([.command, .shift, .option, .control])
+        switch (characters.lowercased(), flags) {
+        case ("c", [.command]): self = .copyPrimary
+        case ("c", [.command, .shift]): self = .copyUsername
+        case ("c", [.command, .option]): self = .copyTOTP
+        case ("l", [.command]): self = .largeType
+        case ("o", [.command]): self = .openURL
+        case ("r", [.command]): self = .toggleReveal
+        default: return nil
+        }
+    }
+}
+
+/// One hint of the footer: the keys and what they do.
+struct FooterHint: Equatable, Identifiable {
+    let keys: String
+    let title: String
+    var id: String { keys }
+}
+
+/// The state of the search panel: the query, the result rows, the selection and the detail
+/// of the selected item.
+///
+/// - The search runs synchronously on each change of `query` (limit 50, no debounce). The
+///   core answers in a few milliseconds. The empty query gives the core's order (frequent
+///   and recent items).
+/// - The model calls only `vault.search` and `vault.item`. The account list comes from
+///   `AppState.accounts`, which the app refreshes.
+/// - The item actions (copy, reveal, TOTP, large type, URL) are hooks: the `on...`
+///   closures. Task 8 sets them. Until then they do nothing.
+/// - `revealed` holds the values shown in clear text (Task 8 fills it). A change of the
+///   selection and the hide of the panel empty it.
+/// - Nothing of an item is logged.
+@MainActor
+final class SearchModel: ObservableObject {
+    /// The mask of a hidden value.
+    static let mask = "••••••••"
+    static let searchLimit: UInt32 = 50
+
+    @Published var query = "" {
+        didSet { if query != oldValue { runSearch() } }
+    }
+    @Published private(set) var rows: [ItemRow] = []
+    /// The selected result row (`ready`) or unlock row (`allLocked`).
+    @Published private(set) var selection = 0
+    @Published private(set) var detail: ItemDetail?
+    /// The values shown in clear text, by field. Task 8 fills it.
+    @Published var revealed: [FieldKey: String] = [:]
+    @Published private(set) var state: PanelState = .noAccounts
+    /// The locked accounts while at least one account is open (the "N locked accounts"
+    /// hint).
+    @Published private(set) var lockedAccounts: [AccountView] = []
+    /// True when more than one account is added: the rows show their account.
+    @Published private(set) var showsAccountLabel = false
+    @Published private(set) var focus: PanelFocus = .list
+    /// The selected field of the detail (`detail.fields` index). The arrow keys move it while
+    /// `focus == .detail`.
+    @Published private(set) var selectedField = 0
+
+    /// The AppKit field of `SearchField`. `PanelController.show()` makes it the first
+    /// responder.
+    weak var searchField: NSTextField?
+
+    // MARK: Hooks
+
+    /// "Add an account" was chosen. The default opens the login window (`AppState`).
+    var onAddAccountRequested: () -> Void
+    /// An unlock row (or the locked hint) was chosen. The default opens the unlock window
+    /// (`AppState`).
+    var onUnlockRequested: (AccountView) -> Void
+    /// Task 8: copies a field of an item. No-op until then.
+    var onCopy: (ItemRef, FieldKey) -> Void = { _, _ in }
+    /// Task 8: copies the TOTP code. No-op until then.
+    var onCopyTOTP: (ItemRef) -> Void = { _ in }
+    /// Task 8: shows a field in large type. No-op until then.
+    var onLargeType: (ItemRef, FieldKey) -> Void = { _, _ in }
+    /// Task 8: opens a URL of an item (`UriView.index`). No-op until then.
+    var onOpenURL: (ItemRef, UInt32) -> Void = { _, _ in }
+    /// Task 8: shows or hides a field (fills or empties `revealed`). No-op until then.
+    var onToggleReveal: (ItemRef, FieldKey) -> Void = { _, _ in }
+
+    private let appState: AppState
+    private var accountsSubscription: AnyCancellable?
+
+    init(appState: AppState) {
+        self.appState = appState
+        onAddAccountRequested = { [weak appState] in appState?.onAddAccount() }
+        onUnlockRequested = { [weak appState] in appState?.onUnlockRequested($0) }
+        apply(accounts: appState.accounts)
+        // `@Published` sends the new value before it is stored: use the value.
+        accountsSubscription = appState.$accounts
+            .dropFirst()
+            .sink { [weak self] accounts in
+                MainActor.assumeIsolated { self?.apply(accounts: accounts) }
+            }
+    }
+
+    // MARK: State
+
+    /// Reads the state again and repeats the search (the panel shows).
+    func refresh() {
+        apply(accounts: appState.accounts)
+    }
+
+    /// The panel hid: forget the shown values and go back to the list.
+    func panelDidHide() {
+        revealed = [:]
+        focus = .list
+    }
+
+    private func apply(accounts: [AccountView]) {
+        showsAccountLabel = accounts.count > 1
+        let open = accounts.filter(\.unlocked)
+        if accounts.isEmpty {
+            state = .noAccounts
+            lockedAccounts = []
+        } else if open.isEmpty {
+            state = .allLocked(accounts)
+            lockedAccounts = accounts
+        } else {
+            state = .ready
+            lockedAccounts = accounts.filter { !$0.unlocked }
+        }
+        runSearch()
+    }
+
+    private func runSearch() {
+        focus = .list
+        if state == .ready {
+            rows = appState.vault.search(query: query, limit: Self.searchLimit)
+        } else if !rows.isEmpty {
+            rows = []
+        }
+        select(0)
+    }
+
+    // MARK: Selection
+
+    var selectedRow: ItemRow? {
+        guard state == .ready, rows.indices.contains(selection) else { return nil }
+        return rows[selection]
+    }
+
+    /// The number of rows the arrow keys move over.
+    private var rowCount: Int {
+        switch state {
+        case .noAccounts: 1
+        case .allLocked(let accounts): accounts.count
+        case .ready: rows.count
+        }
+    }
+
+    func select(_ index: Int) {
+        selection = max(0, min(index, rowCount - 1))
+        revealed = [:]
+        selectedField = 0
+        if let row = selectedRow {
+            detail = try? appState.vault.item(row.item)
+        } else {
+            detail = nil
+        }
+    }
+
+    func moveUp() {
+        if focus == .detail {
+            selectedField = max(selectedField - 1, 0)
+        } else if selection > 0 {
+            select(selection - 1)
+        }
+    }
+
+    func moveDown() {
+        if focus == .detail {
+            selectedField = min(selectedField + 1, max((detail?.fields.count ?? 0) - 1, 0))
+        } else if selection < rowCount - 1 {
+            select(selection + 1)
+        }
+    }
+
+    /// `→`: the arrow keys move in the detail.
+    func focusDetail() {
+        guard detail?.fields.isEmpty == false else { return }
+        focus = .detail
+    }
+
+    /// `←`: back to the list.
+    func focusList() {
+        focus = .list
+    }
+
+    func selectField(_ index: Int) {
+        guard let detail, detail.fields.indices.contains(index) else { return }
+        selectedField = index
+        focus = .detail
+    }
+
+    // MARK: Actions
+
+    /// Enter. No account: add one. All locked: unlock the selected account. A login copies
+    /// its password, a card its number, other items move to the detail.
+    func performDefaultAction() {
+        switch state {
+        case .noAccounts:
+            onAddAccountRequested()
+        case .allLocked(let accounts):
+            if accounts.indices.contains(selection) { onUnlockRequested(accounts[selection]) }
+        case .ready:
+            guard let row = selectedRow else { return }
+            if focus == .detail, let field = currentField {
+                copy(field, of: row)
+                return
+            }
+            let key: FieldKey? = switch row.kind {
+            case .login: .password
+            case .card: .cardNumber
+            default: nil
+            }
+            if let key, let field = detail?.fields.first(where: { $0.field == key }) {
+                copy(field, of: row)
+            } else {
+                focusDetail()
+            }
+        }
+    }
+
+    /// The "N locked accounts" hint: unlocks the first locked account.
+    func unlockLockedAccounts() {
+        if let account = lockedAccounts.first { onUnlockRequested(account) }
+    }
+
+    /// A ⌘ shortcut. True when the panel used it (an item is selected).
+    @discardableResult
+    func handle(_ shortcut: PanelShortcut) -> Bool {
+        guard let row = selectedRow else { return false }
+        switch shortcut {
+        case .copyPrimary:
+            if let field = primaryField { copy(field, of: row) }
+        case .copyUsername:
+            if let field = detail?.fields.first(where: { $0.field == .username }) {
+                copy(field, of: row)
+            }
+        case .copyTOTP:
+            if row.hasTotp { onCopyTOTP(row.item) }
+        case .largeType:
+            if let field = targetField, !isHiddenByOrganization(field) {
+                onLargeType(row.item, field.field)
+            }
+        case .openURL:
+            if let index = urlIndex { onOpenURL(row.item, index) }
+        case .toggleReveal:
+            if let field = targetField, !isHiddenByOrganization(field) {
+                onToggleReveal(row.item, field.field)
+            }
+        }
+        return true
+    }
+
+    private func copy(_ field: FieldView, of row: ItemRow) {
+        guard isCopyable(field) else { return }
+        onCopy(row.item, field.field)
+    }
+
+    /// The field the arrow keys selected in the detail, while the detail has the focus.
+    private var currentField: FieldView? {
+        guard focus == .detail, let fields = detail?.fields, fields.indices.contains(selectedField)
+        else { return nil }
+        return fields[selectedField]
+    }
+
+    /// The field of ⌘L and ⌘R: the selected field in the detail, else the main secret.
+    private var targetField: FieldView? { currentField ?? primaryField }
+
+    /// The password, or the main secret field of the item's type.
+    private var primaryField: FieldView? {
+        guard let detail else { return nil }
+        let preferred: FieldKey? = switch detail.row.kind {
+        case .login: .password
+        case .card: .cardNumber
+        case .sshKey: .sshPrivateKey
+        case .secureNote: .notes
+        default: nil
+        }
+        if let preferred, let field = detail.fields.first(where: { $0.field == preferred }) {
+            return field
+        }
+        return detail.fields.first { $0.sensitivity != .plain }
+    }
+
+    /// The URL of ⌘O: the selected URL field, else the first URL.
+    private var urlIndex: UInt32? {
+        if case .uri(let index) = currentField?.field { return index }
+        return detail?.uris.first?.index
+    }
+
+    // MARK: Field display
+
+    /// True for a password-like field that the organization does not let the user see.
+    func isHiddenByOrganization(_ field: FieldView) -> Bool {
+        field.sensitivity == .password && detail?.viewPassword == false
+    }
+
+    func isCopyable(_ field: FieldView) -> Bool {
+        field.copyable && !isHiddenByOrganization(field)
+    }
+
+    /// The text of a field: "Hidden by your organization", the revealed value, or the mask.
+    func displayValue(for field: FieldView) -> String {
+        if isHiddenByOrganization(field) { return String(localized: "Hidden by your organization") }
+        return revealed[field.field] ?? Self.mask
+    }
+
+    // MARK: Footer
+
+    var footerHints: [FooterHint] {
+        let close = FooterHint(keys: "esc", title: String(localized: "Close"))
+        switch state {
+        case .noAccounts:
+            return [FooterHint(keys: "↩", title: String(localized: "Add account")), close]
+        case .allLocked:
+            return [
+                FooterHint(keys: "↑↓", title: String(localized: "Select")),
+                FooterHint(keys: "↩", title: String(localized: "Unlock")), close,
+            ]
+        case .ready:
+            guard let row = selectedRow else { return [close] }
+            let enter: String = switch (focus, row.kind) {
+            case (.detail, _): String(localized: "Copy")
+            case (_, .login): String(localized: "Copy password")
+            case (_, .card): String(localized: "Copy number")
+            default: String(localized: "Show details")
+            }
+            var hints = [
+                FooterHint(keys: "↩", title: enter),
+                FooterHint(keys: "⌘C", title: String(localized: "Copy")),
+            ]
+            if detail?.fields.contains(where: { $0.field == .username }) == true {
+                hints.append(FooterHint(keys: "⇧⌘C", title: String(localized: "Copy username")))
+            }
+            if row.hasTotp {
+                hints.append(FooterHint(keys: "⌥⌘C", title: String(localized: "Copy code")))
+            }
+            hints.append(FooterHint(keys: "⌘L", title: String(localized: "Large type")))
+            if detail?.uris.isEmpty == false {
+                hints.append(FooterHint(keys: "⌘O", title: String(localized: "Open URL")))
+            }
+            hints.append(FooterHint(keys: "⌘R", title: String(localized: "Show/Hide")))
+            hints.append(focus == .list
+                ? FooterHint(keys: "→", title: String(localized: "Details"))
+                : FooterHint(keys: "←", title: String(localized: "List")))
+            hints.append(close)
+            return hints
+        }
+    }
+}
