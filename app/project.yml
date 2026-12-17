@@ -99,9 +99,9 @@ targets:
     settings:
       base:
         PRODUCT_NAME: QuickVault
-        # Sparkle. An empty key switches the updater off (Task 7 sets the real key).
+        # Sparkle. The public EdDSA key of the release key. An empty key switches the updater off.
         QV_FEED_URL: "https://github.com/ahmetkorkmaz3/bitwarden-quick-access/releases/latest/download/appcast.xml"
-        QV_SPARKLE_PUBLIC_KEY: ""
+        QV_SPARKLE_PUBLIC_KEY: "qtJltMgD/t31fQNm1/tzfNAucPsN/f1E+YuK8h0UjkU="
         PRODUCT_BUNDLE_IDENTIFIER: org.quickvault.QuickVault
         INFOPLIST_FILE: QuickVault/Info.plist
         GENERATE_INFOPLIST_FILE: NO
