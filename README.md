@@ -6,6 +6,10 @@
 
 Press ⇧⌘Space, find an item, then fill it into the front app or copy it.
 
+![QuickVault demo](docs/media/quickvault-demo.gif)
+
+[Watch the video (MP4)](docs/media/quickvault-demo.mp4). The demo uses fake data.
+
 QuickVault is not affiliated with or endorsed by Bitwarden, Inc.
 
 ## Features
