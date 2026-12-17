@@ -65,6 +65,8 @@ jobs:
           fi
           sudo xcode-select -s "$xcode"
           xcodebuild -version
+      - name: Check the Homebrew cask style
+        run: brew style Casks/quickvault.rb
       - name: Install the Rust toolchain and the Apple targets
         run: rustup show
       - name: Install XcodeGen

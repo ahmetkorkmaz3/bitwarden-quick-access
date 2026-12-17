@@ -1,0 +1,200 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      SPARKLE_VERSION: "2.11.0"
+      # SHA-256 of Sparkle-2.11.0.tar.xz from the official Sparkle release.
+      SPARKLE_SHA256: 34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e
+      CERT_NAME: QuickVault Self-Signed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check the release secrets
+        # First step after the checkout. A fork or an unconfigured repository stops here.
+        env:
+          QV_SIGNING_P12_BASE64: ${{ secrets.QV_SIGNING_P12_BASE64 }}
+          QV_SIGNING_P12_PASSWORD: ${{ secrets.QV_SIGNING_P12_PASSWORD }}
+          QV_SPARKLE_ED_PRIVATE_KEY: ${{ secrets.QV_SPARKLE_ED_PRIVATE_KEY }}
+        run: scripts/check-release-env.sh
+
+      - name: Compute the version
+        id: version
+        run: |
+          scripts/version.sh "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Create the temporary keychain and import the certificate
+        env:
+          QV_SIGNING_P12_BASE64: ${{ secrets.QV_SIGNING_P12_BASE64 }}
+          QV_SIGNING_P12_PASSWORD: ${{ secrets.QV_SIGNING_P12_PASSWORD }}
+        run: |
+          set +x
+          umask 077
+          keychain="$RUNNER_TEMP/qv-release.keychain-db"
+          kcpass="$(openssl rand -base64 24)"
+          echo "::add-mask::$kcpass"
+          # Save the old search list. The cleanup step restores it.
+          security list-keychains -d user | tr -d '"' | sed 's/^ *//' > "$RUNNER_TEMP/keychains.orig"
+          echo "KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
+
+          security create-keychain -p "$kcpass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$kcpass" "$keychain"
+
+          p12="$RUNNER_TEMP/qv-signing.p12"
+          printf '%s' "$QV_SIGNING_P12_BASE64" | base64 --decode > "$p12"
+          security import "$p12" -k "$keychain" -P "$QV_SIGNING_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$p12"
+
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$keychain" >/dev/null
+          # make-dmg.sh signs without --keychain, so the keychain joins the search list.
+          old=()
+          while IFS= read -r line; do
+            [ -n "$line" ] && old+=("$line")
+          done < "$RUNNER_TEMP/keychains.orig"
+          security list-keychains -d user -s "$keychain" "${old[@]}"
+
+      - name: Select Xcode 27
+        run: |
+          xcode=""
+          for candidate in /Applications/Xcode_27*.app; do
+            [ -d "$candidate" ] && xcode="$candidate"
+          done
+          if [ -z "$xcode" ]; then
+            echo "Xcode 27 not found on the runner" >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - name: Install the Rust toolchain and the Apple targets
+        run: rustup show
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build the Rust core
+        run: scripts/build-core.sh release
+
+      - name: Build the app
+        env:
+          MARKETING: ${{ steps.version.outputs.MARKETING }}
+          BUILD: ${{ steps.version.outputs.BUILD }}
+        working-directory: app
+        run: |
+          xcodegen generate
+          xcodebuild -project QuickVault.xcodeproj -scheme QuickVault -configuration Release \
+            -destination 'generic/platform=macOS' -derivedDataPath ../build/dd build \
+            MARKETING_VERSION="$MARKETING" CURRENT_PROJECT_VERSION="$BUILD"
+
+      - name: Sign the app
+        run: |
+          app="build/dd/Build/Products/Release/QuickVault.app"
+          scripts/sign-app.sh "$CERT_NAME" "$app" "$KEYCHAIN_PATH"
+          requirement="$(codesign -d -r- "$app" 2>&1)"
+          case "$requirement" in
+            *'certificate leaf = H"'*) echo "Designated requirement pins the certificate." ;;
+            *) echo "Designated requirement does not pin the certificate leaf." >&2; exit 1 ;;
+          esac
+
+      - name: Build the DMG
+        env:
+          MARKETING: ${{ steps.version.outputs.MARKETING }}
+        run: |
+          mkdir -p build/release
+          scripts/make-dmg.sh build/dd/Build/Products/Release/QuickVault.app "$MARKETING" build/release "$CERT_NAME"
+          ls -l build/release
+
+      - name: Download the Sparkle tools
+        run: |
+          dir="$RUNNER_TEMP/sparkle"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/sparkle.tar.xz" \
+            "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
+          echo "$SPARKLE_SHA256  $dir/sparkle.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$dir/sparkle.tar.xz" -C "$dir" ./bin/sign_update
+          test -x "$dir/bin/sign_update"
+
+      - name: Sign the DMG for Sparkle and write the appcast
+        env:
+          QV_SPARKLE_ED_PRIVATE_KEY: ${{ secrets.QV_SPARKLE_ED_PRIVATE_KEY }}
+          MARKETING: ${{ steps.version.outputs.MARKETING }}
+          BUILD: ${{ steps.version.outputs.BUILD }}
+        run: |
+          set +x
+          dmg="build/release/QuickVault-${MARKETING}.dmg"
+          # The key goes to sign_update on stdin. printf is a shell builtin, so the key is not in any argument list.
+          out="$(printf '%s' "$QV_SPARKLE_ED_PRIVATE_KEY" | "$RUNNER_TEMP/sparkle/bin/sign_update" --ed-key-file - "$dmg")"
+          sig="$(printf '%s' "$out" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')"
+          length="$(printf '%s' "$out" | sed -n 's/.*length="\([0-9]*\)".*/\1/p')"
+          if [ -z "$sig" ] || [ -z "$length" ]; then
+            echo "Could not read the signature and the length from sign_update." >&2
+            exit 1
+          fi
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/QuickVault-${MARKETING}.dmg"
+          scripts/make-appcast.sh "$MARKETING" "$BUILD" "$url" "$length" "$sig" > build/release/appcast.xml
+          sha="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
+          echo "DMG_SHA256=$sha" >> "$GITHUB_ENV"
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARKETING: ${{ steps.version.outputs.MARKETING }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "build/release/QuickVault-${MARKETING}.dmg" build/release/appcast.xml \
+            --title "QuickVault $MARKETING" --generate-notes
+
+      - name: Update the Homebrew cask on main
+        env:
+          MARKETING: ${{ steps.version.outputs.MARKETING }}
+        run: |
+          # Keep the script from the tag. main can be older than the tag.
+          cp scripts/update-cask.sh "$RUNNER_TEMP/update-cask.sh"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          update_and_push() {
+            git fetch origin main
+            git checkout -B main origin/main
+            bash "$RUNNER_TEMP/update-cask.sh" "$MARKETING" "$DMG_SHA256" Casks/quickvault.rb
+            git add Casks/quickvault.rb
+            if git diff --cached --quiet; then
+              echo "Cask already up to date."
+              return 0
+            fi
+            git commit -m "cask: quickvault $MARKETING"
+            git push origin main
+          }
+          if ! update_and_push; then
+            echo "Push failed. Retrying once after a rebase."
+            git pull --rebase origin main
+            update_and_push
+          fi
+
+      - name: Remove the temporary keychain
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/keychains.orig" ]; then
+            keychains=()
+            while IFS= read -r line; do
+              [ -n "$line" ] && keychains+=("$line")
+            done < "$RUNNER_TEMP/keychains.orig"
+            security list-keychains -d user -s "${keychains[@]}" || true
+          fi
+          if [ -n "${KEYCHAIN_PATH:-}" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -f "$RUNNER_TEMP/qv-signing.p12"
