@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use quickvault_core::account::{Account, AccountManager, SystemClock, TimeoutAction};
@@ -22,6 +23,10 @@ use crate::types::{
 
 type SyncResult = Result<SyncReport, VaultError>;
 
+/// Tests: work that runs at a race point (see `Vault::race_point`).
+#[cfg(test)]
+pub(crate) type RaceHook = Box<dyn FnOnce(&Vault) + Send>;
+
 /// All accounts of the user: unlock, search, reveal, sync, the idle lock.
 ///
 /// Locking: the `AccountManager` sits behind a `std::sync::Mutex` that is never held
@@ -32,6 +37,12 @@ type SyncResult = Result<SyncReport, VaultError>;
 /// sync runs as its own task, so a cancelled caller does not stop it half-way (a rotated
 /// refresh token is always applied). `resume_session` for an account waits until no sync
 /// of that account is running, and no sync of it starts while it runs.
+///
+/// Lock races (ruling R19): `lock`, `lock_all` and each lock of `tick` bump a lock
+/// generation under the manager's lock. `unlock_password`, `resume_session` and
+/// `Login::finish` read it before their first await and check it again under the
+/// manager's lock before they open anything. A lock event in between wins: the unlock and
+/// the resume are `Locked`, and a finished login adds its account locked.
 #[derive(uniffi::Object)]
 pub struct Vault {
     manager: Mutex<AccountManager>,
@@ -44,6 +55,12 @@ pub struct Vault {
     syncs: Mutex<HashMap<Uuid, watch::Receiver<Option<SyncResult>>>>,
     /// Per account: held by a running sync and by `resume_session`.
     gates: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    /// Bumped by every lock, under the manager's lock (see the type's documentation).
+    lock_generation: AtomicU64,
+    /// Tests: runs once at the next race point (after the await, before the manager's
+    /// lock is taken again), for example a `lock_all`.
+    #[cfg(test)]
+    pub(crate) race_hook: Mutex<Option<RaceHook>>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -80,9 +97,42 @@ impl Vault {
         m.accounts().into_iter().map(|a| (a.id, a.email)).collect()
     }
 
-    /// Adds a new account (a finished login) to the manager.
-    pub(crate) fn manager_add(&self, account: Account) -> Result<Uuid, VaultError> {
-        Ok(self.manager().add(account)?)
+    /// The lock generation now. Read it before the first await of an unlock.
+    pub(crate) fn lock_generation(&self) -> u64 {
+        self.lock_generation.load(Ordering::SeqCst)
+    }
+
+    /// Bumps the lock generation. Call it with the manager's lock held.
+    fn bump_lock_generation(&self, _held: &MutexGuard<'_, AccountManager>) {
+        self.lock_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// True when no lock happened since `since`. Call it with the manager's lock held.
+    fn unchanged_since(&self, since: u64, _held: &MutexGuard<'_, AccountManager>) -> bool {
+        self.lock_generation.load(Ordering::SeqCst) == since
+    }
+
+    /// The point between an await and the manager's lock, where a lock event can race.
+    #[cfg(test)]
+    pub(crate) fn race_point(&self) {
+        let hook = lock(&self.race_hook).take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn race_point(&self) {}
+
+    /// Adds a new account (a finished login) to the manager. A lock since `since` (the
+    /// login's start) leaves it locked: it is listed, and the user unlocks it again.
+    pub(crate) fn manager_add(&self, account: Account, since: u64) -> Result<Uuid, VaultError> {
+        let mut m = self.manager();
+        let id = m.add(account)?;
+        if !self.unchanged_since(since, &m) {
+            m.lock(id);
+        }
+        Ok(id)
     }
 
     /// The server and device a resume login of the account must use (its header).
@@ -173,6 +223,9 @@ impl Vault {
             device,
             syncs: Mutex::new(HashMap::new()),
             gates: Mutex::new(HashMap::new()),
+            lock_generation: AtomicU64::new(0),
+            #[cfg(test)]
+            race_hook: Mutex::new(None),
         }))
     }
 
@@ -185,7 +238,8 @@ impl Vault {
     }
 
     /// Unlocks with the master password: the KDF input under the lock, the KDF without
-    /// it, the unlock under it again. A wrong password is `InvalidCredentials`.
+    /// it, the unlock under it again. A wrong password is `InvalidCredentials`. A lock
+    /// event during the KDF wins: the account stays locked and the result is `Locked`.
     pub async fn unlock_password(
         &self,
         account_id: String,
@@ -193,8 +247,14 @@ impl Vault {
     ) -> Result<(), VaultError> {
         let password = Zeroizing::new(password);
         let id = account_uuid(&account_id)?;
+        let since = self.lock_generation();
         let key = self.master_key(id, password).await?;
-        self.manager().unlock_with_master_key(id, &key)?;
+        self.race_point();
+        let mut m = self.manager();
+        if !self.unchanged_since(since, &m) {
+            return Err(VaultError::Locked);
+        }
+        m.unlock_with_master_key(id, &key)?;
         Ok(())
     }
 
@@ -216,13 +276,17 @@ impl Vault {
 
     pub fn lock(&self, account_id: String) -> Result<(), VaultError> {
         let id = account_uuid(&account_id)?;
-        self.manager().lock(id);
+        let mut m = self.manager();
+        self.bump_lock_generation(&m);
+        m.lock(id);
         Ok(())
     }
 
     /// Locks every account (sleep, screen lock, user switch).
     pub fn lock_all(&self) {
-        self.manager().lock_all();
+        let mut m = self.manager();
+        self.bump_lock_generation(&m);
+        m.lock_all();
     }
 
     /// Locks the account and deletes its files.
@@ -328,8 +392,13 @@ impl Vault {
     /// Locks (or logs out) the accounts that were idle too long. Call it about once a
     /// minute.
     pub fn tick(&self) -> Vec<TimedOut> {
-        self.manager()
-            .tick()
+        let mut m = self.manager();
+        let timed_out = m.tick();
+        if !timed_out.is_empty() {
+            self.bump_lock_generation(&m);
+        }
+        drop(m);
+        timed_out
             .into_iter()
             .map(|(id, action)| TimedOut {
                 account_id: id.to_string(),
@@ -352,13 +421,15 @@ impl Vault {
     /// account (`Other`: "protocol error: login does not match the account"), and the login
     /// is at `LoginStep::Done` (`Other`). After them the login is used up, also when the
     /// resume itself fails (`InvalidCredentials`, `KeyRotated`, ...). The resume waits
-    /// for a running sync of the account, and no sync of it starts meanwhile.
+    /// for a running sync of the account, and no sync of it starts meanwhile. A lock
+    /// event during the resume wins: it is `Locked` (the login is used up).
     pub async fn resume_session(
         &self,
         account_id: String,
         login: Arc<Login>,
     ) -> Result<(), VaultError> {
         let id = account_uuid(&account_id)?;
+        let since = self.lock_generation();
         let (region, device) = {
             let m = self.manager();
             let info = m
@@ -374,7 +445,12 @@ impl Vault {
         let done = login.take_done_for(id, &region, &device).await?;
         let gate = self.gate(id)?;
         let _gate = gate.lock().await;
-        self.manager().resume_session_with(id, done)?;
+        self.race_point();
+        let mut m = self.manager();
+        if !self.unchanged_since(since, &m) {
+            return Err(VaultError::Locked);
+        }
+        m.resume_session_with(id, done)?;
         Ok(())
     }
 }
@@ -829,6 +905,7 @@ mod resume_tests {
     use super::tests::*;
     use super::*;
     use crate::types::{LoginStep, ServerChoice};
+    use quickvault_core::crypto::{derive_master_key, Kdf};
     use std::time::{Duration, Instant};
 
     #[tokio::test(flavor = "multi_thread")]
@@ -932,6 +1009,119 @@ mod resume_tests {
             sync.await.unwrap(),
             Err(VaultError::Server { status: 500, .. })
         ));
+    }
+
+    fn is_unlocked(v: &Vault, id: &str) -> bool {
+        v.accounts().iter().any(|a| a.id == id && a.unlocked)
+    }
+
+    /// Sets a hook that runs `lock_all` at the next race point.
+    fn lock_all_at_race_point(v: &Vault) {
+        *lock(&v.race_hook) = Some(Box::new(|v: &Vault| v.lock_all()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lock_all_during_unlock_password_keeps_account_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = seed(dir.path(), Region::Us).to_string();
+        let v = Vault::new(dir.path().to_string_lossy().into_owned()).unwrap();
+
+        // The lock comes after the KDF and before the unlock takes the manager's lock.
+        lock_all_at_race_point(&v);
+        assert_eq!(
+            v.unlock_password(id.clone(), PASSWORD.into()).await,
+            Err(VaultError::Locked)
+        );
+        assert!(!is_unlocked(&v, &id));
+        assert!(v.search(String::new(), 10).is_empty());
+
+        // No lock in between: the next unlock works.
+        v.unlock_password(id.clone(), PASSWORD.into())
+            .await
+            .unwrap();
+        assert!(is_unlocked(&v, &id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lock_all_during_login_finish_adds_locked_account() {
+        // The account a finished login gives: unlocked, from a store of its own.
+        let source = tempfile::tempdir().unwrap();
+        let h = seed_header(source.path(), Region::Us);
+        let mk = derive_master_key(PASSWORD, "alice@example.test", &h.kdf).unwrap();
+        let user_key = mk.decrypt_user_key(&h.protected_user_key).unwrap();
+        let mut account = Account::locked(h.clone());
+        account
+            .unlock_with_user_key(
+                &AccountStore::open(source.path().to_path_buf()).unwrap(),
+                user_key,
+            )
+            .unwrap();
+        assert!(account.is_unlocked());
+
+        let dir = tempfile::tempdir().unwrap();
+        let v = Vault::new(dir.path().to_string_lossy().into_owned()).unwrap();
+        // The login starts (its generation), then a lock event comes before `finish` adds.
+        let login = Login::new(v.clone(), ServerChoice::Us).unwrap();
+        let since = login.lock_generation_for_tests();
+        v.lock_all();
+        let id = v.manager_add(account, since).unwrap().to_string();
+
+        assert_eq!(id, h.account_id.to_string());
+        assert!(
+            v.accounts().iter().any(|a| a.id == id),
+            "The account is listed"
+        );
+        assert!(!is_unlocked(&v, &id), "but locked");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lock_all_during_resume_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listener, base) = bind().await;
+        let h = seed_header(dir.path(), Region::SelfHosted(base));
+        let id = h.account_id.to_string();
+        let v = Vault::new(dir.path().to_string_lossy().into_owned()).unwrap();
+        let _server = login_server(listener, &h, Duration::from_millis(10));
+        v.unlock_password(id.clone(), PASSWORD.into())
+            .await
+            .unwrap();
+        let login = Login::for_account(v.clone(), id.clone()).unwrap();
+        login
+            .start_password("alice@example.test".into(), PASSWORD.into())
+            .await
+            .unwrap();
+
+        // A lock event and a new unlock while the resume waits: the resume still refuses.
+        *lock(&v.race_hook) = Some(Box::new(|v: &Vault| {
+            v.lock_all();
+            let id = v.accounts()[0].id.clone();
+            let mut m = v.manager();
+            let key = derive_master_key(
+                PASSWORD,
+                "alice@example.test",
+                &Kdf::Pbkdf2 { iterations: 5000 },
+            )
+            .unwrap();
+            m.unlock_with_master_key(account_uuid(&id).unwrap(), &key)
+                .unwrap();
+        }));
+        assert_eq!(
+            v.resume_session(id.clone(), login).await,
+            Err(VaultError::Locked)
+        );
+
+        // Without the unlock in the hook: the account stays locked.
+        let login = Login::for_account(v.clone(), id.clone()).unwrap();
+        login
+            .start_password("alice@example.test".into(), PASSWORD.into())
+            .await
+            .unwrap();
+        lock_all_at_race_point(&v);
+        assert_eq!(
+            v.resume_session(id.clone(), login).await,
+            Err(VaultError::Locked)
+        );
+        assert!(!is_unlocked(&v, &id));
     }
 
     #[test]

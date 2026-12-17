@@ -51,6 +51,9 @@ pub struct Login {
     cancel: watch::Sender<u64>,
     /// The account of a `for_account` login.
     account: Option<Uuid>,
+    /// The vault's lock generation when the login was made: a lock after it makes
+    /// `finish` add the account locked (ruling R19).
+    lock_generation: u64,
 }
 
 impl std::fmt::Debug for Login {
@@ -65,6 +68,11 @@ fn finished() -> VaultError {
 
 impl Login {
     #[cfg(test)]
+    pub(crate) fn lock_generation_for_tests(&self) -> u64 {
+        self.lock_generation
+    }
+
+    #[cfg(test)]
     pub(crate) async fn state_has_flow(&self) -> bool {
         self.state.lock().await.flow.is_some()
     }
@@ -76,6 +84,7 @@ impl Login {
         account: Option<Uuid>,
     ) -> Result<Arc<Login>, VaultError> {
         let flow = LoginFlow::new(region, device)?;
+        let lock_generation = vault.lock_generation();
         Ok(Arc::new(Login {
             vault,
             state: tokio::sync::Mutex::new(State {
@@ -85,6 +94,7 @@ impl Login {
             }),
             cancel: watch::Sender::new(0),
             account,
+            lock_generation,
         }))
     }
 
@@ -295,7 +305,9 @@ impl Login {
 
     /// Creates the account (a first sync, then the encrypted files), adds it to the
     /// vault unlocked, and returns its id. Only after `LoginStep::Done`. The login is used
-    /// up, also on error. The same user on the same server again is `AccountExists`.
+    /// up, also on error. The same user on the same server again is `AccountExists`. A
+    /// lock event after the login was made adds the account locked (it is listed and
+    /// unlocks with the master password).
     pub async fn finish(&self) -> Result<String, VaultError> {
         let mut st = self.state.lock().await;
         if !matches!(
@@ -310,7 +322,8 @@ impl Login {
         let flow = st.flow.take().ok_or_else(finished)?;
         drop(st);
         let account = flow.finish(&self.vault.login_store).await?;
-        let id = self.vault.manager_add(account)?;
+        self.vault.race_point();
+        let id = self.vault.manager_add(account, self.lock_generation)?;
         Ok(id.to_string())
     }
 }
