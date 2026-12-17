@@ -391,4 +391,25 @@ final class UnlockModelTests: XCTestCase {
         XCTAssertTrue(unlocked.isEmpty)
         XCTAssertFalse(state.anyUnlocked)
     }
+
+    /// Plan 3 gap: only another account locked during the KDF and this account opened. The
+    /// lock does not affect it, so it stays open and the success path runs.
+    func testUnlockSucceedsWhenOnlyAnotherAccountLocked() async {
+        let model = makeModel(account: alice)
+        vault.holdUnlock = true
+        model.password = "test-password"
+
+        let task = Task { await model.unlock() }
+        let held = await waitFor { vault.isUnlockHeld }
+        XCTAssertTrue(held)
+        state.lock(accountId: "a2")
+        vault.releaseUnlock()
+        await task.value
+
+        XCTAssertEqual(unlocked, ["a1"])
+        XCTAssertEqual(touchID.enrolled, ["a1"])
+        XCTAssertNil(model.error)
+        XCTAssertEqual(vault.unlockPasswordCalls.count, 1, "No retry for a success")
+        XCTAssertTrue(state.accounts.first { $0.id == "a1" }!.unlocked, "The account stays open")
+    }
 }

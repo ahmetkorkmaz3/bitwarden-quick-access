@@ -15,8 +15,10 @@ import QuickVaultCore
 ///   came during the await, or the window closed, nothing follows: no Touch ID enrollment,
 ///   no `onUnlocked` (so the panel does not show), and an account that opened anyway is
 ///   locked again. The account list is always read again after the await, so the timers
-///   match the vault. When only another account locked (the generation is shared), the
-///   password unlock runs once more, then shows "The vault locked during unlock" (M-2).
+///   match the vault. When only another account locked (the generation is shared) and this
+///   account opened, it stays open and the unlock succeeds. When the core refused the
+///   unlock for that reason, the password unlock runs once more, then shows "The vault
+///   locked during unlock" (M-2).
 @MainActor
 final class UnlockModel: ObservableObject {
     /// How the window asks for the unlock.
@@ -136,7 +138,11 @@ final class UnlockModel: ObservableObject {
             } catch {
                 failure = error
             }
-            if isCurrent(generation) {
+            // A lock of another account does not undo this unlock: when the account opened and
+            // no lock affects it, the success path runs (Plan 3 gap).
+            let openedUnaffected = failure == nil && !closed
+                && !appState.lockAffects(account.id, since: generation)
+            if isCurrent(generation) || openedUnaffected {
                 if let failure {
                     appState.refreshAccounts()
                     handle(failure, account: account)
@@ -148,7 +154,7 @@ final class UnlockModel: ObservableObject {
                 }
                 return
             }
-            // A lock came during the KDF (R19): nothing opens.
+            // A lock that affects this account came during the KDF (R19): nothing opens.
             if failure == nil { relock(account) } else { appState.refreshAccounts() }
             // Only another account locked (the lock generation is shared), the window is open
             // and the user still unlocks this account: try once more, then say so (M-2). A lock

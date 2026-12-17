@@ -105,6 +105,7 @@ final class PanelController {
 
     func show() {
         let interval = Self.signposter.beginInterval("PanelShow")
+        let perf = Perf.begin("PanelShow")
         showCount &+= 1
         // An idle timeout that ended since the last 30 s tick locks now. `touch()` below would
         // restart it (M-1).
@@ -134,6 +135,7 @@ final class PanelController {
         }
         panel.displayIfNeeded()
         Self.signposter.endInterval("PanelShow", interval)
+        Perf.end(perf)
         appState.vault.touch()
     }
 

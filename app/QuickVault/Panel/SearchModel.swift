@@ -349,13 +349,16 @@ final class SearchModel: ObservableObject {
     /// after `busyRetryDelay` (or at `vaultDidChange()`). Typing never blocks on a sync.
     private func runSearch(reload: Bool = false, waits: Bool = true) {
         if state == .ready {
+            let perf = Perf.begin("SearchKeystroke")
             if waits {
                 rows = appState.vault.search(
                     query: query, context: searchContext, limit: Self.searchLimit)
+                Perf.end(perf)
             } else if let found = appState.vault.trySearch(
                 query: query, context: searchContext, limit: Self.searchLimit)
             {
                 rows = found
+                Perf.end(perf)
             } else {
                 markSearchPending()
                 return

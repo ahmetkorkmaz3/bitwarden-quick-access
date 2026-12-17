@@ -80,4 +80,33 @@ final class AccountWindowsTests: XCTestCase {
         XCTAssertTrue(windows.isUnlockOpen)
         XCTAssertEqual(activations, 1)
     }
+
+    /// Plan 3 gap: `afterUnlock` belongs to the account the window was opened for. The user
+    /// picks another account in the chooser and unlocks it: only the panel behavior runs.
+    func testAfterUnlockRunsOnlyForItsAccount() async throws {
+        vault.accountList.append(FakeVault.account("a3", email: "three@example.test", unlocked: false))
+        vault.unlockPasswords["a3"] = "other-password"
+        state.refreshAccounts()
+        var afterUnlockRuns = 0
+        var panelShows = 0
+        windows.isPanelVisible = { true }
+        windows.showPanel = { panelShows += 1 }
+
+        windows.showUnlock(account: state.accounts[0], afterUnlock: { afterUnlockRuns += 1 })
+        let unlock = try XCTUnwrap(windows.unlockModel)
+        unlock.selectedAccountId = "a3"
+        unlock.password = "other-password"
+        await unlock.unlock()
+
+        XCTAssertEqual(afterUnlockRuns, 0, "afterUnlock is for the account it was opened for")
+        XCTAssertEqual(panelShows, 1, "The panel behavior runs")
+
+        // The same account: afterUnlock runs and the panel does not show.
+        windows.showUnlock(account: state.accounts[0], afterUnlock: { afterUnlockRuns += 1 })
+        let again = try XCTUnwrap(windows.unlockModel)
+        again.password = "test-password"
+        await again.unlock()
+        XCTAssertEqual(afterUnlockRuns, 1)
+        XCTAssertEqual(panelShows, 1)
+    }
 }

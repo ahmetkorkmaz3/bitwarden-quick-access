@@ -103,7 +103,8 @@ final class AccountWindows {
     // MARK: Unlock
 
     /// Opens the unlock window for `account` (`nil`: the user chooses, R15).
-    /// - `afterUnlock`: runs after the unlock instead of the panel show (the resume login).
+    /// - `afterUnlock`: runs after the unlock of `account` instead of the panel show (the resume
+    ///   login). An unlock of another account in the chooser does not run it.
     /// - No account to unlock: nothing opens and the app is not activated (M-3).
     func showUnlock(account: AccountView?, notice: String? = nil, afterUnlock: (() -> Void)? = nil) {
         let model = UnlockModel(appState: appState, touchID: touchID, account: account, notice: notice)
@@ -113,10 +114,13 @@ final class AccountWindows {
         closeUnlock()
         hidePanel()
         let generation = appState.lockGeneration
-        model.onUnlocked = { [weak self] _ in
+        let requestedAccountId = account?.id
+        model.onUnlocked = { [weak self] unlockedId in
             guard let self else { return }
             closeUnlock()
-            if let afterUnlock {
+            // `afterUnlock` is for the account the window was opened for: another account
+            // picked in the chooser only gets the panel behavior.
+            if let afterUnlock, unlockedId == requestedAccountId {
                 afterUnlock()
                 return
             }

@@ -119,7 +119,7 @@ final class BiometricUnlock: BiometricVerifier, TouchIDUnlocking, TouchIDEntries
 
     func unlock(account: String, stillValid: @escaping @MainActor () -> Bool) async -> Outcome {
         let reason = String(localized: "unlock your vault")
-        return await use(account: account, reason: reason, stillValid: stillValid) { vault, key throws(UserFacingError) in
+        return await use(account: account, reason: reason, isUnlock: true, stillValid: stillValid) { vault, key throws(UserFacingError) in
             try vault.unlockUserKey(accountId: account, key: key)
         }
     }
@@ -138,7 +138,7 @@ final class BiometricUnlock: BiometricVerifier, TouchIDUnlocking, TouchIDEntries
     /// A second use for the same account while a prompt is open gets `.cancelled` and shows
     /// no second prompt (ruling R18): the first use does the work.
     private func use(
-        account: String, reason: String,
+        account: String, reason: String, isUnlock: Bool = false,
         stillValid: @MainActor () -> Bool = { true },
         call: @MainActor (any VaultAPI, Data) throws(UserFacingError) -> Void
     ) async -> Outcome {
@@ -164,8 +164,12 @@ final class BiometricUnlock: BiometricVerifier, TouchIDUnlocking, TouchIDEntries
         guard isCurrent(account: account, entry: entry), settings().touchIDEnabled else {
             return .passwordRequired
         }
+        // Touch ID timing: from the successful prompt to the open vault (the prompt itself is
+        // not counted). Only the unlock is logged, not the reprompt check.
+        let perf = isUnlock ? Perf.begin("TouchIDUnlock") : nil
         do {
             try call(vault, key)
+            if let perf { Perf.end(perf) }
             return .unlocked
         } catch {
             // The vault refuses the key (for example the key was rotated): a new enrollment

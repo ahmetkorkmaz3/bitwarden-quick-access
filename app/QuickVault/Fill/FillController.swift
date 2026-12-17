@@ -118,8 +118,11 @@ final class FillController {
         guard !isRunning else { return .cancelled }
         isRunning = true
         defer { isRunning = false }
+        let perf = Perf.begin("FillTotal")
         let outcome = await perform(item, mode: mode, target: target)
         report(outcome)
+        // Only a completed fill is timed.
+        if case .filled = outcome { Perf.end(perf) }
         return outcome
     }
 
