@@ -49,6 +49,7 @@ jobs:
           QV_SIGNING_P12_BASE64: ${{ secrets.QV_SIGNING_P12_BASE64 }}
           QV_SIGNING_P12_PASSWORD: ${{ secrets.QV_SIGNING_P12_PASSWORD }}
           QV_SPARKLE_ED_PRIVATE_KEY: ${{ secrets.QV_SPARKLE_ED_PRIVATE_KEY }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: scripts/check-release-env.sh
 
       - name: Compute the version
@@ -254,6 +255,30 @@ jobs:
             "${gitgh[@]}" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" pull --rebase origin main
             "${gitgh[@]}" push origin main
           fi
+
+      - name: Update the cask in the Homebrew tap
+        # Copies Casks/quickvault.rb to https://github.com/ahmetkorkmaz3/homebrew-tap.
+        # HOMEBREW_TAP_TOKEN is a fine-grained token with "Contents: write" on that repository only.
+        env:
+          MARKETING: ${{ steps.version.outputs.MARKETING }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          gitgh=(git -c credential.helper= -c 'credential.helper=!gh auth git-credential')
+          TAP="$RUNNER_TEMP/homebrew-tap"
+          rm -rf "$TAP"
+          "${gitgh[@]}" clone --depth 1 https://github.com/ahmetkorkmaz3/homebrew-tap.git "$TAP"
+          mkdir -p "$TAP/Casks"
+          # The cask from the tag is the source. The tap keeps a copy.
+          cp Casks/quickvault.rb "$TAP/Casks/quickvault.rb"
+          bash "$RUNNER_TEMP/update-cask.sh" "$MARKETING" "$DMG_SHA256" "$TAP/Casks/quickvault.rb"
+          cd "$TAP"
+          git add Casks/quickvault.rb
+          if git diff --cached --quiet; then
+            echo "The tap cask is already up to date."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "quickvault $MARKETING"
+          "${gitgh[@]}" push origin HEAD
 
       - name: Remove the temporary keychain
         if: always()

@@ -23,8 +23,7 @@ QuickVault is not affiliated with or endorsed by Bitwarden, Inc.
 Requirements: macOS 14 or later, Apple Silicon or Intel.
 
 ```
-brew tap ahmetkorkmaz3/quickvault https://github.com/ahmetkorkmaz3/bitwarden-quick-access
-brew install --cask quickvault
+brew install --cask ahmetkorkmaz3/tap/quickvault
 ```
 
 Or download the DMG from the [latest release](https://github.com/ahmetkorkmaz3/bitwarden-quick-access/releases/latest).

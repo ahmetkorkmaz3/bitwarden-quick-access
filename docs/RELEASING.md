@@ -56,7 +56,7 @@ The first release needs this file.
 
 If you make a new certificate, update this file. The command `codesign -d -r- build/QuickVault.app` shows the same hash in `certificate leaf = H"..."`.
 
-### Make the release environment and set the three secrets
+### Make the release environment and set the four secrets
 
 The secrets are environment secrets. Only a tag that matches `v*.*.*` can use them.
 Do not make repository secrets. The workflow does not use them.
@@ -69,6 +69,11 @@ Do not make repository secrets. The workflow does not use them.
 6. Run `gh secret set QV_SIGNING_P12_PASSWORD --env release`.
 7. Type the p12 password when `gh` asks. The value does not show on the screen.
 8. Run `gh secret set QV_SPARKLE_ED_PRIVATE_KEY --env release < ~/quickvault-secrets/sparkle-private-key`.
+9. Make a fine-grained token on GitHub. Give it access to `ahmetkorkmaz3/homebrew-tap` only, with "Contents: Read and write".
+10. Run `gh secret set HOMEBREW_TAP_TOKEN --env release`.
+11. Paste the token when `gh` asks.
+
+The release workflow uses `HOMEBREW_TAP_TOKEN` to push the cask to https://github.com/ahmetkorkmaz3/homebrew-tap.
 
 Never put a secret value on the command line. Never commit a secret. Never paste a secret in a chat.
 
@@ -89,13 +94,15 @@ Never put a secret value on the command line. Never commit a secret. Never paste
 6. Watch the "Release" workflow until it ends.
 7. Open the Releases page. Make sure that the release has `QuickVault-X.Y.Z.dmg` and `appcast.xml`.
 8. Open `Casks/quickvault.rb` on `main`. Make sure that the commit "cask: quickvault X.Y.Z" is there.
-9. Download the DMG. Open the app. Make sure that it starts.
+9. Open `Casks/quickvault.rb` in `ahmetkorkmaz3/homebrew-tap`. Make sure that the commit "quickvault X.Y.Z" is there.
+10. Download the DMG. Open the app. Make sure that it starts.
 
 The workflow stops if the tag is not on `main`.
 It stops if the certificate hash differs from `scripts/signing/expected-leaf.txt`.
 It stops if the Sparkle public key is missing from the app, or if the DMG signature does not match that key.
 The workflow builds the app, signs it, and makes the DMG and the appcast.
 It creates the GitHub release. It commits the cask update to `main`.
+Then it pushes the same cask to `ahmetkorkmaz3/homebrew-tap`.
 
 Branch protection on `main` blocks the commit of the bot. Then the cask step fails. Update the cask by hand, as the next section says.
 
@@ -107,6 +114,8 @@ The release can exist while the cask step fails. A new run then fails at `gh rel
 2. Find the SHA-256 of the DMG: `shasum -a 256 QuickVault-X.Y.Z.dmg`.
 3. Run `scripts/update-cask.sh X.Y.Z SHA256` with the real values.
 4. Commit `Casks/quickvault.rb` to `main`.
+5. Copy `Casks/quickvault.rb` to `Casks/quickvault.rb` in `ahmetkorkmaz3/homebrew-tap`.
+6. Commit it to `main` of the tap with the message "quickvault X.Y.Z".
 
 Or delete the release and the tag, then make the tag again:
 
