@@ -3218,6 +3218,23 @@
         }
       }
     },
+    "Use Touch ID" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use Touch ID"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Touch ID'yi kullan"
+          }
+        }
+      }
+    },
     "Use at least one modifier key: ⌃, ⌥, ⇧ or ⌘." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -3231,6 +3248,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "En az bir değiştirici tuş kullanın: ⌃, ⌥, ⇧ veya ⌘."
+          }
+        }
+      }
+    },
+    "Use master password" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use master password"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ana şifreyi kullan"
           }
         }
       }

@@ -4,6 +4,9 @@ import QuickVaultCore
 /// The unlock window: the account, the master password field and the Touch ID button
 /// (when the account has an entry).
 ///
+/// - Touch ID first: when the account has an entry, the window starts with Touch ID and
+///   prompts one time by itself (`start()`). "Use master password" shows the password
+///   field. A refused entry (`passwordRequired`) also shows it.
 /// - A master password unlock enrolls Touch ID when it is on in the settings.
 /// - `sessionExpired`: the login window opens for a new session (`resumeSession`, R3).
 /// - `keyRotated`: the message and "Remove and add again".
@@ -16,6 +19,12 @@ import QuickVaultCore
 ///   password unlock runs once more, then shows "The vault locked during unlock" (M-2).
 @MainActor
 final class UnlockModel: ObservableObject {
+    /// How the window asks for the unlock.
+    enum Method: Equatable {
+        case touchID
+        case password
+    }
+
     /// The locked accounts the window offers.
     @Published private(set) var accounts: [AccountView]
     @Published var selectedAccountId: String? {
@@ -23,12 +32,15 @@ final class UnlockModel: ObservableObject {
             if selectedAccountId != oldValue {
                 error = nil
                 password = ""
+                method = firstMethod()
             }
         }
     }
     @Published var password = ""
     @Published private(set) var error: UserFacingError?
     @Published private(set) var isBusy = false
+    /// Touch ID when the selected account has an entry, else the password field.
+    @Published private(set) var method: Method = .password
     /// A note above the password field (for example "Signed in. Unlock to continue.").
     let notice: String?
 
@@ -42,6 +54,8 @@ final class UnlockModel: ObservableObject {
     private let appState: AppState
     private let touchID: any TouchIDUnlocking
     private var closed = false
+    /// `start()` prompts Touch ID one time only.
+    private var started = false
     /// The account of the running unlock (`AppState.accountWork`).
     private var busyAccountId: String?
 
@@ -69,6 +83,7 @@ final class UnlockModel: ObservableObject {
             accounts = locked
         }
         selectedAccountId = account?.id ?? locked.first?.id
+        method = firstMethod()
     }
 
     var selectedAccount: AccountView? {
@@ -84,6 +99,25 @@ final class UnlockModel: ObservableObject {
     var offersRemove: Bool { error == .keyRotated }
 
     // MARK: Actions
+
+    /// The window shows: prompt Touch ID one time when it is the method.
+    func start() async {
+        guard !started else { return }
+        started = true
+        guard method == .touchID else { return }
+        await unlockWithTouchID()
+    }
+
+    /// "Use master password".
+    func usePassword() {
+        method = .password
+    }
+
+    /// "Use Touch ID" (from the password field).
+    func useTouchID() {
+        guard let id = selectedAccountId, touchID.hasEntry(account: id) else { return }
+        method = .touchID
+    }
 
     func unlock() async {
         guard let account = selectedAccount, !isBusy else { return }
@@ -146,8 +180,8 @@ final class UnlockModel: ObservableObject {
             break
         case .passwordRequired:
             // The entry is gone (expired, changed fingers, refused key): the password field
-            // stays. `objectWillChange` updates the button.
-            objectWillChange.send()
+            // shows.
+            method = .password
         }
     }
 
@@ -163,6 +197,11 @@ final class UnlockModel: ObservableObject {
     }
 
     // MARK: Internals
+
+    private func firstMethod() -> Method {
+        guard let id = selectedAccountId, touchID.hasEntry(account: id) else { return .password }
+        return .touchID
+    }
 
     /// No lock came since `generation` and the window is open.
     private func isCurrent(_ generation: UInt64) -> Bool {

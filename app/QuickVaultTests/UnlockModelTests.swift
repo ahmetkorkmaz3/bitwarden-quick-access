@@ -175,6 +175,89 @@ final class UnlockModelTests: XCTestCase {
         XCTAssertTrue(unlocked.isEmpty)
     }
 
+    // MARK: Touch ID first (Task 12 trial)
+
+    func testTouchIDIsFirstMethodWithEntry() {
+        XCTAssertEqual(makeModel(account: alice).method, .password, "No entry: the password field")
+
+        touchID.entries = ["a1"]
+        XCTAssertEqual(makeModel(account: alice).method, .touchID)
+    }
+
+    func testStartPromptsTouchIDOnce() async {
+        touchID.entries = ["a1"]
+        touchID.unlockOutcome = .cancelled
+        let model = makeModel(account: alice)
+
+        await model.start()
+        await model.start()
+
+        XCTAssertEqual(touchID.unlockCalls, ["a1"], "The window prompts one time by itself")
+        XCTAssertEqual(model.method, .touchID, "A cancel keeps Touch ID as the method")
+        XCTAssertNil(model.error)
+    }
+
+    func testStartUnlocksWithTouchID() async {
+        touchID.entries = ["a1"]
+        touchID.onUnlock = { [unowned self] id in vault.acceptedUserKeys[id] = []; try? vault.unlockUserKey(accountId: id, key: Data()) }
+        let model = makeModel(account: alice)
+
+        await model.start()
+
+        XCTAssertEqual(unlocked, ["a1"])
+    }
+
+    func testStartWithoutEntryDoesNotPrompt() async {
+        let model = makeModel(account: alice)
+
+        await model.start()
+
+        XCTAssertTrue(touchID.unlockCalls.isEmpty)
+        XCTAssertEqual(model.method, .password)
+    }
+
+    func testUsePasswordAndBack() {
+        touchID.entries = ["a1"]
+        let model = makeModel(account: alice)
+
+        model.usePassword()
+        XCTAssertEqual(model.method, .password)
+
+        model.useTouchID()
+        XCTAssertEqual(model.method, .touchID)
+    }
+
+    func testUseTouchIDWithoutEntryKeepsPassword() {
+        let model = makeModel(account: alice)
+
+        model.useTouchID()
+
+        XCTAssertEqual(model.method, .password)
+    }
+
+    func testPasswordRequiredSwitchesToPassword() async {
+        touchID.entries = ["a1"]
+        touchID.unlockOutcome = .passwordRequired
+        let model = makeModel(account: alice)
+
+        await model.start()
+
+        XCTAssertEqual(model.method, .password)
+        XCTAssertTrue(unlocked.isEmpty)
+    }
+
+    func testAccountChangeSetsMethod() {
+        touchID.entries = ["a1"]
+        let model = makeModel()
+        XCTAssertEqual(model.method, .touchID)
+
+        model.selectedAccountId = "a2"
+        XCTAssertEqual(model.method, .password)
+
+        model.selectedAccountId = "a1"
+        XCTAssertEqual(model.method, .touchID)
+    }
+
     // MARK: Fix round 1 (R19)
 
     func testLockDuringUnlockDoesNotEnrollOrShowPanel() async {
