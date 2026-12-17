@@ -198,10 +198,11 @@ final class SearchModelTests: XCTestCase {
         XCTAssertFalse(model.isCopyable(password))
         XCTAssertEqual(model.displayValue(for: password), "Hidden by your organization")
 
-        // Neither ⌘C nor Enter copies it.
+        // ⌘C does not copy it. Enter copies the username instead.
         XCTAssertTrue(model.handle(.copyPrimary))
-        model.performDefaultAction()
         XCTAssertEqual(copies, [])
+        model.performDefaultAction()
+        XCTAssertEqual(copies, [.username])
 
         // The other fields stay copyable, and a hidden value shows the mask.
         let notes = try XCTUnwrap(detail.fields.first { $0.field == .notes })
@@ -308,13 +309,15 @@ final class SearchModelTests: XCTestCase {
         XCTAssertTrue(model.plainValues.isEmpty)
         XCTAssertTrue(model.revealed.isEmpty)
 
-        // A selection change clears and reloads them.
+        // A selection change drops the values of the first item and loads the second's.
         let second = Self.row("2")
         vault.rows.append(second)
         vault.details[second.item] = Self.loginDetail(second)
+        vault.fieldValues[second.item] = [.username: "user-2"]
         model.refresh()
+        XCTAssertEqual(model.plainValues, [.username: "user-1"])
         model.moveDown()
-        XCTAssertTrue(model.plainValues.isEmpty)
+        XCTAssertEqual(model.plainValues, [.username: "user-2"])
     }
 
     // MARK: R14: field labels
@@ -338,6 +341,105 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(label(.identityField(name: .postalCode)), "Postal code")
         XCTAssertEqual(label(.uri(index: 2)), "Website 3")
     }
+
+    // MARK: Fix round 1
+
+    func testHiddenPasswordEnterCopiesUsername() throws {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let row = Self.row("1")
+        vault.rows = [row]
+        vault.details = [row.item: Self.loginDetail(row, viewPassword: false)]
+        var copies: [FieldKey] = []
+        model.onCopy = { _, field in copies.append(field) }
+        model.refresh()
+
+        XCTAssertEqual(model.defaultCopyField?.field, .username)
+        XCTAssertEqual(model.footerHints.first, FooterHint(keys: "↩", title: String(localized: "Copy username")))
+        model.performDefaultAction()
+        XCTAssertEqual(copies, [.username])
+
+        // A login that allows the password: Enter and the footer say "Copy password".
+        vault.details = [row.item: Self.loginDetail(row)]
+        model.refresh()
+        XCTAssertEqual(model.footerHints.first, FooterHint(keys: "↩", title: String(localized: "Copy password")))
+        model.performDefaultAction()
+        XCTAssertEqual(copies, [.username, .password])
+    }
+
+    func testItemLoadErrorShowsMessage() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let good = Self.row("1")
+        let bad = Self.row("2")
+        vault.rows = [good, bad]
+        vault.details = [good.item: Self.loginDetail(good)]  // `bad` throws.
+        model.refresh()
+        XCTAssertFalse(model.detailLoadFailed)
+
+        model.moveDown()
+        XCTAssertNil(model.detail)
+        XCTAssertTrue(model.detailLoadFailed)
+
+        model.moveUp()
+        XCTAssertNotNil(model.detail)
+        XCTAssertFalse(model.detailLoadFailed)
+    }
+
+    func testSameSelectedItemSkipsReload() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let first = Self.row("1")
+        vault.rows = [first]
+        vault.details = [first.item: Self.loginDetail(first)]
+        vault.fieldValues = [first.item: [.username: "user-1"]]
+        model.refresh()
+        let items = vault.itemRequests.count
+        let reveals = vault.revealRequests.count
+        model.revealed[.password] = "test-value"
+        model.focusDetail()
+
+        // The next keystroke keeps the same top row: nothing reloads, nothing resets.
+        model.query = "i"
+        XCTAssertEqual(vault.itemRequests.count, items)
+        XCTAssertEqual(vault.revealRequests.count, reveals)
+        XCTAssertEqual(model.revealed, [.password: "test-value"])
+        XCTAssertEqual(model.focus, .detail)
+
+        // Another top row loads and clears.
+        let second = Self.row("2")
+        vault.rows = [second]
+        vault.details[second.item] = Self.loginDetail(second)
+        model.query = "it"
+        XCTAssertEqual(vault.itemRequests.last, second.item)
+        XCTAssertTrue(model.revealed.isEmpty)
+        XCTAssertEqual(model.focus, .list)
+    }
+
+    func testKeystrokeCostWith10kRows() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let all = (0..<10_000).map { Self.row("\($0)") }
+        for row in all {
+            vault.details[row.item] = Self.loginDetail(row)
+            vault.fieldValues[row.item] = [.username: "user"]
+        }
+        // Each query gives another slice of 50, so each keystroke loads a new detail.
+        vault.searchHandler = { query, limit in
+            let start = (query.count * 50) % (all.count - Int(limit))
+            return Array(all[start..<start + Int(limit)])
+        }
+        model.refresh()
+
+        let runs = 100
+        let clock = ContinuousClock()
+        let elapsed = clock.measure {
+            for run in 1...runs {
+                model.query = String(repeating: "a", count: run)
+            }
+        }
+        let average = elapsed / runs
+        print("SearchModel keystroke cost: \(average) average over \(runs) runs")
+        XCTAssertEqual(model.rows.count, 50)
+        XCTAssertLessThan(average, .milliseconds(2), "average \(average)")
+    }
+
 
     func testShortcutMapping() {
         XCTAssertEqual(PanelShortcut(characters: "c", modifiers: [.command]), .copyPrimary)

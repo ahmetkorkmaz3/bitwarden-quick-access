@@ -1592,6 +1592,23 @@
         }
       }
     },
+    "This item could not be loaded." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This item could not be loaded."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu öğe yüklenemedi."
+          }
+        }
+      }
+    },
     "This shortcut is not available. The old shortcut still works." : {
       "extractionState" : "manual",
       "localizations" : {

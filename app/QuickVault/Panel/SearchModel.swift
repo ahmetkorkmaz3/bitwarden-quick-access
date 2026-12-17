@@ -87,6 +87,8 @@ final class SearchModel: ObservableObject {
     /// The selected result row (`ready`) or unlock row (`allLocked`).
     @Published private(set) var selection = 0
     @Published private(set) var detail: ItemDetail?
+    /// True when `vault.item` failed for the selected row: the detail shows a fixed message.
+    @Published private(set) var detailLoadFailed = false
     /// The values shown in clear text, by field. Task 8 fills it.
     @Published var revealed: [FieldKey: String] = [:]
     /// The values of the detail's `plain` fields (`vault.reveal(purpose: .display)`).
@@ -125,6 +127,8 @@ final class SearchModel: ObservableObject {
     var onToggleReveal: (ItemRef, FieldKey) -> Void = { _, _ in }
 
     private let appState: AppState
+    /// The item whose detail and values are loaded (`nil`: none).
+    private var loadedItem: ItemRef?
     private var accountsSubscription: AnyCancellable?
 
     init(appState: AppState) {
@@ -166,17 +170,19 @@ final class SearchModel: ObservableObject {
             state = .ready
             lockedAccounts = accounts.filter { !$0.unlocked }
         }
-        runSearch()
+        // The accounts changed or the panel shows: load the detail again.
+        runSearch(reload: true)
     }
 
-    private func runSearch() {
-        focus = .list
+    /// Searches again and selects the first row. When the first row is the item already
+    /// loaded (and `reload` is false), the detail, the values and the focus stay as they are.
+    private func runSearch(reload: Bool = false) {
         if state == .ready {
             rows = appState.vault.search(query: query, limit: Self.searchLimit)
         } else if !rows.isEmpty {
             rows = []
         }
-        select(0)
+        select(0, reload: reload)
     }
 
     // MARK: Selection
@@ -196,27 +202,45 @@ final class SearchModel: ObservableObject {
     }
 
     func select(_ index: Int) {
-        selection = max(0, min(index, rowCount - 1))
+        select(index, reload: false)
+    }
+
+    private func select(_ index: Int, reload: Bool) {
+        let newSelection = max(0, min(index, rowCount - 1))
+        if selection != newSelection { selection = newSelection }
+        let item = selectedRow?.item
+        if !reload, item != nil, item == loadedItem { return }
+
+        loadedItem = item
         clearValues()
-        selectedField = 0
-        if let row = selectedRow {
-            detail = try? appState.vault.item(row.item)
-        } else {
+        if focus != .list { focus = .list }
+        if selectedField != 0 { selectedField = 0 }
+        var failed = false
+        if let item {
+            do {
+                detail = try appState.vault.item(item)
+            } catch {
+                // Only the fixed message is shown. Nothing of the item is logged.
+                detail = nil
+                failed = true
+            }
+        } else if detail != nil {
             detail = nil
         }
+        if detailLoadFailed != failed { detailLoadFailed = failed }
         loadPlainValues()
     }
 
     /// Forgets every shown value: the plain values and the revealed secrets.
     private func clearValues() {
-        revealed = [:]
-        plainValues = [:]
+        if !revealed.isEmpty { revealed = [:] }
+        if !plainValues.isEmpty { plainValues = [:] }
     }
 
     /// Reads the plain fields of the detail. A field that fails shows `unavailable`; the
     /// other fields still load.
     private func loadPlainValues() {
-        guard let detail else { return }
+        guard let detail, detail.fields.contains(where: { $0.sensitivity == .plain }) else { return }
         var values: [FieldKey: String] = [:]
         for field in detail.fields where field.sensitivity == .plain {
             values[field.field] = try? appState.vault.reveal(
@@ -260,8 +284,8 @@ final class SearchModel: ObservableObject {
 
     // MARK: Actions
 
-    /// Enter. No account: add one. All locked: unlock the selected account. A login copies
-    /// its password, a card its number, other items move to the detail.
+    /// Enter. No account: add one. All locked: unlock the selected account. Otherwise the
+    /// `defaultCopyField` is copied, or the focus moves to the detail.
     func performDefaultAction() {
         switch state {
         case .noAccounts:
@@ -274,17 +298,29 @@ final class SearchModel: ObservableObject {
                 copy(field, of: row)
                 return
             }
-            let key: FieldKey? = switch row.kind {
-            case .login: .password
-            case .card: .cardNumber
-            default: nil
-            }
-            if let key, let field = detail?.fields.first(where: { $0.field == key }) {
+            if let field = defaultCopyField {
                 copy(field, of: row)
             } else {
                 focusDetail()
             }
         }
+    }
+
+    /// The field Enter copies from the list: a login's password (its username when the
+    /// organization hides the password), a card's number. `nil`: Enter shows the detail.
+    var defaultCopyField: FieldView? {
+        guard let detail else { return nil }
+        let keys: [FieldKey] = switch detail.row.kind {
+        case .login: [.password, .username]
+        case .card: [.cardNumber]
+        default: []
+        }
+        for key in keys {
+            if let field = detail.fields.first(where: { $0.field == key }), isCopyable(field) {
+                return field
+            }
+        }
+        return nil
     }
 
     /// The "N locked accounts" hint: the unlock window lets the user choose the account.
@@ -390,11 +426,15 @@ final class SearchModel: ObservableObject {
             ]
         case .ready:
             guard let row = selectedRow else { return [close] }
-            let enter: String = switch (focus, row.kind) {
-            case (.detail, _): String(localized: "Copy")
-            case (_, .login): String(localized: "Copy password")
-            case (_, .card): String(localized: "Copy number")
-            default: String(localized: "Show details")
+            let enter: String = if focus == .detail {
+                String(localized: "Copy")
+            } else {
+                switch defaultCopyField?.field {
+                case .password: String(localized: "Copy password")
+                case .username: String(localized: "Copy username")
+                case .cardNumber: String(localized: "Copy number")
+                default: String(localized: "Show details")
+                }
             }
             var hints = [
                 FooterHint(keys: "↩", title: enter),

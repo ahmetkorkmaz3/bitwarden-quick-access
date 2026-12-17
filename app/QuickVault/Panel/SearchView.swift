@@ -39,7 +39,7 @@ struct SearchView: View {
                     title: String(localized: "Add an account"),
                     subtitle: String(localized: "Sign in to a Bitwarden account to search it."),
                     selected: true,
-                    action: model.onAddAccountRequested)
+                    action: { model.onAddAccountRequested() })
             }
         case .allLocked(let accounts):
             StatusRowsView {
@@ -84,7 +84,6 @@ private struct ResultListView: View {
                                     showsAccount: model.showsAccountLabel,
                                     selected: index == model.selection
                                 )
-                                .id(index)
                                 .contentShape(Rectangle())
                                 .onTapGesture { model.select(index) }
                             }
@@ -92,7 +91,7 @@ private struct ResultListView: View {
                         .padding(6)
                     }
                     .onChange(of: model.selection) { _, index in
-                        proxy.scrollTo(index)
+                        if model.rows.indices.contains(index) { proxy.scrollTo(model.rows[index].item) }
                     }
                 }
                 .accessibilityElement(children: .contain)
@@ -100,7 +99,7 @@ private struct ResultListView: View {
             }
             if !model.lockedAccounts.isEmpty {
                 Divider()
-                Button(action: model.unlockLockedAccounts) {
+                Button(action: { model.unlockLockedAccounts() }) {
                     Label(
                         String(localized: "\(model.lockedAccounts.count) locked accounts"),
                         systemImage: "lock")

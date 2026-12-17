@@ -43,8 +43,12 @@ final class FakeVault: VaultAPI {
 
     func accounts() -> [AccountView] { accountList }
 
+    /// When set, `search` returns its rows instead of `rows`.
+    var searchHandler: ((String, UInt32) -> [ItemRow])?
+
     func search(query: String, limit: UInt32) -> [ItemRow] {
         searchQueries.append(query)
+        if let searchHandler { return searchHandler(query, limit) }
         return Array(rows.prefix(Int(limit)))
     }
 

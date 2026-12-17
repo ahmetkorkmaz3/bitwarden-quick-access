@@ -18,6 +18,11 @@ final class SearchPanel: NSPanel {
     var onResignKey: () -> Void = {}
     /// A ⌘ shortcut of the panel (`PanelShortcut`). Returns true when it was used.
     var onShortcut: (PanelShortcut) -> Bool = { _ in false }
+    /// Runs an edit command in the search field's editor. The tests replace it with a spy,
+    /// so they never touch the user's pasteboard.
+    var performEdit: (EditCommand, NSTextView) -> Void = { command, editor in
+        command.perform(in: editor)
+    }
 
     init() {
         super.init(
@@ -70,7 +75,7 @@ final class SearchPanel: NSPanel {
         // The edit shortcuts of the search field win when they apply. The app has no Edit
         // menu (menu bar app), so they are sent to the field editor here.
         if event.type == .keyDown, let editor = firstResponder as? NSTextView, editor.isFieldEditor,
-           Self.performEditShortcut(event, in: editor) {
+           performEditShortcut(event, in: editor) {
             return true
         }
         // Then the item shortcuts.
@@ -85,18 +90,20 @@ final class SearchPanel: NSPanel {
 
     /// ⌘X, ⌘V, ⌘A, ⌘Z and ⇧⌘Z always go to the field editor. ⌘C goes there only when
     /// text is selected; otherwise it is the item's ⌘C.
-    private static func performEditShortcut(_ event: NSEvent, in editor: NSTextView) -> Bool {
+    private func performEditShortcut(_ event: NSEvent, in editor: NSTextView) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let key = (event.charactersIgnoringModifiers ?? "").lowercased()
+        let command: EditCommand
         switch (key, flags) {
-        case ("x", [.command]): editor.cut(nil)
-        case ("v", [.command]): editor.paste(nil)
-        case ("a", [.command]): editor.selectAll(nil)
-        case ("z", [.command]): editor.undoManager?.undo()
-        case ("z", [.command, .shift]): editor.undoManager?.redo()
-        case ("c", [.command]) where editor.selectedRange().length > 0: editor.copy(nil)
+        case ("x", [.command]): command = .cut
+        case ("v", [.command]): command = .paste
+        case ("a", [.command]): command = .selectAll
+        case ("z", [.command]): command = .undo
+        case ("z", [.command, .shift]): command = .redo
+        case ("c", [.command]) where editor.selectedRange().length > 0: command = .copy
         default: return false
         }
+        performEdit(command, editor)
         return true
     }
 
@@ -109,5 +116,22 @@ final class SearchPanel: NSPanel {
             y: (area.maxY - area.height * topOffsetFraction - size.height).rounded(),
             width: size.width,
             height: size.height)
+    }
+}
+
+/// A standard edit command of the search field (the app has no Edit menu).
+enum EditCommand: Equatable {
+    case cut, copy, paste, selectAll, undo, redo
+
+    @MainActor
+    func perform(in editor: NSTextView) {
+        switch self {
+        case .cut: editor.cut(nil)
+        case .copy: editor.copy(nil)
+        case .paste: editor.paste(nil)
+        case .selectAll: editor.selectAll(nil)
+        case .undo: editor.undoManager?.undo()
+        case .redo: editor.undoManager?.redo()
+        }
     }
 }

@@ -47,6 +47,10 @@ struct DetailView: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(String(localized: "Item details"))
+        } else if model.detailLoadFailed {
+            Label(String(localized: "This item could not be loaded."), systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             Text(String(localized: "Select an item to see its details."))
                 .foregroundStyle(.secondary)

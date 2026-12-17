@@ -242,76 +242,67 @@ final class PanelControllerTests: XCTestCase {
             keyCode: keyCode))
     }
 
-    /// Runs `body` and puts the general pasteboard's text back afterwards.
+    /// Shows a ready panel whose edit commands go to a spy (no pasteboard is touched).
     @MainActor
-    private func withGeneralPasteboard(_ body: (NSPasteboard) throws -> Void) rethrows {
-        let pasteboard = NSPasteboard.general
-        let saved = pasteboard.string(forType: .string)
-        defer {
-            pasteboard.clearContents()
-            if let saved { pasteboard.setString(saved, forType: .string) }
+    private func showWithEditSpy() throws -> (
+        PanelController, NSTextView, () -> [EditCommand], () -> [FieldKey]
+    ) {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        let panel = controller.panel
+        XCTAssertTrue(waitUntil { (panel.firstResponder as? NSTextView)?.delegate is NSTextField })
+        let editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        var commands: [EditCommand] = []
+        panel.performEdit = { command, target in
+            // The command goes to the search field's editor.
+            XCTAssertTrue(target === editor)
+            commands.append(command)
         }
-        try body(pasteboard)
+        var copies: [FieldKey] = []
+        controller.content.onCopy = { _, field in copies.append(field) }
+        return (controller, editor, { commands }, { copies })
     }
 
     @MainActor
     func testCmdCWithSelectionCopiesText() throws {
-        let (_, controller) = makeReadyController()
-        controller.show()
+        let (controller, editor, commands, copies) = try showWithEditSpy()
         defer { controller.hide() }
         let panel = controller.panel
-        XCTAssertTrue(waitUntil { (panel.firstResponder as? NSTextView)?.delegate is NSTextField })
-        let editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
-        var copies: [FieldKey] = []
-        controller.content.onCopy = { _, field in copies.append(field) }
         editor.insertText("Item", replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertTrue(waitUntil { controller.content.query == "Item" })
         XCTAssertNotNil(controller.content.selectedRow)
 
-        try withGeneralPasteboard { pasteboard in
-            pasteboard.clearContents()
-            // ⌘A selects the query, then ⌘C copies it: no item action runs.
-            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("a", keyCode: 0, panel)))
-            XCTAssertEqual(editor.selectedRange().length, 4)
-            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("c", keyCode: 8, panel)))
-            XCTAssertEqual(pasteboard.string(forType: .string), "Item")
-            XCTAssertEqual(copies, [])
-        }
+        // Text is selected: ⌘C copies the text, the item action does not run.
+        editor.setSelectedRange(NSRange(location: 0, length: 4))
+        XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("c", keyCode: 8, panel)))
+        XCTAssertEqual(commands(), [.copy])
+        XCTAssertEqual(copies(), [])
 
         // No text selection: ⌘C runs the item action.
         editor.setSelectedRange(NSRange(location: 4, length: 0))
         XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("c", keyCode: 8, panel)))
-        XCTAssertEqual(copies, [.password])
+        XCTAssertEqual(commands(), [.copy])
+        XCTAssertEqual(copies(), [.password])
     }
 
     @MainActor
     func testCmdVPastesIntoField() throws {
-        let (_, controller) = makeReadyController()
-        controller.show()
+        let (controller, _, commands, copies) = try showWithEditSpy()
         defer { controller.hide() }
         let panel = controller.panel
-        XCTAssertTrue(waitUntil { (panel.firstResponder as? NSTextView)?.delegate is NSTextField })
-        try withGeneralPasteboard { pasteboard in
-            pasteboard.clearContents()
-            pasteboard.setString("github", forType: .string)
-            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("v", keyCode: 9, panel)))
-            XCTAssertTrue(waitUntil { controller.content.query == "github" },
-                          "query is \(controller.content.query)")
-            // ⌘Z undoes the paste. (Without real key events the undo steps are not split,
-            // so the test undoes one step only.)
-            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("z", keyCode: 6, panel)))
-            XCTAssertTrue(waitUntil { controller.content.query.isEmpty },
-                          "query is \(controller.content.query)")
-
-            // ⌘A and ⌘X cut the text to the pasteboard.
-            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("v", keyCode: 9, panel)))
-            XCTAssertTrue(waitUntil { controller.content.query == "github" })
-            pasteboard.clearContents()
-            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("a", keyCode: 0, panel)))
-            XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("x", keyCode: 7, panel)))
-            XCTAssertTrue(waitUntil { controller.content.query.isEmpty })
-            XCTAssertEqual(pasteboard.string(forType: .string), "github")
-        }
+        XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("v", keyCode: 9, panel)))
+        XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("x", keyCode: 7, panel)))
+        XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("a", keyCode: 0, panel)))
+        XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("z", keyCode: 6, panel)))
+        XCTAssertTrue(panel.performKeyEquivalent(
+            with: try commandKey("Z", keyCode: 6, panel, modifiers: [.command, .shift])))
+        XCTAssertEqual(commands(), [.paste, .cut, .selectAll, .undo, .redo])
+        XCTAssertEqual(copies(), [])
+        // ⇧⌘C is not an edit command: it still copies the username.
+        XCTAssertTrue(panel.performKeyEquivalent(
+            with: try commandKey("C", keyCode: 8, panel, modifiers: [.command, .shift])))
+        XCTAssertEqual(commands(), [.paste, .cut, .selectAll, .undo, .redo])
+        XCTAssertEqual(copies(), [.username])
     }
 
     @MainActor
