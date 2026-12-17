@@ -72,6 +72,28 @@ final class LoginModelTests: XCTestCase {
         XCTAssertFalse(model.isBusy)
     }
 
+    // Plan 6: the header of the login window shows "Step N of M".
+    func testStepIndexFollowsLoginSteps() async {
+        let model = makeModel()
+        XCTAssertEqual(model.stepIndex?.current, 1)
+        XCTAssertEqual(model.stepIndex?.total, 2)
+        model.serverOption = .us
+        model.continueFromServer()
+        XCTAssertEqual(model.stepIndex?.current, 2)
+        XCTAssertEqual(model.stepIndex?.total, 2)
+        login.steps = [twoFactor([.authenticator])]
+        await startPasswordLogin(model)
+        XCTAssertEqual(model.stepIndex?.current, 3)
+        XCTAssertEqual(model.stepIndex?.total, 3)
+    }
+
+    func testStepIndexIsNilOffThePasswordPath() {
+        let model = modelAtCredentials()
+        model.method = .sso
+        XCTAssertNil(model.stepIndex)
+        XCTAssertNil(makeModel(resume: FakeVault.account("a1", email: "a@example.com", unlocked: false)).stepIndex)
+    }
+
     func testTwoFactorStepShowsProviders() async {
         let model = modelAtCredentials()
         login.steps = [twoFactor([.authenticator, .email, .duo])]
