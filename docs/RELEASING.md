@@ -10,51 +10,13 @@ This runbook is for the maintainer. Do each step in order.
 2. Open "Code security".
 3. Turn on "Private vulnerability reporting".
 
-### Set up the self-hosted runner
+### The CI runners
 
-The macOS jobs run on your Mac. The GitHub macOS image has no Xcode 27.
-The jobs use the labels `self-hosted`, `macOS`, and `quickvault`.
+The macOS jobs run on the GitHub-hosted image `xcode-27` (arm64, Xcode 27).
+The jobs install XcodeGen and openssl@3 with Homebrew at the start.
+A pull request from a fork runs the CI jobs. It cannot read the release secrets.
 
-Prerequisites:
-
-1. Install Xcode 27 in `/Applications`. Open it once, or run `xcodebuild -runFirstLaunch`.
-2. Run `brew install xcodegen openssl@3 actionlint gh`.
-3. Install rustup. Add the two Apple targets: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
-
-The command `rustup show` reads `rust-toolchain.toml`. It can install the toolchain and the targets into `~/.rustup` on your Mac.
-
-Steps:
-
-1. Open the repository settings on GitHub. Open "Actions", then "Runners".
-2. Click "New self-hosted runner". Choose "macOS" and the architecture of your Mac.
-3. Run the download commands that GitHub shows.
-4. Open a terminal where `command -v xcodegen rustup cargo gh` finds all four tools.
-5. Run the `./config.sh` command that GitHub shows in that terminal. It saves the PATH of the terminal in the file `.path`.
-6. Enter `quickvault` when `config.sh` asks for labels.
-7. Make sure that `.path` has `/opt/homebrew/bin` and `/opt/homebrew/opt/rustup/bin`.
-8. Run `./run.sh` in a terminal to start the runner.
-9. Or run `./svc.sh install` and then `./svc.sh start`. The runner then runs in the background.
-
-After you change the PATH, run `./env.sh`. Then run `./svc.sh stop` and `./svc.sh start`.
-
-Security notes:
-
-- The runner runs jobs as your user account. A job can read the files of that account.
-- Keep the repository private.
-- Keep "Run workflows from fork pull requests" off.
-- A fork pull request runs the workflow file of that pull request. The `if:` line in `ci.yml` is not a safe limit.
-- Before you make the repository public, open "Settings", "Actions", "General". Set "Require approval for all external contributors".
-- After that, read every change under `.github/` and `scripts/` before you approve a run.
-- Give write access only to people that you trust with your user account.
-- All jobs share one workspace. A job on a branch can leave a file in `.git/hooks`. The jobs remove these files at the start.
-- Stop the runner when you do not need it.
-- The workflows never change your keychain search list. They never use `sudo`. They never run `brew install`. They do not write your global git config.
-
-After the first release run, do this check one time:
-
-1. Run `security list-keychains -d user` before the run. Save the output.
-2. Run it again after the run.
-3. Make sure that the two lists are the same.
+Before you approve a run of a fork pull request, read every change under `.github/` and `scripts/`.
 
 ### Make the signing certificate
 

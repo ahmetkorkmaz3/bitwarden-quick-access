@@ -16,7 +16,8 @@ defaults:
 
 jobs:
   release:
-    runs-on: [self-hosted, macOS, quickvault]
+    # GitHub-hosted image with Xcode 27 (arm64).
+    runs-on: xcode-27
     timeout-minutes: 90
     # Secrets come from the "release" environment. It allows only the tags v*.*.*.
     environment: release
@@ -30,17 +31,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Isolate git from the account of the maintainer
-        # actions/checkout runs first. Every later git call uses only this empty config.
-        # Remove hooks that an earlier job left in the shared workspace.
-        run: |
-          : > "$RUNNER_TEMP/gitconfig"
-          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
-          echo "GIT_CONFIG_NOSYSTEM=1" >> "$GITHUB_ENV"
-          if [ -d .git/hooks ]; then
-            find .git/hooks -type f ! -name '*.sample' -delete
-          fi
 
       - name: Check that the tag is on main
         # Sparkle users get every release. The build number is the commit count of main.
@@ -92,30 +82,9 @@ jobs:
           echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
           echo "Selected $dev"
 
-      - name: Check the tools on the runner
-        # No brew install here. It would change the Homebrew of the maintainer.
-        run: |
-          missing=()
-          command -v xcodegen >/dev/null 2>&1 || missing+=(xcodegen)
-          command -v rustup >/dev/null 2>&1 || missing+=(rustup)
-          command -v cargo >/dev/null 2>&1 || missing+=(cargo)
-          command -v gh >/dev/null 2>&1 || missing+=(gh)
-          # The system openssl cannot check Ed25519 signatures. verify-ed-signature.sh needs openssl 3.
-          has_ed=0
-          for candidate in "${QV_OPENSSL:-}" openssl /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
-            [ -n "$candidate" ] || continue
-            command -v "$candidate" >/dev/null 2>&1 || continue
-            if "$candidate" list -public-key-algorithms 2>/dev/null | grep -qi 'ED25519'; then
-              has_ed=1
-              break
-            fi
-          done
-          [ "$has_ed" -eq 1 ] || missing+=(openssl@3)
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "Missing tools on this runner: ${missing[*]}" >&2
-            echo "Run on the Mac of the maintainer: brew install ${missing[*]}" >&2
-            exit 1
-          fi
+      - name: Install the tools
+        # verify-ed-signature.sh needs openssl 3: the system openssl cannot check Ed25519.
+        run: brew install xcodegen openssl@3
 
       - name: Check the Rust toolchain and the Apple targets
         run: rustup show

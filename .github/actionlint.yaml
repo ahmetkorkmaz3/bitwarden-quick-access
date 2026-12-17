@@ -1,3 +1,4 @@
+# actionlint does not know this GitHub-hosted label yet: the image with Xcode 27.
 self-hosted-runner:
   labels:
-    - quickvault
+    - xcode-27
