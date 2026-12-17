@@ -46,6 +46,10 @@ enum FillError: Error, Equatable, Sendable {
     case needsPasswordField
     /// The keys could not be sent.
     case typingFailed
+    /// A modifier key (Command, Option, Control, Shift) stayed down.
+    case modifierHeld
+    /// In a browser the focused field could not be read.
+    case focusUnknown
 
     /// The localized message for the user.
     var message: String {
@@ -60,6 +64,10 @@ enum FillError: Error, Equatable, Sendable {
             String(localized: "Click the password field, then fill again.")
         case .typingFailed:
             String(localized: "QuickVault could not type into the app.")
+        case .modifierHeld:
+            String(localized: "Release the keys, then fill again.")
+        case .focusUnknown:
+            String(localized: "Click the field, then fill again.")
         }
     }
 }

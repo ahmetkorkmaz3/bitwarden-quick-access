@@ -614,6 +614,23 @@
         }
       }
     },
+    "Click the field, then fill again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Click the field, then fill again."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alana tıklayın, sonra tekrar doldurun."
+          }
+        }
+      }
+    },
     "Click the password field, then fill again." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2227,6 +2244,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Kaydediliyor"
+          }
+        }
+      }
+    },
+    "Release the keys, then fill again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Release the keys, then fill again."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tuşları bırakın, sonra tekrar doldurun."
           }
         }
       }

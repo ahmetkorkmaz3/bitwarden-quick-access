@@ -34,13 +34,18 @@ enum FillOutcome: Equatable, Sendable {
 /// 1. No Accessibility permission: the system prompt shows (once per run of the app) and the
 ///    fill stops with `.notTrusted`. The panel stays open.
 /// 2. A reprompt item asks for the master password (`ItemActions.withReprompt`).
-/// 3. Safety check 2: in a browser the tab URL is read again now. When `pageMatches` is not
-///    `.matches`, or the URL cannot be read, the user confirms the site (`FillConfirming`).
+/// 3. Safety check 2: in a browser (`.other` too) the tab URL is read again now. When
+///    `pageMatches` is not `.matches`, or the URL cannot be read, the user confirms the site
+///    (`FillConfirming`). After a yes the URL is read once more: when its host is not the
+///    host the prompt showed and the page does not match, the fill stops (`.targetChanged`).
 /// 4. The values are read with `reveal(..., purpose: .fill)` (the TOTP code with `totp`).
 /// 5. The panel hides. Safety check 1: for at most `frontWait` the front app is read every
 ///    `frontPollInterval`. When the target's pid does not come to the front (or the panel
-///    still has the keyboard), nothing is sent: `.targetChanged`.
-/// 6. The focused field is read, `FillPlan` makes the steps and `runFill` sends them.
+///    still has the keyboard), nothing is sent: `.targetChanged`. In the same poll the fill
+///    waits, for at most `modifierWait`, until no modifier key is down (`.modifierHeld`).
+/// 6. The focused field is read. In a browser a field that cannot be read stops the fill
+///    (`.focusUnknown`). `FillPlan` makes the steps and `runFill` sends them. There is no
+///    suspension point between the last poll of step 5 and the first event.
 /// 7. The values are dropped, the use is recorded and, when the setting is on and the item
 ///    has TOTP, the code is copied (the clipboard clears it later).
 ///
@@ -52,6 +57,8 @@ final class FillController {
     /// The longest wait for the target app to be front after the panel hid.
     static let frontWait: Duration = .milliseconds(500)
     static let frontPollInterval: Duration = .milliseconds(10)
+    /// The longest wait for the modifier keys of the shortcut to be released.
+    static let modifierWait: Duration = .seconds(1)
 
     private let appState: AppState
     private let actions: ItemActions
@@ -162,7 +169,11 @@ final class FillController {
 
         // 3. Safety check 2: the page, read again now.
         if target.browser != nil {
-            guard await pageIsConfirmed(item, target: target) else { return .cancelled }
+            switch await checkPage(item, target: target) {
+            case .confirmed: break
+            case .declined: return .cancelled
+            case .changed: return .stopped(.targetChanged)
+            }
         }
         // The user closed the panel meanwhile (Esc, a click in another app): no fill.
         guard isPanelVisible() else { return .cancelled }
@@ -176,10 +187,13 @@ final class FillController {
 
         // 5. Safety check 1: the target app is front again.
         hidePanel()
-        guard await targetIsFront(target.pid) else { return .stopped(.targetChanged) }
+        if let error = await waitForTarget(target.pid) { return .stopped(error) }
 
-        // 6. The steps.
-        let focused = driver.focusedField(pid: target.pid)
+        // 6. The steps. No `await` from here to the last event.
+        let focused = driver.focusedField(pid: target.pid, browser: target.browser)
+        // A web page's field that cannot be read may be a password field: username, Tab,
+        // password would put the password into the next control.
+        if target.browser != nil, focused == .unknown { return .stopped(.focusUnknown) }
         guard let steps = FillPlan.steps(mode: mode, focused: focused, hasUsername: hasUsername) else {
             return .stopped(.needsPasswordField)
         }
@@ -219,9 +233,22 @@ final class FillController {
         }
     }
 
-    /// Safety check 2. True when the tab's page matches the item, or the user confirmed the
-    /// site. The prompt names the host of the page read now, or none when it was not read.
-    private func pageIsConfirmed(_ item: ItemRef, target: FillTarget) async -> Bool {
+    /// The result of safety check 2.
+    private enum PageCheck {
+        /// The page matches, or the user confirmed it and it did not change.
+        case confirmed
+        /// The user said no, or the match could not be read (the notice says why).
+        case declined
+        /// The page changed while the prompt was open.
+        case changed
+    }
+
+    /// Safety check 2. The page read now matches the item, or the user confirms the site.
+    /// The prompt names the host of the page read now, or none when it was not read. The
+    /// user takes seconds to answer and the page keeps running: after a yes the URL is read
+    /// again, and the fill goes on only when the host is the host the prompt showed (no
+    /// host both times for "unknown site"), or when the new page matches.
+    private func checkPage(_ item: ItemRef, target: FillTarget) async -> PageCheck {
         let url = await contextReader.pageURL(for: target)
         if let url {
             let match: PageMatch
@@ -229,23 +256,43 @@ final class FillController {
                 match = try vault.pageMatches(item, pageURL: url.absoluteString)
             } catch {
                 model.showNotice(error.message)
-                return false
+                return .declined
             }
-            if match == .matches { return true }
+            if match == .matches { return .confirmed }
         }
-        let host = url?.host(percentEncoded: false).flatMap { $0.isEmpty ? nil : $0 }
-        return await confirmer.confirm(host: host)
+        let host = Self.host(of: url)
+        guard await confirmer.confirm(host: host) else { return .declined }
+
+        let now = await contextReader.pageURL(for: target)
+        if Self.host(of: now) == host { return .confirmed }
+        // A page that cannot be matched (an error too) counts as a changed page.
+        if let now, (try? vault.pageMatches(item, pageURL: now.absoluteString)) == .matches {
+            return .confirmed
+        }
+        return .changed
     }
 
-    /// Safety check 1. True when `pid` is the front app and the panel does not have the
-    /// keyboard, read up to `frontWait`.
-    private func targetIsFront(_ pid: pid_t) async -> Bool {
-        let attempts = Int(Self.frontWait / Self.frontPollInterval)
+    /// The host of `url`, or `nil` when there is no URL or no host.
+    private static func host(of url: URL?) -> String? {
+        url?.host(percentEncoded: false).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// Safety check 1 and the key release, in one poll every `frontPollInterval`:
+    /// - `pid` must be the front app and the panel must not have the keyboard, within
+    ///   `frontWait`, else `.targetChanged`.
+    /// - No modifier key may be down, within `modifierWait`, else `.modifierHeld`.
+    /// `nil` when both hold in the same poll.
+    private func waitForTarget(_ pid: pid_t) async -> FillError? {
+        let frontAttempts = Int(Self.frontWait / Self.frontPollInterval)
+        let attempts = Int(Self.modifierWait / Self.frontPollInterval)
         for attempt in 0...attempts {
-            if frontmost.frontmostPid() == pid, !isPanelKey() { return true }
-            if attempt < attempts { await sleep(Self.frontPollInterval) }
+            let front = frontmost.frontmostPid() == pid && !isPanelKey()
+            if front, !driver.modifiersHeld { return nil }
+            if !front, attempt >= frontAttempts { return .targetChanged }
+            if attempt == attempts { return front ? .modifierHeld : .targetChanged }
+            await sleep(Self.frontPollInterval)
         }
-        return false
+        return .targetChanged
     }
 
     private func report(_ outcome: FillOutcome) {

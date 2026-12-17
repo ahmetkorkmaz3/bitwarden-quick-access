@@ -5,8 +5,10 @@ import Foundation
 @MainActor
 final class FakeContextReader: ContextReading {
     var target: FillTarget?
-    /// What `pageURL(for:)` returns.
+    /// What `pageURL(for:)` returns once `urls` is empty.
     var url: URL?
+    /// What the next calls of `pageURL(for:)` return, in order, before `url`.
+    var urls: [URL?] = []
     private(set) var frontmostCalls = 0
     private(set) var pageURLRequests: [FillTarget] = []
 
@@ -22,6 +24,6 @@ final class FakeContextReader: ContextReading {
 
     func pageURL(for target: FillTarget) async -> URL? {
         pageURLRequests.append(target)
-        return url
+        return urls.isEmpty ? url : urls.removeFirst()
     }
 }

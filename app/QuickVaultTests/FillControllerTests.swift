@@ -420,6 +420,157 @@ final class FillControllerTests: XCTestCase {
         XCTAssertEqual(hideCalls, 0)
     }
 
+    // MARK: Final review fixes (R9-R12)
+
+    /// R9: the page changes while the site prompt is open. The URL is read again after the
+    /// user confirms. The new host is not the confirmed host and does not match: nothing is
+    /// sent.
+    func testPageChangedDuringPromptStops() async {
+        setUpController(target: Self.safari)
+        reader.urls = [URL(string: "https://a.example/login"), URL(string: "https://b.example.net/login")]
+        vault.pageMatchResult = .noMatch
+        confirmer.answer = true
+
+        let outcome = await controller.fill(item, mode: .login, target: Self.safari)
+
+        XCTAssertEqual(outcome, .stopped(.targetChanged))
+        XCTAssertEqual(confirmer.hosts, ["a.example"])
+        XCTAssertEqual(reader.pageURLRequests.count, 2)
+        XCTAssertEqual(driver.calls, [])
+        XCTAssertEqual(hideCalls, 0)
+        XCTAssertTrue(fillReveals.isEmpty)
+        XCTAssertEqual(model.notice, FillError.targetChanged.message)
+    }
+
+    /// R9: the page read after the prompt has the confirmed host: the fill goes on.
+    func testConfirmedHostStillShownFills() async {
+        setUpController(target: Self.safari)
+        reader.urls = [URL(string: "https://a.example/login"), URL(string: "https://a.example/other")]
+        vault.pageMatchResult = .noMatch
+        confirmer.answer = true
+
+        let outcome = await controller.fill(item, mode: .login, target: Self.safari)
+
+        XCTAssertEqual(outcome, .filled)
+        XCTAssertEqual(reader.pageURLRequests.count, 2)
+        XCTAssertEqual(driver.calls, [.focused, .type("user-1"), .press(.tab), .type("pass-1")])
+    }
+
+    /// R9: the URL could not be read for the prompt, and then the page became a matching
+    /// page: the fill goes on.
+    func testUnknownSiteThenMatchingPageFills() async {
+        setUpController(target: Self.safari)
+        reader.urls = [nil, URL(string: "https://example.com/login")]
+        vault.pageMatchResult = .matches
+        confirmer.answer = true
+
+        let outcome = await controller.fill(item, mode: .login, target: Self.safari)
+
+        XCTAssertEqual(outcome, .filled)
+        XCTAssertEqual(confirmer.hosts, [nil])
+    }
+
+    /// R9: the prompt said "unknown site", and then a page that does not match loaded.
+    func testUnknownSiteThenOtherPageStops() async {
+        setUpController(target: Self.safari)
+        reader.urls = [nil, URL(string: "https://b.example.net/login")]
+        vault.pageMatchResult = .noMatch
+        confirmer.answer = true
+
+        let outcome = await controller.fill(item, mode: .login, target: Self.safari)
+
+        XCTAssertEqual(outcome, .stopped(.targetChanged))
+        XCTAssertEqual(driver.calls, [])
+    }
+
+    /// R10: a browser that is not in the list (`.other`) always asks ("unknown site"), and
+    /// after a yes it types every value (no Accessibility write).
+    func testOtherBrowserAlwaysAsks() async {
+        let other = FillTarget(
+            pid: 5151, bundleId: "com.example.browser", appName: "Browser", browser: .other)
+        setUpController(target: other)
+        reader.url = nil
+        vault.pageMatchResult = .matches
+
+        let declined = await controller.fill(item, mode: .login, target: other)
+
+        XCTAssertEqual(declined, .cancelled)
+        XCTAssertEqual(confirmer.hosts, [nil])
+        XCTAssertEqual(driver.calls, [])
+
+        confirmer.answer = true
+        let outcome = await controller.fill(item, mode: .login, target: other)
+
+        XCTAssertEqual(outcome, .filled)
+        XCTAssertEqual(confirmer.hosts, [nil, nil])
+        XCTAssertEqual(driver.calls, [.focused, .type("user-1"), .press(.tab), .type("pass-1")])
+    }
+
+    /// R11: the keys of the shortcut are still down after the panel hid. The fill waits
+    /// until they are released, then types.
+    func testWaitsForModifierRelease() async {
+        setUpController()
+        driver.modifiersHeldReads = 3
+
+        let outcome = await controller.fill(item, mode: .login, target: Self.nativeApp)
+
+        XCTAssertEqual(outcome, .filled)
+        XCTAssertEqual(driver.modifierReads, 4)
+        XCTAssertEqual(sleeps.count, 3)
+        XCTAssertTrue(sleeps.allSatisfy { $0 == .milliseconds(10) })
+        XCTAssertEqual(driver.calls, [.focused, .setValue("user-1"), .type("user-1"), .press(.tab), .type("pass-1")])
+    }
+
+    /// R11: the keys are never released: after 1 s the fill stops, and nothing is sent.
+    func testModifierHeldStops() async {
+        setUpController()
+        driver.modifiersAlwaysHeld = true
+
+        let outcome = await controller.fill(item, mode: .login, target: Self.nativeApp)
+
+        XCTAssertEqual(outcome, .stopped(.modifierHeld))
+        XCTAssertFalse(driver.sentAnything)
+        XCTAssertEqual(driver.calls, [])
+        // The wait is bounded: 1 s in steps of 10 ms.
+        XCTAssertEqual(sleeps.count, 100)
+        XCTAssertTrue(sleeps.allSatisfy { $0 == .milliseconds(10) })
+        XCTAssertEqual(messages, [FillError.modifierHeld.message])
+        XCTAssertTrue(vault.recordedUses.isEmpty)
+    }
+
+    /// R12: in any browser a focus that is not known stops the fill: the password could
+    /// otherwise go into the wrong field.
+    func testBrowserUnknownFocusStops() async {
+        for kind: Browser in [.safari, .chromium, .firefox, .other] {
+            let target = FillTarget(pid: 6262, bundleId: "com.example.b", appName: "B", browser: kind)
+            setUpController(target: target)
+            vault.pageMatchResult = .matches
+            confirmer.answer = true
+            driver.focused = .unknown
+
+            let outcome = await controller.fill(item, mode: .login, target: target)
+
+            XCTAssertEqual(outcome, .stopped(.focusUnknown), "\(kind)")
+            XCTAssertEqual(driver.calls, [.focused], "\(kind)")
+            XCTAssertEqual(driver.focusBrowsers, [kind], "\(kind)")
+            XCTAssertEqual(messages, [FillError.focusUnknown.message], "\(kind)")
+            XCTAssertTrue(vault.recordedUses.isEmpty, "\(kind)")
+        }
+    }
+
+    /// R12: a native app keeps the old rule: an unknown focus gets username, Tab, password.
+    func testNativeUnknownFocusStillFills() async {
+        setUpController()
+        driver.focused = .unknown
+
+        let outcome = await controller.fill(item, mode: .login, target: Self.nativeApp)
+
+        XCTAssertEqual(outcome, .filled)
+        XCTAssertEqual(driver.focusBrowsers, [nil])
+        XCTAssertEqual(
+            driver.calls, [.focused, .setValue("user-1"), .type("user-1"), .press(.tab), .type("pass-1")])
+    }
+
     /// A value that cannot be read shows its message in the panel and fills nothing.
     func testRevealErrorFillsNothing() async {
         setUpController()

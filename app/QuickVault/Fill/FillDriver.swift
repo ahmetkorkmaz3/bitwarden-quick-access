@@ -5,8 +5,10 @@ import Foundation
 /// Reads the focused field of another app and sends text and keys to it.
 @MainActor
 protocol FillDriving {
-    /// The kind of the field that has the focus in the app with `pid`.
-    func focusedField(pid: pid_t) -> FocusedField
+    /// The kind of the field that has the focus in the app with `pid`. `browser` is the
+    /// target's browser kind: a Chromium browser is first told to build its web content
+    /// accessibility tree.
+    func focusedField(pid: pid_t, browser: Browser?) -> FocusedField
     /// Sets the value of the focused field with Accessibility. False when that fails.
     /// On false the field keeps its old value: a caller can then type the text without
     /// a double entry. The system driver reads the old value first, and when the app
@@ -18,6 +20,9 @@ protocol FillDriving {
     func press(_ key: FillKey) throws(FillError)
     /// True when secure keyboard entry is on: typed keys would not arrive.
     var secureInputOn: Bool { get }
+    /// True while Command, Option, Control or Shift is down. A fill waits until it is false:
+    /// the system could apply a held key to the typed text (⌘W, ⌘Tab).
+    var modifiersHeld: Bool { get }
 }
 
 /// The `FillDriving` of the app: Accessibility and `CGEvent`.
@@ -31,12 +36,29 @@ final class SystemFillDriver: FillDriving {
     /// The longest wait for an answer from the target app, in seconds.
     private static let axTimeout: Float = 0.5
 
+    /// The modifier keys that must be up before a fill types.
+    private static let modifierFlags: CGEventFlags = [
+        .maskCommand, .maskAlternate, .maskControl, .maskShift,
+    ]
+    /// The Chromium attribute that turns on the web content accessibility tree for a client
+    /// that is not a screen reader.
+    private static let manualAccessibility = "AXManualAccessibility"
+
     private static let tabKey: CGKeyCode = 48
     private static let returnKey: CGKeyCode = 36
 
     init() {}
 
-    func focusedField(pid: pid_t) -> FocusedField {
+    func focusedField(pid: pid_t, browser: Browser?) -> FocusedField {
+        if browser == .chromium {
+            // Chrome, Edge, Brave and Arc build the web page's tree only for an assistive
+            // client. Without it the focus reads as the web area (`.unknown`). Other apps
+            // refuse the attribute: the result does not matter.
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, Self.axTimeout)
+            _ = AXUIElementSetAttributeValue(
+                app, Self.manualAccessibility as CFString, kCFBooleanTrue)
+        }
         guard let element = focusedElement(pid: pid) else { return .unknown }
         if stringAttribute(element, kAXSubroleAttribute) == "AXSecureTextField" { return .secure }
         switch stringAttribute(element, kAXRoleAttribute) {
@@ -65,7 +87,8 @@ final class SystemFillDriver: FillDriving {
     }
 
     func type(_ text: String) throws(FillError) {
-        guard let source = CGEventSource(stateID: .hidSystemState) else { throw .typingFailed }
+        // A private state: the keys the user still holds do not seed the events' flags.
+        guard let source = CGEventSource(stateID: .privateState) else { throw .typingFailed }
         let chunks = Self.chunks(of: text)
         for (index, chunk) in chunks.enumerated() {
             // This blocks the main actor for 3 ms a chunk: small for a login value.
@@ -87,7 +110,7 @@ final class SystemFillDriver: FillDriving {
     }
 
     func press(_ key: FillKey) throws(FillError) {
-        guard let source = CGEventSource(stateID: .hidSystemState) else { throw .typingFailed }
+        guard let source = CGEventSource(stateID: .privateState) else { throw .typingFailed }
         let code = switch key {
         case .tab: Self.tabKey
         case .returnKey: Self.returnKey
@@ -103,6 +126,10 @@ final class SystemFillDriver: FillDriving {
 
     var secureInputOn: Bool {
         IsSecureEventInputEnabled()
+    }
+
+    var modifiersHeld: Bool {
+        !CGEventSource.flagsState(.combinedSessionState).intersection(Self.modifierFlags).isEmpty
     }
 
     // MARK: - Helpers

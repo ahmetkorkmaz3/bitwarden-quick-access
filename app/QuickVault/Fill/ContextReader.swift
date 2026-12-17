@@ -32,13 +32,37 @@ final class SystemContextReader: ContextReading {
     private nonisolated static let queue = DispatchQueue(
         label: "org.quickvault.QuickVault.context", qos: .userInitiated)
 
-    private let frontmostApp: () -> NSRunningApplication?
+    /// The bundle paths of the apps that can open `https` URLs, read once per run of the app.
+    /// A `static let` is set up once and is safe to read from any thread.
+    private nonisolated static let systemWebBrowserPaths: Set<String> = {
+        guard let probe = URL(string: "https://example.com") else { return [] }
+        return Set(NSWorkspace.shared.urlsForApplications(toOpen: probe).map {
+            $0.standardizedFileURL.path
+        })
+    }()
 
-    /// - Parameter frontmostApp: the frontmost app. The tests replace it.
-    init(frontmostApp: @escaping () -> NSRunningApplication? = {
-        NSWorkspace.shared.frontmostApplication
-    }) {
+    private let frontmostApp: () -> NSRunningApplication?
+    private let webBrowserPaths: () -> Set<String>
+
+    /// - Parameters:
+    ///   - frontmostApp: the frontmost app. The tests replace it.
+    ///   - webBrowserPaths: the bundle paths of the apps that open `https` URLs. The tests
+    ///     replace it. The default reads the system list once per run of the app.
+    init(
+        frontmostApp: @escaping () -> NSRunningApplication? = {
+            NSWorkspace.shared.frontmostApplication
+        },
+        webBrowserPaths: (() -> Set<String>)? = nil
+    ) {
         self.frontmostApp = frontmostApp
+        if let webBrowserPaths {
+            self.webBrowserPaths = webBrowserPaths
+        } else {
+            self.webBrowserPaths = { Self.systemWebBrowserPaths }
+            // Read the list now, off the main thread, so that the first panel show does not
+            // wait for it (50 ms budget). A show before the read ends waits for it.
+            DispatchQueue.global(qos: .utility).async { _ = Self.systemWebBrowserPaths }
+        }
     }
 
     func frontmostTarget() -> FillTarget? {
@@ -49,24 +73,35 @@ final class SystemContextReader: ContextReading {
         let bundleId = app.bundleIdentifier
         return FillTarget(
             pid: app.processIdentifier, bundleId: bundleId, appName: app.localizedName,
-            browser: bundleId.flatMap(Browser.kind(bundleId:)))
+            browser: browser(of: app))
+    }
+
+    /// The listed browser kind of `app`, else `.other` when it opens `https` URLs (a browser
+    /// that is not in the list: a fill always asks), else `nil` (a native app).
+    private func browser(of app: NSRunningApplication) -> Browser? {
+        if let bundleId = app.bundleIdentifier, let kind = Browser.kind(bundleId: bundleId) {
+            return kind
+        }
+        guard let path = app.bundleURL?.standardizedFileURL.path else { return nil }
+        return webBrowserPaths().contains(path) ? .other : nil
     }
 
     func pageURL(for target: FillTarget) async -> URL? {
-        // The bundle id goes into the script only when it is one of the known browsers.
+        // The bundle id goes into the script only when it is one of the listed browsers. An
+        // `.other` browser is never in the list: its URL is not read.
         guard let bundleId = target.bundleId, let browser = Browser.kind(bundleId: bundleId)
         else { return nil }
         let pid = target.pid
         let raw: String?
         switch browser {
         case .safari:
-            raw = await Self.run(Self.appleScript(
-                "tell application id \"\(bundleId)\" to return URL of front document"))
+            raw = await Self.run(Self.appleScript(bundleId: bundleId, "URL of front document"))
         case .chromium:
-            raw = await Self.run(Self.appleScript(
-                "tell application id \"\(bundleId)\" to return URL of active tab of front window"))
+            raw = await Self.run(Self.appleScript(bundleId: bundleId, "URL of active tab of front window"))
         case .firefox:
             raw = await Self.run { Self.firefoxAddress(pid: pid) }
+        case .other:
+            return nil
         }
         return raw.flatMap { Self.webURL(from: $0, addsScheme: browser == .firefox) }
     }
@@ -115,10 +150,19 @@ final class SystemContextReader: ContextReading {
         }
     }
 
-    /// A job that runs `source` with `NSAppleScript` and returns its string result, or `nil`
-    /// on any error (the error is not logged: it may name the page).
-    private nonisolated static func appleScript(_ source: String) -> @Sendable () -> String? {
-        {
+    /// A job that asks the app `bundleId` for `query` with `NSAppleScript` and returns the
+    /// string result, or `nil` on any error (the error is not logged: it may name the page).
+    /// The script gives up after 1 s, so that a browser that does not answer cannot keep the
+    /// serial queue busy (the default Apple Event timeout is 120 s).
+    private nonisolated static func appleScript(
+        bundleId: String, _ query: String
+    ) -> @Sendable () -> String? {
+        let source = """
+            with timeout of 1 second
+            tell application id "\(bundleId)" to return \(query)
+            end timeout
+            """
+        return {
             var error: NSDictionary?
             guard let script = NSAppleScript(source: source) else { return nil }
             let result = script.executeAndReturnError(&error)
