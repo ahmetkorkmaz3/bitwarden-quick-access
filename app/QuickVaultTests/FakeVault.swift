@@ -42,6 +42,15 @@ final class FakeVault: VaultAPI {
     private(set) var timeoutMinutes: UInt32?
     private(set) var touchCalls = 0
 
+    /// Makes the user key that `exportUserKey` returns (Touch ID enrollment). It runs on each
+    /// call, so the caller gets its own buffer. `nil`: `exportUserKey` throws `locked`.
+    var exportUserKeyHandler: ((String) -> Data)?
+    /// The user key bytes that `unlockUserKey` and `verifyUserKey` accept, per account.
+    var acceptedUserKeys: [String: [UInt8]] = [:]
+    /// The accounts of the `unlockUserKey` and `verifyUserKey` calls, in order.
+    private(set) var unlockUserKeyCalls: [String] = []
+    private(set) var verifyUserKeyCalls: [String] = []
+
     init(accounts: [AccountView] = []) {
         self.accountList = accounts
     }
@@ -117,7 +126,13 @@ final class FakeVault: VaultAPI {
     }
 
     func unlockUserKey(accountId: String, key: Data) throws(UserFacingError) {
-        throw .invalidCredentials
+        unlockUserKeyCalls.append(accountId)
+        guard let accepted = acceptedUserKeys[accountId], accepted == Array(key) else {
+            throw .invalidCredentials
+        }
+        if let index = accountList.firstIndex(where: { $0.id == accountId }) {
+            accountList[index].unlocked = true
+        }
     }
 
     func verifyPassword(accountId: String, password: String) async throws(UserFacingError) {
@@ -127,10 +142,17 @@ final class FakeVault: VaultAPI {
     }
 
     func verifyUserKey(accountId: String, key: Data) throws(UserFacingError) {
-        throw .invalidCredentials
+        verifyUserKeyCalls.append(accountId)
+        guard let accepted = acceptedUserKeys[accountId], accepted == Array(key) else {
+            throw .invalidCredentials
+        }
+        grantedAccounts.insert(accountId)
     }
 
-    func exportUserKey(accountId: String) throws(UserFacingError) -> Data { throw .locked }
+    func exportUserKey(accountId: String) throws(UserFacingError) -> Data {
+        guard let exportUserKeyHandler else { throw .locked }
+        return exportUserKeyHandler(accountId)
+    }
 
     func sync(accountId: String) async throws(UserFacingError) -> SyncReport {
         syncedAccountIds.append(accountId)

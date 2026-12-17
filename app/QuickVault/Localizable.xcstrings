@@ -2006,6 +2006,42 @@
           }
         }
       }
+    },
+    "unlock your vault" : {
+      "comment" : "Touch ID prompt reason. macOS shows it after the app name, e.g. 'QuickVault is trying to unlock your vault.'",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "unlock your vault"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kasanızın kilidini açmak"
+          }
+        }
+      }
+    },
+    "use a protected item" : {
+      "comment" : "Touch ID prompt reason for the master password reprompt. macOS shows it after the app name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "use a protected item"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "korumalı bir öğeyi kullanmak"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

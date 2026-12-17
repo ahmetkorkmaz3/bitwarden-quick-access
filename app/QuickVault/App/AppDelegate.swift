@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// Starts the app: opens the store, builds `AppState` and puts the item in the menu bar.
 @MainActor
@@ -8,6 +9,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelController: PanelController?
     private var clipboard: Clipboard?
     private var itemActions: ItemActions?
+    /// Touch ID unlock and reprompt. The unlock window (Task 10) calls `enroll(account:)`
+    /// after a master password unlock and `unlock(account:)` for a locked account.
+    private(set) var biometricUnlock: BiometricUnlock?
+    private var settingsObservation: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // The unit tests run inside the app (hosted tests). They build their own state with a
@@ -35,7 +40,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController = panel
         state.onOpenPanel = { [weak panel] in panel?.toggle() }
         state.onHotkey = { [weak panel] in panel?.toggle() }
-        installItemActions(state: state, panel: panel)
+        let biometric = BiometricUnlock(vault: vault, settings: { [weak state] in state?.settings ?? Settings() })
+        biometricUnlock = biometric
+        // Touch ID off in the settings removes every entry at once.
+        settingsObservation = state.$settings.sink { [weak biometric] settings in
+            biometric?.settingsDidChange(settings)
+        }
+        installItemActions(state: state, panel: panel, biometric: biometric)
         // A failure leaves the app running: the menu shows it and still opens the panel.
         state.registerHotkey()
 
@@ -53,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The item actions of the panel: the clipboard, the reprompt window (a child of the
     /// panel), the large type window and the "Copied" note.
-    private func installItemActions(state: AppState, panel: PanelController) {
+    private func installItemActions(state: AppState, panel: PanelController, biometric: any BiometricVerifier) {
         let clipboard = Clipboard(pasteboard: .general, clock: SystemClock())
         self.clipboard = clipboard
 
@@ -61,8 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         promptWindow.onClose = { [weak panel] lostKey in panel?.auxiliaryWindowDidClose(lostKey: lostKey) }
         let reprompt = RepromptPrompt(
             settings: { [weak state] in state?.settings ?? Settings() },
-            // Task 9 replaces it with the Touch ID verifier.
-            biometric: NoBiometricVerifier(),
+            biometric: biometric,
             askPassword: { [weak state, weak panel] accountId in
                 guard let state, let panel else { return false }
                 let email = state.accounts.first { $0.id == accountId }?.email ?? ""
