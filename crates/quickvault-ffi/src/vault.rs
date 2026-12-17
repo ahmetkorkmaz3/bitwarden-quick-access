@@ -412,6 +412,14 @@ impl Vault {
         self.manager().set_timeout(minutes);
     }
 
+    /// The shortest lock timeout, in minutes, that the account's organization policies
+    /// allow. `None` when the account is locked or unknown, or when no policy applies.
+    pub fn policy_timeout_minutes(&self, account_id: String) -> Option<u32> {
+        let id = account_uuid(&account_id).ok()?;
+        let limit = self.manager().policy_max_timeout(id)?;
+        Some(u32::try_from(limit.as_secs() / 60).unwrap_or(u32::MAX))
+    }
+
     /// Takes the session of a finished login of the same user (for example after
     /// `SessionExpired`). Make the login with `Login::for_account`: it must use the
     /// account's own server, device id and client id.
@@ -1009,6 +1017,20 @@ mod resume_tests {
             sync.await.unwrap(),
             Err(VaultError::Server { status: 500, .. })
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn policy_timeout_minutes_is_none_without_a_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = seed(dir.path(), Region::Us);
+        let v = Vault::new(dir.path().to_string_lossy().into_owned()).unwrap();
+        assert_eq!(v.policy_timeout_minutes(id.to_string()), None, "Locked");
+        v.unlock_password(id.to_string(), PASSWORD.into())
+            .await
+            .unwrap();
+        assert_eq!(v.policy_timeout_minutes(id.to_string()), None, "No policy");
+        assert_eq!(v.policy_timeout_minutes("not-a-uuid".into()), None);
+        assert_eq!(v.policy_timeout_minutes(Uuid::nil().to_string()), None);
     }
 
     fn is_unlocked(v: &Vault, id: &str) -> bool {

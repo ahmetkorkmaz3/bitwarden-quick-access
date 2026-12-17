@@ -527,6 +527,12 @@ impl AccountManager {
         self.timeout_minutes = minutes;
     }
 
+    /// The longest lock timeout the account's organization policies allow. `None` when the
+    /// account is locked, unknown, or no policy applies.
+    pub fn policy_max_timeout(&self, id: Uuid) -> Option<Duration> {
+        self.account(id).ok().and_then(Account::policy_max_timeout)
+    }
+
     /// User activity: restarts the idle timer of every unlocked account.
     pub fn touch(&mut self) {
         let now = self.clock.now_unix();
@@ -1127,6 +1133,43 @@ mod tests {
         let mut want = vec![b.header.account_id, c.header.account_id];
         want.sort();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn policy_max_timeout_is_per_unlocked_account() {
+        let f = Fixture::new();
+        let store = f.store();
+        let a = seed(
+            &store,
+            "a@example.test",
+            1,
+            Region::Us,
+            &[(0xa1, "A")],
+            Some(5),
+        );
+        let c = seed(
+            &store,
+            "c@example.test",
+            3,
+            Region::Us,
+            &[(0xc1, "C")],
+            None,
+        );
+        let mut m = f.manager();
+        let (a_id, c_id) = (a.header.account_id, c.header.account_id);
+        assert_eq!(
+            m.policy_max_timeout(a_id),
+            None,
+            "Locked: no policy is known"
+        );
+        unlock(&mut m, &store, &a);
+        unlock(&mut m, &store, &c);
+        assert_eq!(
+            m.policy_max_timeout(a_id),
+            Some(Duration::from_secs(5 * 60))
+        );
+        assert_eq!(m.policy_max_timeout(c_id), None);
+        assert_eq!(m.policy_max_timeout(Uuid::nil()), None);
     }
 
     #[test]
