@@ -30,7 +30,14 @@ rm -rf build/QuickVault.app
 cp -R build/dd/Build/Products/Release/QuickVault.app build/QuickVault.app
 
 # The certificate is untrusted, so do not use "find-identity -v".
-if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$IDENTITY\""; then
+# shellcheck source=scripts/signing/identity-lib.sh
+. scripts/signing/identity-lib.sh
+COUNT="$(security find-identity -p codesigning 2>/dev/null | qv_identity_count "$IDENTITY")"
+if [ "$COUNT" -gt 1 ]; then
+  echo "error: $COUNT identities named \"$IDENTITY\" exist. The name is ambiguous." >&2
+  echo "Delete the extra certificates in Keychain Access, then build again." >&2
+  exit 1
+elif [ "$COUNT" -eq 1 ]; then
   scripts/sign-app.sh "$IDENTITY" build/QuickVault.app
 else
   echo "signing identity not found, the app stays ad-hoc signed"

@@ -15,7 +15,19 @@ if [ "$#" -ne 1 ]; then
   exit 2
 fi
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=scripts/signing/identity-lib.sh
+. "$HERE/identity-lib.sh"
+
+# Do not use "find-identity -v": the certificate is untrusted.
+if [ "$(security find-identity -p codesigning | qv_identity_count "$CN")" -gt 0 ]; then
+  echo "error: a certificate named \"$CN\" already exists in your keychains." >&2
+  echo "A second certificate changes the app signature and breaks updates." >&2
+  echo "Keep using the old certificate, or delete it in Keychain Access first." >&2
+  exit 1
+fi
+
+ROOT="$(cd "$HERE/../.." && pwd -P)"
 mkdir -p "$1"
 OUT_DIR="$(cd "$1" && pwd -P)"
 case "$OUT_DIR/" in
