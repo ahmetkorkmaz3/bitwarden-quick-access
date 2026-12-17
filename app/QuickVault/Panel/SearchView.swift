@@ -21,8 +21,6 @@ struct SearchView: View {
             Divider()
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
-            FooterHintsView(hints: model.footerHints)
         }
         .frame(width: SearchPanel.size.width, height: SearchPanel.size.height)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))

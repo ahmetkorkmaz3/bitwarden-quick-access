@@ -87,13 +87,6 @@ struct NoticeAction {
     let perform: @MainActor () -> Void
 }
 
-/// One hint of the footer: the keys and what they do.
-struct FooterHint: Equatable, Identifiable {
-    let keys: String
-    let title: String
-    var id: String { keys }
-}
-
 /// The state of the search panel: the query, the result rows, the selection and the detail
 /// of the selected item.
 ///
@@ -134,10 +127,15 @@ final class SearchModel: ObservableObject {
         didSet {
             if query != oldValue {
                 userMoved = true
+                closeOverlay()
                 runSearch(waits: false)
             }
         }
     }
+    /// The action menu or the shortcut list over the panel (Plan 6).
+    @Published private(set) var overlay: PanelOverlay = .none
+    /// The selected entry of the action menu.
+    @Published private(set) var actionSelection = 0
     @Published private(set) var rows: [ItemRow] = []
     /// The selected result row (`ready`) or unlock row (`allLocked`).
     @Published private(set) var selection = 0
@@ -310,6 +308,7 @@ final class SearchModel: ObservableObject {
         clearSearchPending()
         clearValues()
         clearNotice()
+        closeOverlay()
         focus = .list
         if selectedField != 0 { selectedField = 0 }
     }
@@ -382,6 +381,7 @@ final class SearchModel: ObservableObject {
             rows = []
         }
         clearSearchPending()
+        closeOverlay()
         select(0, reload: reload)
         if isDetailOpen { closeDetail() }
         if selectedField != 0 { selectedField = 0 }
@@ -518,7 +518,9 @@ final class SearchModel: ObservableObject {
 
     func moveUp() {
         userMoved = true
-        if focus == .detail {
+        if overlay == .actions {
+            actionSelection = max(actionSelection - 1, 0)
+        } else if focus == .detail {
             selectedField = max(selectedField - 1, 0)
         } else if selection > 0 {
             select(selection - 1)
@@ -527,7 +529,9 @@ final class SearchModel: ObservableObject {
 
     func moveDown() {
         userMoved = true
-        if focus == .detail {
+        if overlay == .actions {
+            actionSelection = min(actionSelection + 1, max(actions.count - 1, 0))
+        } else if focus == .detail {
             selectedField = min(selectedField + 1, max((detail?.fields.count ?? 0) - 1, 0))
         } else if selection < rowCount - 1 {
             select(selection + 1)
@@ -582,6 +586,21 @@ final class SearchModel: ObservableObject {
     /// target app (`canFill`) is filled from the list. Otherwise the `defaultCopyField` is
     /// copied, or the focus moves to the detail.
     func performDefaultAction() {
+        switch overlay {
+        case .actions:
+            let list = actions
+            if list.indices.contains(actionSelection) {
+                performAction(list[actionSelection].kind)
+            } else {
+                closeOverlay()
+            }
+            return
+        case .shortcuts:
+            closeOverlay()
+            return
+        case .none:
+            break
+        }
         switch state {
         case .noAccounts:
             onAddAccountRequested()
@@ -594,12 +613,37 @@ final class SearchModel: ObservableObject {
                 return
             }
             if fill(.login) { return }
-            if let field = defaultCopyField {
-                copy(field, of: row)
+            if defaultCopyField != nil {
+                copyDefaultField()
             } else {
                 focusDetail()
             }
         }
+    }
+
+    /// Copies the field Enter copies from the list (`defaultCopyField`).
+    func copyDefaultField() {
+        guard let row = selectedRow, let field = defaultCopyField else { return }
+        copy(field, of: row)
+    }
+
+    // MARK: Overlays (Plan 6)
+
+    /// ⌘K: the action menu of the selected item.
+    func showActions() {
+        guard !actions.isEmpty else { return }
+        actionSelection = 0
+        overlay = .actions
+    }
+
+    /// ⌘/: the shortcut list.
+    func showShortcuts() {
+        overlay = .shortcuts
+    }
+
+    func closeOverlay() {
+        if overlay != .none { overlay = .none }
+        if actionSelection != 0 { actionSelection = 0 }
     }
 
     /// The field Enter copies from the list: a login's password (its username when the
@@ -628,6 +672,10 @@ final class SearchModel: ObservableObject {
     /// A ⌘ shortcut. True when the panel used it (an item is selected).
     @discardableResult
     func handle(_ shortcut: PanelShortcut) -> Bool {
+        if shortcut == .shortcuts {
+            showShortcuts()
+            return true
+        }
         guard let row = selectedRow else { return false }
         switch shortcut {
         case .copyPrimary:
@@ -656,7 +704,9 @@ final class SearchModel: ObservableObject {
             if row.hasTotp { fill(.totp) }
         case .showDetails:
             openDetail()
-        case .actions, .shortcuts, .unlock:
+        case .actions:
+            showActions()
+        case .shortcuts, .unlock:
             return false
         }
         return true
@@ -678,7 +728,7 @@ final class SearchModel: ObservableObject {
     private var targetField: FieldView? { currentField ?? primaryField }
 
     /// The password, or the main secret field of the item's type.
-    private var primaryField: FieldView? {
+    var primaryField: FieldView? {
         guard let detail else { return nil }
         let preferred: FieldKey? = switch detail.row.kind {
         case .login: .password
@@ -716,59 +766,5 @@ final class SearchModel: ObservableObject {
         if isHiddenByOrganization(field) { return String(localized: "Hidden by your organization") }
         if field.sensitivity == .plain { return plainValues[field.field] ?? Self.unavailable }
         return revealed[field.field] ?? Self.mask
-    }
-
-    // MARK: Footer
-
-    var footerHints: [FooterHint] {
-        let close = FooterHint(keys: "esc", title: String(localized: "Close"))
-        switch state {
-        case .noAccounts:
-            return [FooterHint(keys: "↩", title: String(localized: "Add account")), close]
-        case .allLocked:
-            return [
-                FooterHint(keys: "↑↓", title: String(localized: "Select")),
-                FooterHint(keys: "↩", title: String(localized: "Unlock")), close,
-            ]
-        case .ready:
-            guard let row = selectedRow else { return [close] }
-            if canFill { return fillFooterHints(row: row) + commonHints(row: row) }
-            let enter: String = if focus == .detail {
-                String(localized: "Copy")
-            } else {
-                switch defaultCopyField?.field {
-                case .password: String(localized: "Copy password")
-                case .username: String(localized: "Copy username")
-                case .cardNumber: String(localized: "Copy number")
-                default: String(localized: "Show details")
-                }
-            }
-            return [
-                FooterHint(keys: "↩", title: enter),
-                FooterHint(keys: "⌘C", title: String(localized: "Copy")),
-            ] + commonHints(row: row)
-        }
-    }
-
-    /// The hints after ↩ and ⌘C: the other copy keys, large type, URL, show/hide, the detail
-    /// and Esc.
-    private func commonHints(row: ItemRow) -> [FooterHint] {
-        var hints: [FooterHint] = []
-        if detail?.fields.contains(where: { $0.field == .username }) == true {
-            hints.append(FooterHint(keys: "⇧⌘C", title: String(localized: "Copy username")))
-        }
-        if row.hasTotp {
-            hints.append(FooterHint(keys: "⌥⌘C", title: String(localized: "Copy code")))
-        }
-        hints.append(FooterHint(keys: "⌘L", title: String(localized: "Large type")))
-        if detail?.uris.isEmpty == false {
-            hints.append(FooterHint(keys: "⌘O", title: String(localized: "Open URL")))
-        }
-        hints.append(FooterHint(keys: "⌘R", title: String(localized: "Show/Hide")))
-        hints.append(focus == .list
-            ? FooterHint(keys: "→", title: String(localized: "Details"))
-            : FooterHint(keys: "←", title: String(localized: "List")))
-        hints.append(FooterHint(keys: "esc", title: String(localized: "Close")))
-        return hints
     }
 }

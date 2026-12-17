@@ -366,14 +366,15 @@ final class SearchModelTests: XCTestCase {
         model.refresh()
 
         XCTAssertEqual(model.defaultCopyField?.field, .username)
-        XCTAssertEqual(model.footerHints.first, FooterHint(keys: "↩", title: String(localized: "Copy username")))
+        // Plan 6: the row hint takes the place of the footer.
+        XCTAssertEqual(model.rowHint, "↩ " + String(localized: "Copy username"))
         model.performDefaultAction()
         XCTAssertEqual(copies, [.username])
 
         // A login that allows the password: Enter and the footer say "Copy password".
         vault.details = [row.item: Self.loginDetail(row)]
         model.refresh()
-        XCTAssertEqual(model.footerHints.first, FooterHint(keys: "↩", title: String(localized: "Copy password")))
+        XCTAssertEqual(model.rowHint, "↩ " + String(localized: "Copy password"))
         model.performDefaultAction()
         XCTAssertEqual(copies, [.username, .password])
     }
@@ -872,25 +873,22 @@ extension SearchModelTests {
         XCTAssertEqual(noCopies(), [])
     }
 
-    func testFooterShowsFillHints() {
+    // Plan 6: the action menu and the row hint take the place of the footer hints.
+    func testRowHintInFillModeSaysFill() {
         let (model, _, _, _) = makeFillModel(target: Self.fillTarget)
-        let hints = model.footerHints
-        XCTAssertEqual(Array(hints.prefix(4)), [
-            FooterHint(keys: "↩", title: String(localized: "Fill")),
-            FooterHint(keys: "⌘↩", title: String(localized: "Fill and submit")),
-            FooterHint(keys: "⌥↩", title: String(localized: "Fill code")),
-            FooterHint(keys: "⌘C", title: String(localized: "Copy password")),
-        ])
+        XCTAssertEqual(model.rowHint, "↩ " + String(localized: "Fill"))
+        XCTAssertEqual(Array(model.actions.prefix(4)).map(\.keys), ["↩", "⌘↩", "⌥↩", "⌘C"])
+        XCTAssertEqual(model.actions[3].title, String(localized: "Copy password"))
 
-        // No TOTP: no code hint.
+        // No TOTP: no code action.
         model.moveDown()
-        XCTAssertFalse(model.footerHints.contains { $0.keys == "⌥↩" })
-        XCTAssertTrue(model.footerHints.contains { $0.keys == "⌘↩" })
+        XCTAssertFalse(model.actions.contains { $0.keys == "⌥↩" })
+        XCTAssertTrue(model.actions.contains { $0.keys == "⌘↩" })
 
-        // No target: the hints of Plan 3.
+        // No target: Enter copies, no fill action.
         let (noTarget, _, _, _) = makeFillModel(target: nil)
-        XCTAssertEqual(noTarget.footerHints.first, FooterHint(keys: "↩", title: String(localized: "Copy password")))
-        XCTAssertFalse(noTarget.footerHints.contains { $0.keys == "⌘↩" })
+        XCTAssertEqual(noTarget.rowHint, "↩ " + String(localized: "Copy password"))
+        XCTAssertFalse(noTarget.actions.contains { $0.keys == "⌘↩" })
     }
 
     /// A notice with a button stays until the panel hides.
