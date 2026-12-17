@@ -143,6 +143,9 @@ final class SearchModel: ObservableObject {
     var makeUnlockModel: ((AccountView?) -> UnlockModel)?
     /// The panel's unlock screen opened an account: the search field gets the keyboard.
     var onUnlockFinished: () -> Void = {}
+    /// An unlock attempt on the panel's unlock screen ended without an unlock (Touch ID
+    /// cancelled, a wrong password): the panel takes the keyboard back.
+    var onUnlockAttemptEnded: () -> Void = {}
     @Published private(set) var rows: [ItemRow] = []
     /// The selected result row (`ready`) or unlock row (`allLocked`).
     @Published private(set) var selection = 0
@@ -207,6 +210,7 @@ final class SearchModel: ObservableObject {
     private let clock: any ClockProtocol
     /// The item whose detail and values are loaded (`nil`: none).
     private var loadedItem: ItemRef?
+    private var unlockBusySubscription: AnyCancellable?
     private var accountsSubscription: AnyCancellable?
     private var vaultSubscription: AnyCancellable?
     /// True from `panelDidShow(target:)` to `panelDidHide()`.
@@ -554,14 +558,17 @@ final class SearchModel: ObservableObject {
     /// values load only here (Plan 6): a selection in the list reads no value. `reveal`
     /// selects that field, when the item has it.
     func openDetail(reveal: FieldKey? = nil) {
-        guard let detail else { return }
+        // An item that could not be loaded opens too: the detail shows the error.
+        guard detail != nil || detailLoadFailed else { return }
+        // A late page URL does not close the detail the user opened.
+        userMoved = true
         if !isDetailOpen {
             focus = .detail
             selectedField = 0
             loadPlainValues()
             reloadTOTP()
         }
-        if let reveal, let index = detail.fields.firstIndex(where: { $0.field == reveal }) {
+        if let reveal, let index = detail?.fields.firstIndex(where: { $0.field == reveal }) {
             selectedField = index
         }
     }
@@ -640,13 +647,16 @@ final class SearchModel: ObservableObject {
 
     /// ⌘K: the action menu of the selected item.
     func showActions() {
-        guard !actions.isEmpty else { return }
+        guard !isDetailOpen, !actions.isEmpty else { return }
+        // A late page URL does not reorder the rows under the open menu.
+        userMoved = true
         actionSelection = 0
         overlay = .actions
     }
 
     /// ⌘/: the shortcut list.
     func showShortcuts() {
+        userMoved = true
         overlay = .shortcuts
     }
 
@@ -661,9 +671,23 @@ final class SearchModel: ObservableObject {
         }
         closeUnlock()
         closeOverlay()
+        // No value of the item stays in memory behind the unlock screen.
+        if isDetailOpen { closeDetail() }
         let model = makeUnlockModel(account)
         guard model.selectedAccount != nil else { return }
         model.onUnlocked = { [weak self] _ in self?.unlockDidFinish() }
+        // An attempt ended (Touch ID or a password check): the system dialog or a click
+        // elsewhere may have taken the keyboard, so the panel takes it back.
+        unlockBusySubscription = model.$isBusy
+            .removeDuplicates()
+            .dropFirst()
+            .filter { !$0 }
+            .sink { [weak self, weak model] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let model, self.unlock === model else { return }
+                    self.onUnlockAttemptEnded()
+                }
+            }
         let sessionExpired = model.onSessionExpired
         model.onSessionExpired = { [weak self] account in
             self?.closeUnlock()
@@ -674,6 +698,7 @@ final class SearchModel: ObservableObject {
 
     /// Closes the unlock screen. The typed password is emptied.
     func closeUnlock() {
+        unlockBusySubscription = nil
         guard let unlock else { return }
         unlock.close()
         self.unlock = nil
@@ -731,6 +756,8 @@ final class SearchModel: ObservableObject {
     /// A ⌘ shortcut. True when the panel used it (an item is selected).
     @discardableResult
     func handle(_ shortcut: PanelShortcut) -> Bool {
+        // The unlock screen covers the search: no item shortcut acts on the hidden item.
+        if unlock != nil { return false }
         if shortcut == .shortcuts {
             showShortcuts()
             return true
@@ -769,6 +796,8 @@ final class SearchModel: ObservableObject {
         case .showDetails:
             openDetail()
         case .actions:
+            // The menu belongs to the list: in the detail, ↩ copies the selected field.
+            if isDetailOpen { return false }
             showActions()
         case .shortcuts, .unlock:
             return false

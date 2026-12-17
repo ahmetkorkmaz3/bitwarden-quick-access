@@ -62,6 +62,13 @@ final class PanelController {
         panel.onResignKey = { [weak self] in self?.panelDidResignKey() }
         panel.onShortcut = { [weak content] shortcut in content?.handle(shortcut) ?? false }
         content.onUnlockFinished = { [weak self] in self?.focusSearchField() }
+        content.onUnlockAttemptEnded = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.isVisible else { return }
+                // The unlock screen's field keeps the first responder of the panel.
+                self.panel.makeKeyAndOrderFront(nil)
+            }
+        }
         // The panel is as high as its content. The new height is read after the change.
         heightSubscription = content.objectWillChange
             .receive(on: RunLoop.main)

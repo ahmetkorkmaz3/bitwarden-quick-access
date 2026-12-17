@@ -111,7 +111,9 @@ final class PanelActionsTests: XCTestCase {
     func testEscapeClosesOverlayThenDetailThenPanel() {
         let s = make(Self.row("1"))
         s.model.openDetail()
-        s.model.showActions()
+        // The action menu does not open over the detail (final review): the shortcut
+        // list does.
+        s.model.showShortcuts()
         XCTAssertTrue(s.model.handleEscape())
         XCTAssertEqual(s.model.overlay, .none)
         XCTAssertTrue(s.model.isDetailOpen)
