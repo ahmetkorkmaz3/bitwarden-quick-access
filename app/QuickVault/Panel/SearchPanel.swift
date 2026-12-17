@@ -14,7 +14,7 @@ final class SearchPanel: NSPanel {
 
     /// Esc was pressed (and no text input method is composing).
     var onCancel: () -> Void = {}
-    /// The panel lost the keyboard (a click in another app or window).
+    /// The panel lost the keyboard (a click in another app or in a window of this app).
     var onResignKey: () -> Void = {}
 
     init() {

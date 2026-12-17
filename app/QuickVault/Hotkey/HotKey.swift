@@ -41,6 +41,10 @@ final class HotKey {
         HotKeyEvents.setHandler(handler, for: id)
     }
 
+    /// `deinit` is not isolated, but it calls Carbon (`UnregisterEventHotKey`), which
+    /// belongs on the main thread. This is safe because the only owner, `AppState`, is
+    /// main-actor isolated: the last reference goes away on the main thread. (The handler
+    /// table has its own lock.)
     deinit {
         UnregisterEventHotKey(ref)
         HotKeyEvents.setHandler(nil, for: id)

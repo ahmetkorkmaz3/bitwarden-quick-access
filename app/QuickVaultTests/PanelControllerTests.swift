@@ -31,7 +31,8 @@ final class PanelControllerTests: XCTestCase {
         XCTAssertTrue(controller.isVisible)
 
         controller.panel.resignKey()
-        XCTAssertFalse(controller.isVisible)
+        // No window of this app takes the keyboard: the panel hides on the next turn.
+        XCTAssertTrue(waitUntil { !controller.isVisible })
     }
 
     @MainActor
@@ -94,13 +95,76 @@ final class PanelControllerTests: XCTestCase {
         XCTAssertEqual(screen.frame.maxY - frame.maxY, screen.frame.height * 0.2, accuracy: 1)
     }
 
+    /// Spins the run loop until `condition` holds or `timeout` passes.
     @MainActor
-    func testShowDoesNotActivateApp() {
+    private func waitUntil(_ timeout: TimeInterval = 1, _ condition: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < end {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        return condition()
+    }
+
+    @MainActor
+    func testShowFocusesSearchField() throws {
+        let (_, controller) = makeController()
+        controller.show()
+        defer { controller.hide() }
+        let panel = controller.panel
+
+        XCTAssertTrue(waitUntil { panel.isKeyWindow })
+        XCTAssertTrue(waitUntil {
+            (panel.firstResponder as? NSTextView)?.delegate is NSTextField
+        }, "first responder is \(String(describing: panel.firstResponder))")
+
+        let editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        editor.insertText("github", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(waitUntil { controller.content.query == "github" },
+                      "query is \(controller.content.query)")
+    }
+
+    @MainActor
+    func testFocusReturnsOnEveryShow() {
+        let (_, controller) = makeController()
+        let panel = controller.panel
+        for _ in 0..<2 {
+            controller.show()
+            XCTAssertTrue(waitUntil { (panel.firstResponder as? NSTextView)?.delegate is NSTextField })
+            panel.makeFirstResponder(nil)
+            controller.hide()
+        }
+    }
+
+    @MainActor
+    func testResignKeyToOwnWindowKeepsPanel() {
+        let (_, controller) = makeController()
+        controller.show()
+        defer { controller.hide() }
+        XCTAssertTrue(waitUntil { controller.panel.isKeyWindow })
+
+        // A window of this app (a reprompt or large type window of a later task) takes the
+        // keyboard: the panel stays.
+        let own = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+            styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        own.isReleasedWhenClosed = false
+        own.makeKeyAndOrderFront(nil)
+        defer { own.orderOut(nil) }
+        XCTAssertTrue(waitUntil { own.isKeyWindow })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(controller.isVisible)
+    }
+
+    @MainActor
+    func testShowDoesNotActivateApp() throws {
         // The app that is frontmost stays frontmost: the panel takes the keyboard only.
         // (`NSApp.isActive` turns true while a non-activating panel is key, so the test
         // reads the frontmost app of the system instead.)
         let (_, controller) = makeController()
         let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if frontBefore == ProcessInfo.processInfo.processIdentifier {
+            throw XCTSkip("The test host is the frontmost app: the test cannot show a change.")
+        }
         controller.show()
         defer { controller.hide() }
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))

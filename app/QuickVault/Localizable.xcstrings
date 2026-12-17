@@ -137,6 +137,24 @@
         }
       }
     },
+    "F%lld" : {
+      "comment" : "Key name: function key",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "F%lld"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "F%lld"
+          }
+        }
+      }
+    },
     "Hidden by your organization" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -150,6 +168,24 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Kuruluşunuz tarafından gizlendi"
+          }
+        }
+      }
+    },
+    "Key %lld" : {
+      "comment" : "Key name: a key without a known name",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Key %lld"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tuş %lld"
           }
         }
       }
@@ -388,6 +424,24 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Kısayol kaydedilemedi"
+          }
+        }
+      }
+    },
+    "Space" : {
+      "comment" : "Key name",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Space"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Boşluk"
           }
         }
       }

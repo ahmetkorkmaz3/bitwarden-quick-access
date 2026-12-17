@@ -65,7 +65,7 @@ struct KeyCombo: Codable, Equatable, Sendable {
     private var keyName: String {
         if let special = Self.specialKeys[keyCode] { return special.name }
         if let character = Self.character(for: keyCode) { return character.uppercased() }
-        return "#\(keyCode)"
+        return String(localized: "Key \(Int(keyCode))", comment: "Key name: a key without a known name")
     }
 
     private struct SpecialKey {
@@ -79,10 +79,11 @@ struct KeyCombo: Codable, Equatable, Sendable {
     }
 
     /// The keys that the layout does not give a printable character for. The names are the
-    /// system's symbols (Space and the F keys are words in the system menus too).
+    /// system's symbols. Space and the F keys are words, so they come from
+    /// `Localizable.xcstrings`.
     private static let specialKeys: [UInt32: SpecialKey] = {
         var keys: [Int: SpecialKey] = [
-            kVK_Space: SpecialKey(name: "Space", menuKey: " "),
+            kVK_Space: SpecialKey(name: String(localized: "Space", comment: "Key name"), menuKey: " "),
             kVK_Return: SpecialKey(name: "↩", menuKey: "\r"),
             kVK_ANSI_KeypadEnter: SpecialKey(name: "⌤", menuKey: "\u{3}"),
             kVK_Tab: SpecialKey(name: "⇥", menuKey: "\t"),
@@ -104,7 +105,9 @@ struct KeyCombo: Codable, Equatable, Sendable {
             kVK_F20,
         ]
         for (index, code) in functionKeys.enumerated() {
-            keys[code] = SpecialKey(name: "F\(index + 1)", menuKey: function(NSF1FunctionKey + index))
+            keys[code] = SpecialKey(
+                name: String(localized: "F\(index + 1)", comment: "Key name: function key"),
+                menuKey: function(NSF1FunctionKey + index))
         }
         return Dictionary(uniqueKeysWithValues: keys.map { (UInt32($0.key), $0.value) })
     }()
