@@ -8,6 +8,9 @@ protocol FillDriving {
     /// The kind of the field that has the focus in the app with `pid`.
     func focusedField(pid: pid_t) -> FocusedField
     /// Sets the value of the focused field with Accessibility. False when that fails.
+    /// On false the field keeps its old value: a caller can then type the text without
+    /// a double entry. The system driver reads the old value first, and when the app
+    /// does not take the new value, it writes the old value back before it returns false.
     func setFocusedValue(_ text: String, pid: pid_t) -> Bool
     /// Types `text` into the front app.
     func type(_ text: String) throws(FillError)
@@ -46,18 +49,26 @@ final class SystemFillDriver: FillDriving {
 
     func setFocusedValue(_ text: String, pid: pid_t) -> Bool {
         guard let element = focusedElement(pid: pid) else { return false }
-        let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFString)
-        guard result == .success else { return false }
-        // A password field does not return its value. Other fields must return what
-        // was set: some apps answer `.success` and ignore the value.
-        if stringAttribute(element, kAXSubroleAttribute) == "AXSecureTextField" { return true }
-        return stringAttribute(element, kAXValueAttribute) == text
+        let secure = stringAttribute(element, kAXSubroleAttribute) == "AXSecureTextField"
+        // A field that is not secure must give its old value, so that a value the app
+        // changes in the wrong way can be put back. Without it, the text is typed instead.
+        let oldValue = secure ? nil : stringAttribute(element, kAXValueAttribute)
+        guard secure || oldValue != nil else { return false }
+        guard setValue(text, on: element) else { return false }
+        // A password field does not return its value: `.success` is the only answer.
+        if secure { return true }
+        // Other fields must return what was set: some apps answer `.success` and keep
+        // another value. The old value goes back before the caller types the text.
+        if stringAttribute(element, kAXValueAttribute) == text { return true }
+        if let oldValue { _ = setValue(oldValue, on: element) }
+        return false
     }
 
     func type(_ text: String) throws(FillError) {
         guard let source = CGEventSource(stateID: .hidSystemState) else { throw .typingFailed }
         let chunks = Self.chunks(of: text)
         for (index, chunk) in chunks.enumerated() {
+            // This blocks the main actor for 3 ms a chunk: small for a login value.
             if index > 0 { usleep(Self.chunkPause) }
             for keyDown in [true, false] {
                 // Virtual key 0 with a Unicode string: the string is typed as is,
@@ -123,6 +134,10 @@ final class SystemFillDriver: FillDriving {
         let element = unsafeDowncast(value, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(element, Self.axTimeout)
         return element
+    }
+
+    private func setValue(_ text: String, on element: AXUIElement) -> Bool {
+        AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFString) == .success
     }
 
     private func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {

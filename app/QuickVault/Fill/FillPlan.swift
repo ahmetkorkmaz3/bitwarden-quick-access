@@ -99,6 +99,11 @@ enum FillPlan {
 /// tries to set the focused field's value with Accessibility, and types it only when
 /// that fails. In a browser the value is always typed: web pages do not see a value
 /// set through Accessibility.
+///
+/// Accessibility is used only before the first key step. A key is a `CGEvent` that the
+/// app handles later, so a set after a Tab could still reach the previous field (the
+/// password would go into the username field). After a key step every text step is
+/// typed, so all events stay in one ordered stream.
 @MainActor
 func runFill(
     steps: [FillStep],
@@ -111,14 +116,18 @@ func runFill(
     for case .text(let field) in steps where values[field] == nil {
         throw .typingFailed
     }
+    var keySent = false
     for step in steps {
         switch step {
         case .text(let field):
             guard let value = values[field] else { throw .typingFailed }
-            if !browser, driver.setFocusedValue(value, pid: pid) { continue }
+            // Secure input can turn on during a fill: check again before each text.
+            if driver.secureInputOn { throw .secureInput }
+            if !browser, !keySent, driver.setFocusedValue(value, pid: pid) { continue }
             try driver.type(value)
         case .key(let key):
             try driver.press(key)
+            keySent = true
         }
     }
 }

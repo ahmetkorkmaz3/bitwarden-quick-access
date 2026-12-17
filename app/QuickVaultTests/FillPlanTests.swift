@@ -83,13 +83,32 @@ final class FillPlanTests: XCTestCase {
             steps: [.text(.username), .key(.tab), .text(.password)],
             values: values, pid: pid, browser: false, driver: set
         )
-        XCTAssertEqual(set.calls, [.setValue("user-test"), .press(.tab), .setValue("pass-test")])
-        XCTAssertEqual(set.pids, [pid, pid])
+        // After the Tab, the password is typed: the Tab event is posted asynchronously, so
+        // an Accessibility set could still reach the username field.
+        XCTAssertEqual(set.calls, [.setValue("user-test"), .press(.tab), .type("pass-test")])
+        XCTAssertEqual(set.pids, [pid])
 
         let fallback = FakeFillDriver()
         fallback.setValueResult = false
         try runFill(steps: [.text(.password)], values: values, pid: pid, browser: false, driver: fallback)
         XCTAssertEqual(fallback.calls, [.setValue("pass-test"), .type("pass-test")])
+    }
+
+    /// After any key step, no text step uses Accessibility: all events stay in one ordered stream.
+    func testNoAccessibilitySetAfterKeyStep() throws {
+        let driver = FakeFillDriver()
+        driver.setValueResult = true
+        try runFill(
+            steps: [.text(.username), .key(.tab), .text(.password), .key(.returnKey)],
+            values: values, pid: pid, browser: false, driver: driver
+        )
+        XCTAssertEqual(driver.calls, [
+            .setValue("user-test"), .press(.tab), .type("pass-test"), .press(.returnKey),
+        ])
+        if let firstPress = driver.calls.firstIndex(where: { if case .press = $0 { true } else { false } }) {
+            let afterPress = driver.calls[firstPress...]
+            XCTAssertFalse(afterPress.contains { if case .setValue = $0 { true } else { false } })
+        }
     }
 
     /// A failed step stops the fill: the later steps do not run.
