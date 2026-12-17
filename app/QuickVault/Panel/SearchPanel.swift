@@ -5,7 +5,27 @@ import Carbon.HIToolbox
 /// app the user works in stays frontmost (the fill of Plan 4 types into that app).
 @MainActor
 final class SearchPanel: NSPanel {
-    static let size = NSSize(width: 760, height: 460)
+    /// The panel's width (spec 7.2). The height follows the content (`preferredHeight`).
+    static let width: CGFloat = 640
+    /// The search bar.
+    static let barHeight: CGFloat = 56
+    /// One result row.
+    static let rowHeight: CGFloat = 44
+    /// The "Suggested" title above the suggestions.
+    static let sectionHeaderHeight: CGFloat = 26
+    /// The space above and below the rows.
+    static let listPadding: CGFloat = 12
+    /// The most rows the list shows. More rows scroll.
+    static let maxVisibleRows = 8
+    /// One entry of the action menu.
+    static let menuRowHeight: CGFloat = 30
+    static let noResultsHeight: CGFloat = 120
+    static let detailHeight: CGFloat = 360
+    static let shortcutsHeight: CGFloat = 300
+    /// The "no account" and the locked states.
+    static let stateHeight: CGFloat = 260
+    /// The unlock screen.
+    static let unlockHeight: CGFloat = 300
     /// The top edge of the panel is this part of the screen height below the screen's top.
     static let topOffsetFraction: CGFloat = 0.2
 
@@ -26,7 +46,7 @@ final class SearchPanel: NSPanel {
 
     init() {
         super.init(
-            contentRect: NSRect(origin: .zero, size: Self.size),
+            contentRect: NSRect(x: 0, y: 0, width: Self.width, height: Self.barHeight),
             styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless],
             backing: .buffered,
             defer: false)
@@ -118,15 +138,17 @@ final class SearchPanel: NSPanel {
         return true
     }
 
-    /// The frame on `screen`: centred horizontally, the top edge 20% of the screen height
-    /// below the top of the screen.
-    static func frame(on screen: NSScreen) -> NSRect {
+    /// The frame on `screen` for a content of `contentHeight`: centred horizontally, the top
+    /// edge 20% of the screen height below the top of the screen. The top edge does not
+    /// depend on the height: the panel grows and shrinks downwards.
+    static func frame(on screen: NSScreen, contentHeight: CGFloat) -> NSRect {
         let area = screen.frame
+        let top = (area.maxY - area.height * topOffsetFraction).rounded()
         return NSRect(
-            x: (area.midX - size.width / 2).rounded(),
-            y: (area.maxY - area.height * topOffsetFraction - size.height).rounded(),
-            width: size.width,
-            height: size.height)
+            x: (area.midX - width / 2).rounded(),
+            y: top - contentHeight,
+            width: width,
+            height: contentHeight)
     }
 }
 

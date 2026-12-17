@@ -1,26 +1,28 @@
 import QuickVaultCore
 import SwiftUI
 
-/// One search result: the type symbol, the name, the subtitle, the account (when more than
-/// one account is added), the "Suggested" tag (the item matches the front app or page) and
-/// the TOTP and reprompt marks. VoiceOver reads the name and the subtitle.
+/// One search result (Plan 6): the colored type icon, the name, the subtitle, the account
+/// (when more than one account is added), the "Suggested" tag and the TOTP and reprompt
+/// marks. The selected row has the brand fill and shows what Enter does (`hint`). No value
+/// of the item shows in a row. VoiceOver reads the name and the subtitle.
 struct ResultRowView: View {
     let row: ItemRow
     let showsAccount: Bool
+    var showsSuggestedTag = true
     let selected: Bool
+    var hint: String?
+
+    private var secondary: Color { selected ? Color.white.opacity(0.82) : Theme.textSecondary }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: row.kind.symbolName)
-                .font(.title3)
-                .foregroundStyle(.secondary)
-                .frame(width: 24)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: Theme.Space.ml) {
+            KindIcon(kind: row.kind, size: 28)
+            VStack(alignment: .leading, spacing: 1) {
                 Text(row.name)
+                    .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                HStack(spacing: 4) {
+                HStack(spacing: Theme.Space.xs) {
                     if let subtitle = row.subtitle, !subtitle.isEmpty {
                         Text(subtitle).lineLimit(1).truncationMode(.middle)
                     }
@@ -28,41 +30,54 @@ struct ResultRowView: View {
                         Text(row.accountLabel)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .padding(.horizontal, 4)
-                            .background(.quaternary, in: Capsule())
+                            .padding(.horizontal, 5)
+                            .background(selected ? Color.white.opacity(0.18) : Theme.surfaceRaised, in: Capsule())
                     }
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5))
+                .foregroundStyle(secondary)
             }
-            Spacer(minLength: 0)
-            if row.contextMatch {
-                Text("Suggested")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
+            Spacer(minLength: Theme.Space.m)
+            if row.contextMatch, showsSuggestedTag {
+                Text(String(localized: "Suggested"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 1)
-                    .background(.quaternary, in: Capsule())
+                    .foregroundStyle(selected ? Color.white : Theme.brand)
+                    .background(selected ? Color.white.opacity(0.22) : Theme.brandSoft, in: Capsule())
             }
             if row.hasTotp {
                 Image(systemName: "clock")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
                     .help(String(localized: "Has a verification code"))
             }
             if row.reprompt {
                 Image(systemName: "lock.shield")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondary)
                     .help(String(localized: "Asks for the master password"))
             }
+            if let hint {
+                Text(hint)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.5), lineWidth: 1))
+                    .accessibilityHidden(true)
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .foregroundStyle(selected ? Color.white : Theme.textPrimary)
+        .padding(.horizontal, Theme.Space.ml)
+        .frame(maxHeight: .infinity)
         .background(
-            selected ? Color.accentColor.opacity(0.25) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            selected ? Theme.brandFill : Color.clear,
+            in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(row.name)
         .accessibilityValue(accessibilityValue)
+        .accessibilityHint(selected ? (hint ?? "") : "")
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
 
@@ -76,6 +91,21 @@ struct ResultRowView: View {
         if row.hasTotp { parts.append(String(localized: "Has a verification code")) }
         if row.reprompt { parts.append(String(localized: "Asks for the master password")) }
         return parts.joined(separator: ", ")
+    }
+}
+
+/// The type symbol in white on the type's color.
+struct KindIcon: View {
+    let kind: ItemKind
+    let size: CGFloat
+
+    var body: some View {
+        Image(systemName: kind.symbolName)
+            .font(.system(size: size * 0.46, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(kind.tint, in: RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
+            .accessibilityHidden(true)
     }
 }
 

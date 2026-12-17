@@ -94,9 +94,71 @@ final class PanelControllerTests: XCTestCase {
         defer { controller.hide() }
         let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
         let frame = panel.frame
-        XCTAssertEqual(frame.size, NSSize(width: 760, height: 460))
+        // Plan 6: 640 pt wide, as high as its content (no account: the empty state).
+        XCTAssertEqual(frame.size, NSSize(width: 640, height: controller.content.preferredHeight))
         XCTAssertEqual(frame.midX, screen.frame.midX, accuracy: 1)
         XCTAssertEqual(screen.frame.maxY - frame.maxY, screen.frame.height * 0.2, accuracy: 1)
+    }
+
+    // MARK: Plan 6: height, Esc and the new shortcuts
+
+    @MainActor
+    func testFrameKeepsTopEdgeForAnyHeight() throws {
+        let screen = try XCTUnwrap(NSScreen.main ?? NSScreen.screens.first)
+        let short = SearchPanel.frame(on: screen, contentHeight: 56)
+        let tall = SearchPanel.frame(on: screen, contentHeight: 420)
+        XCTAssertEqual(short.maxY, tall.maxY)
+        XCTAssertEqual(short.width, 640)
+        XCTAssertEqual(tall.height, 420)
+        XCTAssertEqual(short.midX, screen.frame.midX, accuracy: 1)
+    }
+
+    @MainActor
+    func testContentHeightChangeResizesPanelKeepingTop() {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        defer { controller.hide() }
+        let top = controller.panel.frame.maxY
+        controller.contentHeightDidChange(300)
+        XCTAssertEqual(controller.panel.frame.height, 300)
+        XCTAssertEqual(controller.panel.frame.maxY, top)
+    }
+
+    @MainActor
+    func testTypingResizesPanel() {
+        let (vault, controller) = makeReadyController()
+        controller.show()
+        defer { controller.hide() }
+        vault.rows = []
+        controller.content.query = "nothing"
+        XCTAssertTrue(waitUntil { controller.panel.frame.height == controller.content.preferredHeight })
+    }
+
+    @MainActor
+    func testEscapeClosesDetailBeforePanel() throws {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        controller.content.openDetail()
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: controller.panel.windowNumber, context: nil,
+            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+        controller.panel.sendEvent(escape)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertFalse(controller.content.isDetailOpen)
+        controller.panel.sendEvent(escape)
+        XCTAssertFalse(controller.isVisible)
+    }
+
+    @MainActor
+    func testCommandKAndSlashReachModel() {
+        let (_, controller) = makeReadyController()
+        controller.show()
+        defer { controller.hide() }
+        XCTAssertTrue(controller.panel.onShortcut(.actions))
+        XCTAssertEqual(controller.content.overlay, .actions)
+        XCTAssertTrue(controller.panel.onShortcut(.shortcuts))
+        XCTAssertEqual(controller.content.overlay, .shortcuts)
     }
 
     /// Spins the run loop until `condition` holds or `timeout` passes.
@@ -129,7 +191,9 @@ final class PanelControllerTests: XCTestCase {
 
     @MainActor
     func testFocusReturnsOnEveryShow() {
-        let (_, controller) = makeController()
+        // Plan 6: the search field takes text only while the panel searches (an open
+        // account). Without an account the "Sign In" button takes Enter.
+        let (_, controller) = makeReadyController()
         let panel = controller.panel
         for _ in 0..<2 {
             controller.show()

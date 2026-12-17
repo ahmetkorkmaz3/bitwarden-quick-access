@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import os
 
@@ -42,15 +43,58 @@ final class PanelController {
         panel = SearchPanel()
         content = SearchModel(appState: appState)
         let host = NSHostingView(rootView: SearchView(model: content))
-        host.frame = NSRect(origin: .zero, size: SearchPanel.size)
+        host.frame = NSRect(x: 0, y: 0, width: SearchPanel.width, height: content.preferredHeight)
         host.autoresizingMask = [.width, .height]
         panel.contentView = host
         // Build the SwiftUI content now, at launch, so the first show is fast and the search
         // field exists.
         host.layoutSubtreeIfNeeded()
-        panel.onCancel = { [weak self] in self?.hide() }
+        // Esc closes the unlock screen, the menu, the shortcut list or the detail first
+        // (Plan 6). With nothing open it hides the panel.
+        panel.onCancel = { [weak self] in
+            guard let self else { return }
+            if self.content.handleEscape() {
+                self.focusSearchField()
+            } else {
+                self.hide()
+            }
+        }
         panel.onResignKey = { [weak self] in self?.panelDidResignKey() }
         panel.onShortcut = { [weak content] shortcut in content?.handle(shortcut) ?? false }
+        content.onUnlockFinished = { [weak self] in self?.focusSearchField() }
+        // The panel is as high as its content. The new height is read after the change.
+        heightSubscription = content.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.contentHeightDidChange(self.content.preferredHeight)
+                }
+            }
+    }
+
+    private var heightSubscription: AnyCancellable?
+
+    /// Sets the panel's height to `height`. The top edge stays where it is. The resize is
+    /// not animated: an animation on each keystroke would make typing lag.
+    func contentHeightDidChange(_ height: CGFloat) {
+        var frame = panel.frame
+        guard abs(frame.height - height) > 0.5 else { return }
+        frame.origin.y = frame.maxY - height
+        frame.size.height = height
+        panel.setFrame(frame, display: isVisible)
+    }
+
+    /// Gives the keyboard back to the search field, after SwiftUI made the new layout.
+    private func focusSearchField() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isVisible else { return }
+            self.panel.makeKeyAndOrderFront(nil)
+            self.panel.contentView?.layoutSubtreeIfNeeded()
+            if let field = self.content.searchField, field.isEnabled {
+                self.panel.makeFirstResponder(field)
+            }
+        }
     }
 
     /// A click in another app hides the panel. A window of this app that takes the
@@ -88,6 +132,8 @@ final class PanelController {
             // keyboard. A hide now would cancel the check (I-1). When it ends, the panel takes
             // the keyboard back, or hides on a lock (R11).
             if self.isAuxiliaryBusy() { return }
+            // The panel's unlock screen waits for the system Touch ID dialog (Plan 6).
+            if self.content.unlock?.isBusy == true { return }
             // The panel or another window of this app has the keyboard: keep the panel.
             if self.keyWindowProvider() != nil { return }
             self.hide()
@@ -120,7 +166,8 @@ final class PanelController {
             readPageURL(of: target)
         }
         if !isVisible, let screen = NSScreen.main ?? NSScreen.screens.first {
-            panel.setFrame(SearchPanel.frame(on: screen), display: false)
+            panel.setFrame(
+                SearchPanel.frame(on: screen, contentHeight: content.preferredHeight), display: false)
         }
         // `makeKeyAndOrderFront` of a `.nonactivatingPanel` gives it the keyboard without
         // activating the app: the frontmost app does not change.
