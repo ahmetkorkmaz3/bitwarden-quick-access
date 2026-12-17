@@ -58,6 +58,13 @@ final class AccountWindows {
         model.onClose = { [weak self, weak model] in
             if let self, self.login?.model === model { self.closeLogin() }
         }
+        // Locked after the login (R20): the unlock window replaces the login window.
+        model.onNeedsUnlock = { [weak self, weak model] account in
+            guard let self, let model, self.login?.model === model else { return }
+            let notice = model.signedInLocked ? LoginModel.signedInLockedMessage : nil
+            closeLogin()
+            showUnlock(account: account, notice: notice)
+        }
         login = (window, model)
         window.show()
     }
@@ -76,12 +83,12 @@ final class AccountWindows {
     // MARK: Unlock
 
     /// Opens the unlock window for `account` (`nil`: the user chooses, R15).
-    func showUnlock(account: AccountView?) {
+    func showUnlock(account: AccountView?, notice: String? = nil) {
         rememberPreviousApp()
         let reopenPanel = isPanelVisible()
         closeUnlock()
         hidePanel()
-        let model = UnlockModel(appState: appState, touchID: touchID, account: account)
+        let model = UnlockModel(appState: appState, touchID: touchID, account: account, notice: notice)
         guard model.selectedAccount != nil else { return }
         let generation = appState.lockGeneration
         model.onUnlocked = { [weak self] _ in

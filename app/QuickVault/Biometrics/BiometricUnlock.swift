@@ -26,7 +26,7 @@ protocol TouchIDUnlocking: AnyObject {
 }
 
 @MainActor
-final class BiometricUnlock: BiometricVerifier, TouchIDUnlocking {
+final class BiometricUnlock: BiometricVerifier, TouchIDUnlocking, TouchIDEntries {
     enum Outcome: Equatable, Sendable {
         case unlocked
         /// The user cancelled Touch ID. The entry stays. Show nothing alarming.

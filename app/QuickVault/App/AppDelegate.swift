@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var accountWindows: AccountWindows?
     private var lockMonitor: LockMonitor?
     private var syncScheduler: SyncScheduler?
+    private var settingsWindow: SettingsWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // The unit tests run inside the app (hosted tests). They build their own state with a
@@ -34,7 +35,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let state = AppState(vault: vault, settings: settings)
         state.refreshAccounts()
-        // Placeholder until Task 11: "Settings…" does nothing yet.
         appState = state
 
         // The panel is made now and kept hidden, so the shortcut only has to show it.
@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         installItemActions(state: state, panel: panel, biometric: biometric)
         installAccounts(state: state, panel: panel, biometric: biometric)
+        installSettings(state: state, panel: panel, biometric: biometric)
         // A failure leaves the app running: the menu shows it and still opens the panel.
         state.registerHotkey()
 
@@ -141,6 +142,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let scheduler = SyncScheduler(appState: state, clock: clock)
         scheduler.start()
         syncScheduler = scheduler
+    }
+
+    /// The settings window (Task 11): the menu's "Settings…" opens it.
+    private func installSettings(state: AppState, panel: PanelController, biometric: BiometricUnlock) {
+        let loginItem = MainAppLoginItem()
+        // No cycle: the state holds the window weakly (`onOpenSettings`).
+        let window = SettingsWindowController {
+            SettingsModel(
+                appState: state, touchID: biometric, loginItem: loginItem,
+                save: { $0.save(to: .standard) },
+                confirmRemove: { account, message in
+                    SettingsWindowController.confirmRemove(account: account, message: message)
+                })
+        }
+        settingsWindow = window
+        state.onOpenSettings = { [weak window, weak panel] in
+            panel?.hide()
+            window?.show()
+        }
     }
 
     private static var isRunningUnitTests: Bool {

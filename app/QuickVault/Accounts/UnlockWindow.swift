@@ -7,6 +7,10 @@ struct UnlockView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Unlock your vault").font(.headline)
+            if let notice = model.notice {
+                Text(notice)
+                    .accessibilityLabel(notice)
+            }
             if model.accounts.count > 1 {
                 Picker("Account", selection: $model.selectedAccountId) {
                     ForEach(model.accounts, id: \.id) { account in

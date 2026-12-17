@@ -11,6 +11,9 @@ import SwiftUI
 struct HotKeyRecorder: View {
     let combo: KeyCombo
     let onRecord: (KeyCombo) throws(HotKeyError) -> Void
+    /// The recording started (true) or stopped (false). The settings release the live
+    /// shortcut while it records, so the current combo can be typed too.
+    var onRecordingChanged: (Bool) -> Void = { _ in }
 
     @State private var recording = false
     @State private var message: String?
@@ -42,6 +45,7 @@ struct HotKeyRecorder: View {
     private func startRecording() {
         message = nil
         recording = true
+        onRecordingChanged(true)
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             handle(event)
             return nil  // The key press only records: it does not reach the window.
@@ -49,9 +53,11 @@ struct HotKeyRecorder: View {
     }
 
     private func stopRecording() {
+        let wasRecording = recording
         recording = false
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        if wasRecording { onRecordingChanged(false) }
     }
 
     private func handle(_ event: NSEvent) {

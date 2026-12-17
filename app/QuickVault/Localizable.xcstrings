@@ -1,6 +1,47 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%lld hours" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld hour"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld hours"
+                }
+              }
+            }
+          }
+        },
+        "tr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld saat"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld saat"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "%lld locked accounts" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -35,6 +76,88 @@
                 "stringUnit" : {
                   "state" : "translated",
                   "value" : "%lld kilitli hesap"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld minutes" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld minute"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld minutes"
+                }
+              }
+            }
+          }
+        },
+        "tr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld dakika"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld dakika"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld seconds" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld second"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld seconds"
+                }
+              }
+            }
+          }
+        },
+        "tr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld saniye"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld saniye"
                 }
               }
             }
@@ -130,6 +253,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Hesap"
+          }
+        }
+      }
+    },
+    "Accounts" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accounts"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hesaplar"
           }
         }
       }
@@ -249,6 +389,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Adres 3"
+          }
+        }
+      }
+    },
+    "Allow QuickVault in System Settings > General > Login Items." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allow QuickVault in System Settings > General > Login Items."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sistem Ayarları > Genel > Giriş Öğeleri bölümünde QuickVault'a izin verin."
           }
         }
       }
@@ -419,6 +576,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Şehir"
+          }
+        }
+      }
+    },
+    "Clear clipboard after" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear clipboard after"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Panoyu temizleme süresi"
           }
         }
       }
@@ -968,6 +1142,23 @@
         }
       }
     },
+    "General" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "General"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Genel"
+          }
+        }
+      }
+    },
     "Has a verification code" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1207,6 +1398,23 @@
         }
       }
     },
+    "Lock" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lock"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kilitle"
+          }
+        }
+      }
+    },
     "Lock All" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1220,6 +1428,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Tümünü Kilitle"
+          }
+        }
+      }
+    },
+    "Lock after" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lock after"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kilitleme süresi"
           }
         }
       }
@@ -1666,6 +1891,23 @@
         }
       }
     },
+    "QuickVault Settings" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QuickVault Settings"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QuickVault Ayarları"
+          }
+        }
+      }
+    },
     "QuickVault could not open its data folder." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1696,6 +1938,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "QuickVault araması"
+          }
+        }
+      }
+    },
+    "QuickVault uses the language of your Mac." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QuickVault uses the language of your Mac."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QuickVault, Mac'inizin dilini kullanır."
           }
         }
       }
@@ -1768,6 +2027,23 @@
         }
       }
     },
+    "Remove" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kaldır"
+          }
+        }
+      }
+    },
     "Remove %@ from this Mac?" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1815,6 +2091,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Kaldır ve yeniden ekle: %@"
+          }
+        }
+      }
+    },
+    "Remove…" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove…"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kaldır…"
           }
         }
       }
@@ -1900,6 +2193,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Güvenli not"
+          }
+        }
+      }
+    },
+    "Security" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Security"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Güvenlik"
           }
         }
       }
@@ -2278,6 +2588,23 @@
         }
       }
     },
+    "Signed in. Unlock to continue." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Signed in. Unlock to continue."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oturum açıldı. Devam etmek için kilidi açın."
+          }
+        }
+      }
+    },
     "Social Security number" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2326,6 +2653,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Baştan başla"
+          }
+        }
+      }
+    },
+    "Start at login" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start at login"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oturum açılışında başlat"
+          }
+        }
+      }
+    },
+    "Start at login could not be changed: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start at login could not be changed: %@"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oturum açılışında başlatma ayarı değiştirilemedi: %@"
           }
         }
       }
@@ -2534,6 +2895,23 @@
         }
       }
     },
+    "This removes the account from this Mac. The vault on the server does not change." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This removes the account from this Mac. The vault on the server does not change."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu işlem hesabı bu Mac'ten kaldırır. Sunucudaki kasa değişmez."
+          }
+        }
+      }
+    },
     "This shortcut is not available. The old shortcut still works." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2615,6 +2993,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Touch ID"
+          }
+        }
+      }
+    },
+    "Touch ID is not available on this Mac." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Touch ID is not available on this Mac."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu Mac'te Touch ID kullanılamıyor."
           }
         }
       }
@@ -2887,6 +3282,47 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Şifreleme anahtarınız değişti. Hesabı kaldırıp yeniden ekleyin."
+          }
+        }
+      }
+    },
+    "Your organization limits this to %lld minutes" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Your organization limits this to %lld minute"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Your organization limits this to %lld minutes"
+                }
+              }
+            }
+          }
+        },
+        "tr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Kuruluşunuz bu süreyi %lld dakikayla sınırlıyor"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Kuruluşunuz bu süreyi %lld dakikayla sınırlıyor"
+                }
+              }
+            }
           }
         }
       }

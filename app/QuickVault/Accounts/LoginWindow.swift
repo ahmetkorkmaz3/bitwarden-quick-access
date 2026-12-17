@@ -45,7 +45,11 @@ struct LoginView: View {
         case .newDeviceCode: newDeviceScreen
         case .masterPassword: masterPasswordScreen
         case .done:
-            if model.error == nil { Text("Signed in.") }
+            if model.signedInLocked {
+                Text(LoginModel.signedInLockedMessage)
+            } else if model.error == nil {
+                Text("Signed in.")
+            }
         case .unavailable:
             HStack {
                 Spacer()

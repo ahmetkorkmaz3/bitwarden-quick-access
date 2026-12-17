@@ -14,6 +14,10 @@ import QuickVaultCore
 /// - Lock races (R19): `finish` reads `AppState.lockGeneration` before its await. A lock
 ///   during it, or a closed window, stops the flow (no `onFinished`); the account list is
 ///   read again in every case, because the core may have added the account (locked).
+/// - Locked after the login (R20): when the account is locked at the end (a lock event
+///   raced the login), the window shows "Signed in. Unlock to continue." and
+///   `onNeedsUnlock` opens the unlock window, instead of `onFinished` (no Touch ID
+///   enrollment). A resume that the core refuses with `locked` opens the unlock window too.
 /// - A login the core ended (the round cap) cannot go on: `needsRestart` offers "Start
 ///   again" with a new login.
 @MainActor
@@ -86,6 +90,12 @@ final class LoginModel: ObservableObject {
     var onFinished: (String) -> Void = { _ in }
     /// The Close button (`unavailable`).
     var onClose: () -> Void = {}
+    /// The account is locked after the login (R20): open the unlock window for it.
+    var onNeedsUnlock: (AccountView) -> Void = { _ in }
+
+    /// The login worked, but the account is locked now (R20).
+    @Published private(set) var signedInLocked = false
+    static var signedInLockedMessage: String { String(localized: "Signed in. Unlock to continue.") }
 
     private let appState: AppState
     private var vault: any VaultAPI { appState.vault }
@@ -334,12 +344,16 @@ final class LoginModel: ObservableObject {
             appState.refreshAccounts()
             self.login = nil
             guard !closed else { return }
-            guard appState.lockGeneration == generation else {
-                // A lock came during the login: the core added the account locked. The
-                // window shows that the vault is locked; nothing opens.
+            let account = appState.accounts.first { $0.id == accountId }
+            let lockedNow = account.map { !$0.unlocked } ?? false
+            guard appState.lockGeneration == generation, !lockedNow else {
+                // A lock came during the login: the core added (or kept) the account
+                // locked. No Touch ID enrollment, no panel: the unlock window opens (R20).
                 clearSecrets()
-                error = .locked
+                error = account == nil ? .locked : nil
+                signedInLocked = account != nil
                 screen = .done
+                if let account { onNeedsUnlock(account) }
                 return
             }
             clearSecrets()
@@ -348,6 +362,16 @@ final class LoginModel: ObservableObject {
         } catch {
             appState.refreshAccounts()
             guard !closed else { return }
+            if let resumeAccount, error == .locked {
+                // The core refused the new session because the account is locked: no dead
+                // end, the unlock window opens for it (R20).
+                clearSecrets()
+                self.error = error
+                self.login = nil
+                screen = .unavailable
+                onNeedsUnlock(appState.accounts.first { $0.id == resumeAccount.id } ?? resumeAccount)
+                return
+            }
             self.error = error
             // The core login is used up: start over from the credentials with a new one.
             self.login = nil

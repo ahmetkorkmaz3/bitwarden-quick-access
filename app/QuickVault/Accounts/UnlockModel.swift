@@ -28,6 +28,8 @@ final class UnlockModel: ObservableObject {
     @Published var password = ""
     @Published private(set) var error: UserFacingError?
     @Published private(set) var isBusy = false
+    /// A note above the password field (for example "Signed in. Unlock to continue.").
+    let notice: String?
 
     /// The account unlocked (it is open now).
     var onUnlocked: (String) -> Void = { _ in }
@@ -41,9 +43,10 @@ final class UnlockModel: ObservableObject {
     private var closed = false
 
     /// `account` nil: the window lists every locked account (the panel's hint, R15).
-    init(appState: AppState, touchID: any TouchIDUnlocking, account: AccountView?) {
+    init(appState: AppState, touchID: any TouchIDUnlocking, account: AccountView?, notice: String? = nil) {
         self.appState = appState
         self.touchID = touchID
+        self.notice = notice
         let locked = appState.accounts.filter { !$0.unlocked }
         if let account, !locked.contains(where: { $0.id == account.id }) {
             accounts = locked + [account]

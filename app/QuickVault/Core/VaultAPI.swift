@@ -53,6 +53,9 @@ protocol VaultAPI: AnyObject, Sendable {
 
     /// The user's lock timeout. A policy may shorten it per account.
     func setTimeoutMinutes(_ minutes: UInt32)
+    /// The shortest lock timeout, in minutes, that the account's organization policies
+    /// allow. `nil` when the account is locked or no policy applies.
+    func policyTimeoutMinutes(accountId: String) -> UInt32?
     /// Locks (or logs out) idle accounts. Call it about every 30 seconds.
     func tick() -> [TimedOut]
     /// User activity: restarts the idle timers.

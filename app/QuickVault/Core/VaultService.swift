@@ -112,6 +112,8 @@ final class VaultService: VaultAPI {
 
     func setTimeoutMinutes(_ minutes: UInt32) { vault.setTimeoutMinutes(minutes: minutes) }
 
+    func policyTimeoutMinutes(accountId: String) -> UInt32? { vault.policyTimeoutMinutes(accountId: accountId) }
+
     func tick() -> [TimedOut] { vault.tick() }
 
     func touch() { vault.touch() }

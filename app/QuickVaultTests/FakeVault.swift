@@ -237,6 +237,12 @@ final class FakeVault: VaultAPI {
 
     func setTimeoutMinutes(_ minutes: UInt32) { timeoutMinutes = minutes }
 
+    /// The policy limits `policyTimeoutMinutes` returns, per account (locked or not: the
+    /// app decides which accounts count).
+    var policyLimits: [String: UInt32] = [:]
+
+    func policyTimeoutMinutes(accountId: String) -> UInt32? { policyLimits[accountId] }
+
     /// What `tick` returns; it also locks those accounts, as the core does.
     var timeouts: [TimedOut] = []
     private(set) var tickCalls = 0

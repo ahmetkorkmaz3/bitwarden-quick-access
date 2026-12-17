@@ -325,7 +325,60 @@ final class LoginModelTests: XCTestCase {
         XCTAssertTrue(finished.isEmpty, "No onFinished: no Touch ID enrollment, no panel")
         XCTAssertEqual(state.accounts.map(\.id), ["new-account"], "The list is read again")
         XCTAssertFalse(state.accounts[0].unlocked)
-        XCTAssertEqual(model.error, .locked)
+        // R20: "Signed in. Unlock to continue." replaces the bare "locked" error.
+        XCTAssertTrue(model.signedInLocked)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.password, "")
+    }
+
+    // MARK: Fix round 2 (R20)
+
+    func testFinishOfLockedAccountOpensUnlock() async {
+        var needsUnlock: [AccountView] = []
+        let model = modelAtCredentials()
+        model.onNeedsUnlock = { needsUnlock.append($0) }
+        // The core added the account locked (a lock event raced the login).
+        listAccountAtFinish(unlocked: false)
+
+        await startPasswordLogin(model)
+
+        XCTAssertTrue(finished.isEmpty, "No \"Signed in.\" and no Touch ID enrollment")
+        XCTAssertEqual(needsUnlock.map(\.id), ["new-account"], "The unlock window opens for the account")
+        XCTAssertTrue(model.signedInLocked)
+        XCTAssertEqual(model.screen, .done)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.password, "")
+    }
+
+    func testFinishOfUnlockedAccountDoesNotOpenUnlock() async {
+        var needsUnlock: [AccountView] = []
+        let model = modelAtCredentials()
+        model.onNeedsUnlock = { needsUnlock.append($0) }
+        listAccountAtFinish(unlocked: true)
+
+        await startPasswordLogin(model)
+
+        XCTAssertEqual(finished, ["new-account"])
+        XCTAssertTrue(needsUnlock.isEmpty)
+        XCTAssertFalse(model.signedInLocked)
+    }
+
+    func testResumeRefusedWithLockedOpensUnlock() async {
+        let account = FakeVault.account("a1", email: "user@example.test", unlocked: false)
+        vault.accountList = [account]
+        state.refreshAccounts()
+        vault.resumeSessionError = .locked
+        var needsUnlock: [AccountView] = []
+        let model = makeModel(resume: account)
+        model.onNeedsUnlock = { needsUnlock.append($0) }
+
+        model.password = "test-password"
+        await model.start()
+
+        XCTAssertEqual(vault.resumedSessions, ["a1"])
+        XCTAssertTrue(finished.isEmpty)
+        XCTAssertEqual(needsUnlock.map(\.id), ["a1"], "No dead end: the unlock window opens")
+        XCTAssertFalse(model.signedInLocked, "The new session was not taken")
         XCTAssertEqual(model.password, "")
     }
 
