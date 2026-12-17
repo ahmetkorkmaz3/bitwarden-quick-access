@@ -1,5 +1,9 @@
 # QuickVault: Quick Access for Bitwarden on macOS
 
+[![CI](https://github.com/ahmetkorkmaz3/bitwarden-quick-access/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmetkorkmaz3/bitwarden-quick-access/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ahmetkorkmaz3/bitwarden-quick-access)](https://github.com/ahmetkorkmaz3/bitwarden-quick-access/releases/latest)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+
 QuickVault is a Quick Access app for Bitwarden vaults on macOS. The source code is under GPL-3.0.
 It is not affiliated with or endorsed by Bitwarden, Inc.
 
@@ -25,11 +29,39 @@ QuickVault opens a search panel with a global shortcut. You find an item, then y
 
 The vault locks after 15 minutes by default.
 
+## Servers and sign-in
+
+- Servers: bitwarden.com, bitwarden.eu, and a self-hosted server. Vaultwarden works as a self-hosted server.
+- Sign-in: master password, API key, or SSO.
+- Two-step login: authenticator app, email, YubiKey, Duo, and WebAuthn.
+
+## Keyboard shortcuts
+
+Press ⌘/ in the panel to show this list.
+
+| Keys | Action |
+|---|---|
+| ⇧⌘Space | Open the panel (global, you can change it) |
+| ↩ | Fill, copy or show details |
+| ⌘↩ | Fill and submit |
+| ⌥↩ | Fill the TOTP code |
+| ⌘C | Copy the username. Without a username, copy the main value |
+| ⇧⌘C | Copy the password or the main value |
+| ⌥⌘C | Copy the TOTP code |
+| ⌘I | Show details |
+| ⌘R | Show or hide a value |
+| ⌘L | Show in large type |
+| ⌘O | Open the website |
+| ⌘K | Show the actions |
+| ⌘U | Unlock the locked accounts |
+| ↑ ↓ | Move |
+| esc | Go back or close |
+
+The copy keys use the same order as 1Password.
+
 ## Install
 
 Requirements: macOS 14 or later. QuickVault runs on Apple Silicon and Intel.
-
-Note: The repository is private today. The downloads and the Homebrew tap work after the repository is public. Until then, only people with access can use them.
 
 ### DMG
 
@@ -105,6 +137,10 @@ You need Rust stable with the two Apple targets, Xcode 27 and XcodeGen.
 
 The script signs the app with "QuickVault Self-Signed" if that identity exists. Otherwise it signs ad hoc.
 To make a release, read `docs/RELEASING.md`.
+
+## Contributing
+
+Read `CONTRIBUTING.md` before you open a pull request.
 
 ## Security
 

@@ -32,7 +32,7 @@
 - **Sürüm numaraları:** Etiket `vX.Y.Z` (yalnızca rakam). `CFBundleShortVersionString` = `X.Y.Z`. `CFBundleVersion` = `git rev-list --count HEAD` (her commit ile artar, Sparkle bunu karşılaştırır).
 - **GitHub Actions:** Üçüncü taraf action'lar commit SHA ile sabitlenir (yorumda sürüm adı). İş akışı izinleri en az düzeydedir: `ci.yml` için `contents: read`, `release.yml` için `contents: write`.
 - **Uygulama kimlikleri değişmez:** `org.quickvault.QuickVault`, `org.quickvault.QuickVaultCore`.
-- Belgeler ve hata metinleri ASD-STE100 kuralına uyar: `python3 /Users/ahmetkorkmaz3/.agents/skills/asd-ste100/scripts/ste-lint.py --fail-over 2.5 DOSYA`.
+- Belgeler ve hata metinleri ASD-STE100 kuralına uyar: `python3 ~/.agents/skills/asd-ste100/scripts/ste-lint.py --fail-over 2.5 DOSYA`.
 
 ## Review Focus
 

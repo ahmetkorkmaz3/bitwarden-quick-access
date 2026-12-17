@@ -14,7 +14,7 @@
 ## Global Constraints
 
 - macOS 14+, Swift 6 dil modu, `SWIFT_EMIT_LOC_STRINGS: YES`. Yeni metinler `String(localized:)` ile ve İngilizce.
-- Çalışma klasörü: `/Users/ahmetkorkmaz3/projects/quickvault-ui-refresh`, dal `ui-refresh`. Push ve main'e birleştirme yok.
+- Çalışma klasörü: `../quickvault-ui-refresh`, dal `ui-refresh`. Push ve main'e birleştirme yok.
 - Test komutu (her task sonunda): `cd app && xcodegen generate && xcodebuild -project QuickVault.xcodeproj -scheme QuickVault -destination 'platform=macOS' test`. İlk çalıştırma Rust çekirdeğini derler (`RustCore` hedefi).
 - Test sayısı 295'ten az olmaz. Davranışı bilerek değişen test, başında bir satırlık `// Plan 6:` yorumu ile nedenini yazar.
 - Çözülmüş kasa verisi diske yazılmaz. İkon betiği ve ekran görüntüleri kasa verisi içermez.

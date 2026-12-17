@@ -5,3 +5,5 @@ target/
 app/QuickVaultCore/Generated/
 app/QuickVault.xcodeproj/
 build/
+
+.DS_Store
