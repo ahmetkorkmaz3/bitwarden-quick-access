@@ -136,6 +136,13 @@ final class SearchModel: ObservableObject {
     @Published private(set) var overlay: PanelOverlay = .none
     /// The selected entry of the action menu.
     @Published private(set) var actionSelection = 0
+    /// The unlock screen inside the panel (Plan 6), or `nil`.
+    @Published private(set) var unlock: UnlockModel?
+    /// Makes the model of the panel's unlock screen. `nil` (the tests of Plan 3): the panel
+    /// asks for the unlock window (`onUnlockRequested`) as before.
+    var makeUnlockModel: ((AccountView?) -> UnlockModel)?
+    /// The panel's unlock screen opened an account: the search field gets the keyboard.
+    var onUnlockFinished: () -> Void = {}
     @Published private(set) var rows: [ItemRow] = []
     /// The selected result row (`ready`) or unlock row (`allLocked`).
     @Published private(set) var selection = 0
@@ -309,6 +316,7 @@ final class SearchModel: ObservableObject {
         clearValues()
         clearNotice()
         closeOverlay()
+        closeUnlock()
         focus = .list
         if selectedField != 0 { selectedField = 0 }
     }
@@ -350,6 +358,7 @@ final class SearchModel: ObservableObject {
             state = .ready
             lockedAccounts = accounts.filter { !$0.unlocked }
         }
+        syncUnlock()
         // The accounts changed or the panel shows: load the detail again.
         runSearch(reload: true)
     }
@@ -641,6 +650,56 @@ final class SearchModel: ObservableObject {
         overlay = .shortcuts
     }
 
+    // MARK: Unlock inside the panel (Plan 6)
+
+    /// Shows the unlock screen for `account` (`nil`: the first locked account). Without
+    /// `makeUnlockModel` the unlock window opens instead.
+    func showUnlock(account: AccountView? = nil) {
+        guard let makeUnlockModel else {
+            onUnlockRequested(account ?? lockedAccounts.first)
+            return
+        }
+        closeUnlock()
+        closeOverlay()
+        let model = makeUnlockModel(account)
+        guard model.selectedAccount != nil else { return }
+        model.onUnlocked = { [weak self] _ in self?.unlockDidFinish() }
+        let sessionExpired = model.onSessionExpired
+        model.onSessionExpired = { [weak self] account in
+            self?.closeUnlock()
+            sessionExpired(account)
+        }
+        unlock = model
+    }
+
+    /// Closes the unlock screen. The typed password is emptied.
+    func closeUnlock() {
+        guard let unlock else { return }
+        unlock.close()
+        self.unlock = nil
+    }
+
+    private func unlockDidFinish() {
+        closeUnlock()
+        refresh()
+        onUnlockFinished()
+    }
+
+    /// Keeps the unlock screen in step with the accounts: it shows while the panel is on
+    /// screen and every account is locked. It closes when no locked account is left.
+    private func syncUnlock() {
+        switch state {
+        case .allLocked:
+            // The account is passed: during the `$accounts` update `appState.accounts` still
+            // holds the old list, so the unlock model could not find a locked account.
+            if isShown, unlock == nil, makeUnlockModel != nil { showUnlock(account: lockedAccounts.first) }
+        case .noAccounts:
+            closeUnlock()
+        case .ready:
+            if lockedAccounts.isEmpty { closeUnlock() }
+        }
+    }
+
     func closeOverlay() {
         if overlay != .none { overlay = .none }
         if actionSelection != 0 { actionSelection = 0 }
@@ -674,6 +733,11 @@ final class SearchModel: ObservableObject {
     func handle(_ shortcut: PanelShortcut) -> Bool {
         if shortcut == .shortcuts {
             showShortcuts()
+            return true
+        }
+        if shortcut == .unlock {
+            guard !lockedAccounts.isEmpty else { return false }
+            showUnlock()
             return true
         }
         guard let row = selectedRow else { return false }

@@ -163,6 +163,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.onUnlockRequested = { [weak windows] account in windows?.showUnlock(account: account) }
         state.onSignInAgain = { [weak windows] account in windows?.showLogin(resume: account) }
         state.onRemoveAndAddAgain = { [weak windows] account in windows?.removeAndAddAgain(account) }
+        // With every account locked, the panel unlocks inside itself (Plan 6). The unlock
+        // window stays for the requests from the menu bar and the login.
+        // The model holds `state` already (`SearchModel.appState`): no new cycle.
+        panel.content.makeUnlockModel = { [weak windows] account in
+            let model = UnlockModel(appState: state, touchID: biometric, account: account)
+            model.onSessionExpired = { account in windows?.showLogin(resume: account) }
+            model.onRemoveAndAddAgain = { account in windows?.removeAndAddAgain(account) }
+            return model
+        }
         state.onAccountRemoved = { [weak biometric, weak windows] accountId in
             biometric?.remove(account: accountId)
             windows?.accountRemoved(accountId)

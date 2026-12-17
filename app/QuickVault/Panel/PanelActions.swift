@@ -160,9 +160,16 @@ extension SearchModel {
         }
     }
 
-    /// Esc: closes the menu or the shortcut list, then the detail. False: nothing was open
+    /// Esc: closes the unlock screen over a search, the menu or the shortcut list, then the
+    /// detail. False: nothing was open
     /// (the panel closes).
     func handleEscape() -> Bool {
+        // The unlock screen over a search (⌘U) closes. With every account locked it is the
+        // panel's content: Esc closes the panel.
+        if unlock != nil, state == .ready {
+            closeUnlock()
+            return true
+        }
         if overlay != .none {
             closeOverlay()
             return true
