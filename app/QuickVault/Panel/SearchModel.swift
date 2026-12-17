@@ -38,6 +38,14 @@ enum PanelShortcut: Equatable {
     case fillAndSubmit
     /// ⌥↩: fills the TOTP code.
     case fillTOTP
+    /// ⌘I: opens the detail of the selected item.
+    case showDetails
+    /// ⌘K: shows the action menu.
+    case actions
+    /// ⌘/: shows the shortcut list.
+    case shortcuts
+    /// ⌘U: shows the unlock screen for the locked accounts.
+    case unlock
 
     /// The shortcut of a key press, or `nil`. `characters` is the event's
     /// `charactersIgnoringModifiers` (it follows the keyboard layout).
@@ -50,6 +58,10 @@ enum PanelShortcut: Equatable {
         case ("l", [.command]): self = .largeType
         case ("o", [.command]): self = .openURL
         case ("r", [.command]): self = .toggleReveal
+        case ("i", [.command]): self = .showDetails
+        case ("k", [.command]): self = .actions
+        case ("/", [.command]): self = .shortcuts
+        case ("u", [.command]): self = .unlock
         // Return, or Enter of the keypad.
         case ("\r", [.command]), ("\u{3}", [.command]): self = .fillAndSubmit
         case ("\r", [.option]), ("\u{3}", [.option]): self = .fillTOTP
@@ -109,6 +121,8 @@ final class SearchModel: ObservableObject {
     /// The text of a plain field whose value could not be read.
     static let unavailable = "—"
     static let searchLimit: UInt32 = 50
+    /// The most suggestions the panel shows for an empty query (spec 2.2).
+    static let suggestionLimit = 3
     /// How long `notice` stays.
     static let noticeDuration: Duration = .seconds(2)
     /// The interval of the one-time code reads.
@@ -267,8 +281,8 @@ final class SearchModel: ObservableObject {
         }
         let item = selectedRow?.item
         if state == .ready {
-            rows = appState.vault.search(
-                query: query, context: searchContext, limit: Self.searchLimit)
+            rows = visibleRows(appState.vault.search(
+                query: query, context: searchContext, limit: Self.searchLimit))
         }
         let index = item.flatMap { item in rows.firstIndex { $0.item == item } } ?? 0
         select(index, reload: true)
@@ -297,6 +311,7 @@ final class SearchModel: ObservableObject {
         clearValues()
         clearNotice()
         focus = .list
+        if selectedField != 0 { selectedField = 0 }
     }
 
     /// Shows `text` in the panel for `noticeDuration`. With an `action` the notice has a
@@ -351,13 +366,13 @@ final class SearchModel: ObservableObject {
         if state == .ready {
             let perf = Perf.begin("SearchKeystroke")
             if waits {
-                rows = appState.vault.search(
-                    query: query, context: searchContext, limit: Self.searchLimit)
+                rows = visibleRows(appState.vault.search(
+                    query: query, context: searchContext, limit: Self.searchLimit))
                 Perf.end(perf)
             } else if let found = appState.vault.trySearch(
                 query: query, context: searchContext, limit: Self.searchLimit)
             {
-                rows = found
+                rows = visibleRows(found)
                 Perf.end(perf)
             } else {
                 markSearchPending()
@@ -368,8 +383,15 @@ final class SearchModel: ObservableObject {
         }
         clearSearchPending()
         select(0, reload: reload)
-        if focus != .list { focus = .list }
+        if isDetailOpen { closeDetail() }
         if selectedField != 0 { selectedField = 0 }
+    }
+
+    /// The rows the panel shows for a search result: all of them for a query, and for an
+    /// empty query only the first `suggestionLimit` items that match the front app or page.
+    private func visibleRows(_ found: [ItemRow]) -> [ItemRow] {
+        guard query.isEmpty else { return found }
+        return Array(found.filter(\.contextMatch).prefix(Self.suggestionLimit))
     }
 
     private func markSearchPending() {
@@ -415,6 +437,9 @@ final class SearchModel: ObservableObject {
         let item = selectedRow?.item
         if !reload, item != nil, item == loadedItem { return }
 
+        // A reload of the item in the open detail (a sync) keeps the detail open.
+        let keepsDetail = reload && isDetailOpen && item != nil && item == loadedItem
+        let field = selectedField
         loadedItem = item
         clearValues()
         if focus != .list { focus = .list }
@@ -432,8 +457,10 @@ final class SearchModel: ObservableObject {
             detail = nil
         }
         if detailLoadFailed != failed { detailLoadFailed = failed }
-        loadPlainValues()
-        reloadTOTP()
+        if keepsDetail, let fields = detail?.fields {
+            openDetail()
+            if fields.indices.contains(field) { selectedField = field }
+        }
     }
 
     /// Forgets every shown value: the plain values, the revealed secrets and the code. The
@@ -450,7 +477,7 @@ final class SearchModel: ObservableObject {
     /// reprompt grant). Does nothing while the panel is hidden or the item has no TOTP.
     func reloadTOTP() {
         stopTOTP()
-        guard isShown, let row = detail?.row, row.hasTotp else { return }
+        guard isShown, isDetailOpen, let row = detail?.row, row.hasTotp else { return }
         readTOTP(row.item)
     }
 
@@ -507,21 +534,46 @@ final class SearchModel: ObservableObject {
         }
     }
 
-    /// `→`: the arrow keys move in the detail.
+    /// True while the detail of the selected item is open (in place of the list).
+    var isDetailOpen: Bool { focus == .detail }
+
+    /// Opens the detail of the selected item and reads its plain values and TOTP code. The
+    /// values load only here (Plan 6): a selection in the list reads no value. `reveal`
+    /// selects that field, when the item has it.
+    func openDetail(reveal: FieldKey? = nil) {
+        guard let detail else { return }
+        if !isDetailOpen {
+            focus = .detail
+            selectedField = 0
+            loadPlainValues()
+            reloadTOTP()
+        }
+        if let reveal, let index = detail.fields.firstIndex(where: { $0.field == reveal }) {
+            selectedField = index
+        }
+    }
+
+    /// Closes the detail: the values are forgotten and the TOTP timer stops.
+    func closeDetail() {
+        clearValues()
+        focus = .list
+        if selectedField != 0 { selectedField = 0 }
+    }
+
+    /// `→`: opens the detail.
     func focusDetail() {
-        guard detail?.fields.isEmpty == false else { return }
-        focus = .detail
+        openDetail()
     }
 
     /// `←`: back to the list.
     func focusList() {
-        focus = .list
+        closeDetail()
     }
 
     func selectField(_ index: Int) {
         guard let detail, detail.fields.indices.contains(index) else { return }
+        openDetail()
         selectedField = index
-        focus = .detail
     }
 
     // MARK: Actions
@@ -593,6 +645,8 @@ final class SearchModel: ObservableObject {
         case .openURL:
             if let index = urlIndex { onOpenURL(row.item, index) }
         case .toggleReveal:
+            // In the list, ⌘R opens the detail on the main field: no value shows in a row.
+            if !isDetailOpen { openDetail(reveal: primaryField?.field) }
             if let field = targetField, !isHiddenByOrganization(field) {
                 onToggleReveal(row.item, field.field)
             }
@@ -600,6 +654,10 @@ final class SearchModel: ObservableObject {
             fill(.loginAndSubmit)
         case .fillTOTP:
             if row.hasTotp { fill(.totp) }
+        case .showDetails:
+            openDetail()
+        case .actions, .shortcuts, .unlock:
+            return false
         }
         return true
     }
