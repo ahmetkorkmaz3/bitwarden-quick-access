@@ -1,0 +1,124 @@
+import Foundation
+import QuickVaultCore
+
+/// What a fill does.
+enum FillMode: Equatable, Sendable {
+    /// Username and password.
+    case login
+    /// Username and password, then Return.
+    case loginAndSubmit
+    /// The current TOTP code only.
+    case totp
+}
+
+/// The kind of field that has the keyboard focus in the target app.
+enum FocusedField: Equatable, Sendable {
+    /// A password field: its text is not shown.
+    case secure
+    /// A plain text field.
+    case text
+    /// Not known (no Accessibility data, or not a text field).
+    case unknown
+}
+
+/// A key a fill presses between fields.
+enum FillKey: Equatable, Sendable {
+    case tab
+    case returnKey
+}
+
+/// One step of a fill: type a field's value, or press a key.
+enum FillStep: Equatable, Sendable {
+    case text(FieldKey)
+    case key(FillKey)
+}
+
+/// Why a fill stopped. Each case has a fixed message in `Localizable.xcstrings`.
+/// No case carries a value, a URL or item data.
+enum FillError: Error, Equatable, Sendable {
+    /// No Accessibility permission.
+    case notTrusted
+    /// Secure keyboard entry is on in another app: typed keys would not arrive.
+    case secureInput
+    /// The front app is not the app the panel opened for.
+    case targetChanged
+    /// No username and the focus is not on a password field.
+    case needsPasswordField
+    /// The keys could not be sent.
+    case typingFailed
+
+    /// The localized message for the user.
+    var message: String {
+        switch self {
+        case .notTrusted:
+            String(localized: "QuickVault needs Accessibility access to fill.")
+        case .secureInput:
+            String(localized: "Another app blocks typing (secure keyboard entry is on).")
+        case .targetChanged:
+            String(localized: "Fill stopped: the app changed.")
+        case .needsPasswordField:
+            String(localized: "Click the password field, then fill again.")
+        case .typingFailed:
+            String(localized: "QuickVault could not type into the app.")
+        }
+    }
+}
+
+/// Turns a fill mode and the focused field into steps. Pure: it sends nothing.
+enum FillPlan {
+    /// The steps of a fill, or `nil` when nothing may be typed.
+    ///
+    /// A password goes only into a password field, or after the username and Tab.
+    /// Without a username, a field that is not a password field gets nothing: the
+    /// password could otherwise land in a field that shows its text.
+    static func steps(mode: FillMode, focused: FocusedField, hasUsername: Bool) -> [FillStep]? {
+        let submit: [FillStep]
+        switch mode {
+        case .totp:
+            return [.text(.totp)]
+        case .login:
+            submit = []
+        case .loginAndSubmit:
+            submit = [.key(.returnKey)]
+        }
+        switch focused {
+        case .secure:
+            return [.text(.password)] + submit
+        case .text, .unknown:
+            guard hasUsername else { return nil }
+            return [.text(.username), .key(.tab), .text(.password)] + submit
+        }
+    }
+}
+
+/// Runs the steps of a fill with `driver`.
+///
+/// Nothing is sent when secure keyboard entry is on or when a value is missing, so a
+/// fill never stops half-typed for these reasons. A failed step stops the fill: the
+/// later steps do not run. In a native app (`browser == false`) a text step first
+/// tries to set the focused field's value with Accessibility, and types it only when
+/// that fails. In a browser the value is always typed: web pages do not see a value
+/// set through Accessibility.
+@MainActor
+func runFill(
+    steps: [FillStep],
+    values: [FieldKey: String],
+    pid: pid_t,
+    browser: Bool,
+    driver: any FillDriving
+) throws(FillError) {
+    if driver.secureInputOn { throw .secureInput }
+    for case .text(let field) in steps where values[field] == nil {
+        throw .typingFailed
+    }
+    for step in steps {
+        switch step {
+        case .text(let field):
+            guard let value = values[field] else { throw .typingFailed }
+            if !browser, driver.setFocusedValue(value, pid: pid) { continue }
+            try driver.type(value)
+        case .key(let key):
+            try driver.press(key)
+        }
+    }
+}

@@ -1,0 +1,133 @@
+import ApplicationServices
+import Carbon
+import Foundation
+
+/// Reads the focused field of another app and sends text and keys to it.
+@MainActor
+protocol FillDriving {
+    /// The kind of the field that has the focus in the app with `pid`.
+    func focusedField(pid: pid_t) -> FocusedField
+    /// Sets the value of the focused field with Accessibility. False when that fails.
+    func setFocusedValue(_ text: String, pid: pid_t) -> Bool
+    /// Types `text` into the front app.
+    func type(_ text: String) throws(FillError)
+    /// Presses `key` in the front app.
+    func press(_ key: FillKey) throws(FillError)
+    /// True when secure keyboard entry is on: typed keys would not arrive.
+    var secureInputOn: Bool { get }
+}
+
+/// The `FillDriving` of the app: Accessibility and `CGEvent`.
+/// It does not keep or log the text it types.
+@MainActor
+final class SystemFillDriver: FillDriving {
+    /// The most UTF-16 units one key event carries.
+    private static let chunkLength = 20
+    /// The pause between two chunks, in microseconds.
+    private static let chunkPause: useconds_t = 3_000
+    /// The longest wait for an answer from the target app, in seconds.
+    private static let axTimeout: Float = 0.5
+
+    private static let tabKey: CGKeyCode = 48
+    private static let returnKey: CGKeyCode = 36
+
+    init() {}
+
+    func focusedField(pid: pid_t) -> FocusedField {
+        guard let element = focusedElement(pid: pid) else { return .unknown }
+        if stringAttribute(element, kAXSubroleAttribute) == "AXSecureTextField" { return .secure }
+        switch stringAttribute(element, kAXRoleAttribute) {
+        case "AXTextField", "AXTextArea", "AXComboBox":
+            return .text
+        default:
+            return .unknown
+        }
+    }
+
+    func setFocusedValue(_ text: String, pid: pid_t) -> Bool {
+        guard let element = focusedElement(pid: pid) else { return false }
+        let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFString)
+        guard result == .success else { return false }
+        // A password field does not return its value. Other fields must return what
+        // was set: some apps answer `.success` and ignore the value.
+        if stringAttribute(element, kAXSubroleAttribute) == "AXSecureTextField" { return true }
+        return stringAttribute(element, kAXValueAttribute) == text
+    }
+
+    func type(_ text: String) throws(FillError) {
+        guard let source = CGEventSource(stateID: .hidSystemState) else { throw .typingFailed }
+        let chunks = Self.chunks(of: text)
+        for (index, chunk) in chunks.enumerated() {
+            if index > 0 { usleep(Self.chunkPause) }
+            for keyDown in [true, false] {
+                // Virtual key 0 with a Unicode string: the string is typed as is,
+                // whatever the keyboard layout (a Turkish layout too).
+                guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown) else {
+                    throw .typingFailed
+                }
+                // A modifier still held from the shortcut must not turn text into commands.
+                event.flags = []
+                chunk.withUnsafeBufferPointer { buffer in
+                    event.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
+                }
+                event.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    func press(_ key: FillKey) throws(FillError) {
+        guard let source = CGEventSource(stateID: .hidSystemState) else { throw .typingFailed }
+        let code = switch key {
+        case .tab: Self.tabKey
+        case .returnKey: Self.returnKey
+        }
+        for keyDown in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: keyDown) else {
+                throw .typingFailed
+            }
+            event.flags = []
+            event.post(tap: .cghidEventTap)
+        }
+    }
+
+    var secureInputOn: Bool {
+        IsSecureEventInputEnabled()
+    }
+
+    // MARK: - Helpers
+
+    /// `text` as UTF-16 chunks of at most `chunkLength` units. A chunk ends only between
+    /// Unicode scalars, so a surrogate pair is never split.
+    private static func chunks(of text: String) -> [[UniChar]] {
+        var chunks: [[UniChar]] = []
+        var current: [UniChar] = []
+        for scalar in text.unicodeScalars {
+            let units = Array(String(scalar).utf16)
+            if current.count + units.count > chunkLength {
+                chunks.append(current)
+                current = []
+            }
+            current.append(contentsOf: units)
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    private func focusedElement(pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, Self.axTimeout)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID()
+        else { return nil }
+        let element = unsafeDowncast(value, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(element, Self.axTimeout)
+        return element
+    }
+
+    private func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+        return value as? String
+    }
+}

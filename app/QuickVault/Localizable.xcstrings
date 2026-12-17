@@ -427,6 +427,23 @@
         }
       }
     },
+    "Another app blocks typing (secure keyboard entry is on)." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Another app blocks typing (secure keyboard entry is on)."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Başka bir uygulama yazmayı engelliyor (güvenli klavye girişi açık)."
+          }
+        }
+      }
+    },
     "Asks for the master password" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -593,6 +610,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Panoyu temizleme süresi"
+          }
+        }
+      }
+    },
+    "Click the password field, then fill again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Click the password field, then fill again."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Önce şifre alanına tıklayın, sonra tekrar doldurun."
           }
         }
       }
@@ -1104,6 +1138,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "F%lld"
+          }
+        }
+      }
+    },
+    "Fill stopped: the app changed." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fill stopped: the app changed."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Doldurma durdu: uygulama değişti."
           }
         }
       }
@@ -1921,6 +1972,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "QuickVault veri klasörünü açamadı."
+          }
+        }
+      }
+    },
+    "QuickVault could not type into the app." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QuickVault could not type into the app."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QuickVault uygulamaya yazamadı."
+          }
+        }
+      }
+    },
+    "QuickVault needs Accessibility access to fill." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QuickVault needs Accessibility access to fill."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "QuickVault doldurmak için Erişilebilirlik iznine ihtiyaç duyar."
           }
         }
       }
