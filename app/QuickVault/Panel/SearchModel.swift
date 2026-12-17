@@ -73,10 +73,12 @@ struct FooterHint: Equatable, Identifiable {
 ///
 /// - The search runs synchronously on each change of `query` (limit 50, no debounce). The
 ///   core answers in a few milliseconds. The empty query gives the core's order (frequent
-///   and recent items).
-/// - The model calls only `vault.search`, `vault.item` and, when a detail loads,
-///   `vault.reveal(purpose: .display)` for the `plain` fields (never guarded, so no
-///   reprompt). The account list comes from `AppState.accounts`, which the app refreshes.
+///   and recent items). A keystroke never waits for a sync that holds the vault: see
+///   `pendingSearch`.
+/// - The model calls only `vault.search`, `vault.trySearch`, `vault.item` and, when a
+///   detail loads, `vault.reveal(purpose: .display)` for the `plain` fields (never
+///   guarded, so no reprompt). The account list comes from `AppState.accounts`, which the
+///   app refreshes.
 /// - The item actions (copy, reveal, TOTP, large type, URL) are hooks: the `on...`
 ///   closures. `ItemActions.connectHooks()` sets them. By default they do nothing.
 /// - `plainValues` holds the values of the plain fields. `revealed` holds the secret values
@@ -97,9 +99,11 @@ final class SearchModel: ObservableObject {
     static let noticeDuration: Duration = .seconds(2)
     /// The interval of the one-time code reads.
     static let totpInterval: Duration = .seconds(1)
+    /// How long a search waits before it tries a busy vault again (see `runSearch`).
+    static let busyRetryDelay: Duration = .milliseconds(50)
 
     @Published var query = "" {
-        didSet { if query != oldValue { runSearch() } }
+        didSet { if query != oldValue { runSearch(waits: false) } }
     }
     @Published private(set) var rows: [ItemRow] = []
     /// The selected result row (`ready`) or unlock row (`allLocked`).
@@ -159,6 +163,10 @@ final class SearchModel: ObservableObject {
     private(set) var isShown = false
     private var totpTimer: (any ScheduledAction)?
     private var noticeTimer: (any ScheduledAction)?
+    /// True when a keystroke search found the vault busy (a sync applies, M-5): `rows`
+    /// belong to an older query. `vaultDidChange()` or `busyRetry` searches again.
+    private(set) var pendingSearch = false
+    private var busyRetry: (any ScheduledAction)?
 
     init(appState: AppState, clock: any ClockProtocol = SystemClock()) {
         self.appState = appState
@@ -195,6 +203,11 @@ final class SearchModel: ObservableObject {
     /// selected item's detail again, also when its `ItemRef` is the same (ruling R17). The
     /// selection stays on that item when it is still in the results.
     func vaultDidChange() {
+        if pendingSearch {
+            // The query changed while the sync held the vault: search the new query now.
+            runSearch(reload: true)
+            return
+        }
         let item = selectedRow?.item
         if state == .ready {
             rows = appState.vault.search(query: query, context: nil, limit: Self.searchLimit)
@@ -262,15 +275,44 @@ final class SearchModel: ObservableObject {
     /// Searches again and selects the first row. When the first row is the item already
     /// loaded (and `reload` is false), the detail and the values stay as they are. The focus
     /// always goes back to the list (R16): Enter and the arrows act on the new results.
-    private func runSearch(reload: Bool = false) {
+    ///
+    /// `waits: false` (a keystroke) uses `trySearch`: when the vault is busy, the rows,
+    /// the selection and the focus stay, `pendingSearch` is set and the search runs again
+    /// after `busyRetryDelay` (or at `vaultDidChange()`). Typing never blocks on a sync.
+    private func runSearch(reload: Bool = false, waits: Bool = true) {
         if state == .ready {
-            rows = appState.vault.search(query: query, context: nil, limit: Self.searchLimit)
+            if waits {
+                rows = appState.vault.search(query: query, context: nil, limit: Self.searchLimit)
+            } else if let found = appState.vault.trySearch(
+                query: query, context: nil, limit: Self.searchLimit)
+            {
+                rows = found
+            } else {
+                markSearchPending()
+                return
+            }
         } else if !rows.isEmpty {
             rows = []
         }
+        clearSearchPending()
         select(0, reload: reload)
         if focus != .list { focus = .list }
         if selectedField != 0 { selectedField = 0 }
+    }
+
+    private func markSearchPending() {
+        pendingSearch = true
+        busyRetry?.cancel()
+        busyRetry = clock.schedule(after: Self.busyRetryDelay) { [weak self] in
+            guard let self, self.pendingSearch else { return }
+            self.runSearch(waits: false)
+        }
+    }
+
+    private func clearSearchPending() {
+        pendingSearch = false
+        busyRetry?.cancel()
+        busyRetry = nil
     }
 
     // MARK: Selection

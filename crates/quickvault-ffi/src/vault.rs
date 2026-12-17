@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use quickvault_core::account::{Account, AccountManager, SystemClock, TimeoutAction};
 use quickvault_core::api::{ApiClient, Environment, Region};
@@ -31,6 +31,8 @@ pub(crate) type RaceHook = Box<dyn FnOnce(&Vault) + Send>;
 ///
 /// Locking: the `AccountManager` sits behind a `std::sync::Mutex` that is never held
 /// across an `.await`. The KDF and the network part of a sync run without it.
+/// `try_search` never waits for it: the panel calls it on each keystroke on the main
+/// thread, while a sync may hold it to apply a large vault.
 ///
 /// Sync: at most one sync per account runs at a time. A `sync` call for an account whose
 /// sync is running waits for that sync and returns its result (no second request). The
@@ -95,6 +97,28 @@ impl Vault {
     /// The email of each account (the account label of a row).
     fn labels(m: &AccountManager) -> HashMap<Uuid, String> {
         m.accounts().into_iter().map(|a| (a.id, a.email)).collect()
+    }
+
+    /// The rows of `search` and `try_search`.
+    fn search_rows(
+        m: &AccountManager,
+        query: &str,
+        context: Option<SearchContext>,
+        limit: u32,
+    ) -> Vec<ItemRow> {
+        let labels = Self::labels(m);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let ctx = context.map(Into::into);
+        m.search(query, ctx.as_ref(), limit)
+            .into_iter()
+            .filter_map(|hit| {
+                let s = m.item(hit.id).ok()?;
+                let label = labels.get(&hit.id.account).cloned().unwrap_or_default();
+                let mut r = row(&s, label);
+                r.context_match = hit.context_match;
+                Some(r)
+            })
+            .collect()
     }
 
     /// The lock generation now. Read it before the first await of an unlock.
@@ -318,20 +342,24 @@ impl Vault {
         context: Option<SearchContext>,
         limit: u32,
     ) -> Vec<ItemRow> {
-        let m = self.manager();
-        let labels = Self::labels(&m);
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        let ctx = context.map(Into::into);
-        m.search(&query, ctx.as_ref(), limit)
-            .into_iter()
-            .filter_map(|hit| {
-                let s = m.item(hit.id).ok()?;
-                let label = labels.get(&hit.id.account).cloned().unwrap_or_default();
-                let mut r = row(&s, label);
-                r.context_match = hit.context_match;
-                Some(r)
-            })
-            .collect()
+        Self::search_rows(&self.manager(), &query, context, limit)
+    }
+
+    /// `search` that does not wait: `None` when another call holds the manager (for
+    /// example a sync that applies a large vault). The panel keeps its rows and searches
+    /// again when the sync is done, so typing never blocks the main thread.
+    pub fn try_search(
+        &self,
+        query: String,
+        context: Option<SearchContext>,
+        limit: u32,
+    ) -> Option<Vec<ItemRow>> {
+        let m = match self.manager.try_lock() {
+            Ok(m) => m,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(Self::search_rows(&m, &query, context, limit))
     }
 
     /// Does the item belong to the web page? `Locked` when its account is locked.
@@ -784,6 +812,32 @@ pub(crate) mod tests {
         assert_eq!(v.search("Github".into(), None, 10).len(), 1);
         v.lock(id.to_string()).unwrap();
         assert!(v.search("Github".into(), None, 10).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn try_search_is_none_while_the_manager_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = seed(dir.path(), Region::Us);
+        let v = Vault::new(dir.path().to_string_lossy().into_owned()).unwrap();
+        v.unlock_password(id.to_string(), PASSWORD.into())
+            .await
+            .unwrap();
+        let ctx = SearchContext {
+            url: Some("https://gist.github.com/x".into()),
+            app_bundle_id: None,
+            app_name: None,
+        };
+        // Free: the same rows as `search`, with the context.
+        let rows = v
+            .try_search("Github".into(), Some(ctx.clone()), 10)
+            .unwrap();
+        assert_eq!(rows, v.search("Github".into(), Some(ctx.clone()), 10));
+        assert!(rows[0].context_match);
+        // Held by another call (for example a sync apply): `None`, no wait.
+        let held = v.manager();
+        assert_eq!(v.try_search("Github".into(), Some(ctx), 10), None);
+        drop(held);
+        assert_eq!(v.try_search("Github".into(), None, 10).unwrap().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

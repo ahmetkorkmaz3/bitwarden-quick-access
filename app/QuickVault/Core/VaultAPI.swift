@@ -6,7 +6,8 @@ import QuickVaultCore
 ///
 /// - Main actor: every call starts on the main actor. Synchronous calls run there and are
 ///   short (no network, no KDF). `search` stays synchronous: it runs on each keystroke and
-///   has a 5 ms budget. Async calls (KDF, network) run on the core's own runtime; the
+///   has a 5 ms budget. The keystroke path uses `trySearch`, so a sync that holds the
+///   vault never blocks typing. Async calls (KDF, network) run on the core's own runtime; the
 ///   caller awaits them, usually from a `Task`.
 /// - Errors: every call throws `UserFacingError`, never the raw `VaultError`.
 /// - Secrets: `reveal`, `totp` and `exportUserKey` return a copy that the caller owns.
@@ -19,6 +20,10 @@ protocol VaultAPI: AnyObject, Sendable {
     /// Searches the unlocked accounts. Locked accounts give no rows. Items that match
     /// `context` (a page or an app) rank first and have `contextMatch` set.
     func search(query: String, context: SearchContext?, limit: UInt32) -> [ItemRow]
+
+    /// `search` that does not wait: `nil` when another call holds the vault (for example a
+    /// sync that applies a large vault). The panel calls it on each keystroke.
+    func trySearch(query: String, context: SearchContext?, limit: UInt32) -> [ItemRow]?
 
     /// Does the item belong to the web page? Throws `locked` when its account is locked.
     func pageMatches(_ ref: ItemRef, pageURL: String) throws(UserFacingError) -> PageMatch

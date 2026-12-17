@@ -2021,4 +2021,49 @@ mod tests {
         assert!(seen.iter().all(|(_, auth)| auth == "Bearer at-2"));
         assert_eq!(m.search("gitlab", None, 10).len(), 1);
     }
+
+    /// Measures how long `sync_apply` holds the manager (and so the FFI mutex) for a
+    /// changed vault of 10,000 login items with URIs: the vault write, the decryption
+    /// of the summaries and the index rebuild. Run with
+    /// `cargo test --release -p quickvault-core sync_apply_hold_time_10k -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "measurement, not a check"]
+    async fn sync_apply_hold_time_10k() {
+        const N: u128 = 10_000;
+        let f = Fixture::new();
+        let (mut m, a, _) = two_accounts(&f);
+        unlock(&mut m, &f.store(), &a);
+        let names: Vec<String> = (0..N).map(|i| format!("Site {i}")).collect();
+        let plain: Vec<(u128, &str)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (0x1_0000 + i as u128, n.as_str()))
+            .collect();
+        let mut v: Value = serde_json::from_str(&a.vault(&plain)).unwrap();
+        for (i, c) in v["ciphers"].as_array_mut().unwrap().iter_mut().enumerate() {
+            c["login"]["uris"] = json!([
+                { "uri": enc(&a.key, &format!("https://login.site{i}.example.com/")),
+                  "match": null },
+                { "uri": enc(&a.key, &format!("macapp://com.example.app{i}")),
+                  "match": null },
+            ]);
+        }
+        let body = v.to_string();
+        let (client, _base, handle) = serve(vec![
+            ("200 OK", token_json("at-2", "rt-2")),
+            ("200 OK", "2".into()),
+            ("200 OK", body),
+        ])
+        .await;
+        let done = m.sync_begin(a.id()).unwrap().run(&client).await;
+        handle.await.unwrap();
+        let start = std::time::Instant::now();
+        let out = m.sync_apply(done).unwrap();
+        let held = start.elapsed();
+        assert_eq!(out.items, N as usize);
+        eprintln!(
+            "sync_apply_hold_time_10k: {:.1} ms",
+            held.as_secs_f64() * 1000.0
+        );
+    }
 }

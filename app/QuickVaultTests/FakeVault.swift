@@ -90,6 +90,13 @@ final class FakeVault: VaultAPI {
         return Array(ordered.prefix(Int(limit)))
     }
 
+    /// True: another call holds the vault (a sync applies), so `trySearch` returns `nil`.
+    var busy = false
+
+    func trySearch(query: String, context: SearchContext?, limit: UInt32) -> [ItemRow]? {
+        busy ? nil : search(query: query, context: context, limit: limit)
+    }
+
     func pageMatches(_ ref: ItemRef, pageURL: String) throws(UserFacingError) -> PageMatch {
         pageMatchRequests.append((ref, pageURL))
         if let account = accountList.first(where: { $0.id == ref.accountId }), !account.unlocked {

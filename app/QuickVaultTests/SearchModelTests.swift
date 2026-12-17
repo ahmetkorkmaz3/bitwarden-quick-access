@@ -436,6 +436,52 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(model.selection, 1)
     }
 
+    /// A sync holds the vault (M-5): typing does not wait. The old rows stay, and the sync's
+    /// `vaultDidChange()` runs the search of the new query.
+    func testBusyVaultKeepsRowsAndRetries() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        vault.rows = [Self.row("old")]
+        model.query = "o"
+        XCTAssertEqual(model.rows, [Self.row("old")])
+
+        vault.busy = true
+        vault.rows = [Self.row("new")]
+        model.query = "ne"
+        XCTAssertEqual(model.rows, [Self.row("old")])
+        XCTAssertEqual(vault.searchQueries.last, "o")
+
+        vault.busy = false
+        model.vaultDidChange()
+        XCTAssertEqual(vault.searchQueries.last, "ne")
+        XCTAssertEqual(model.rows, [Self.row("new")])
+        XCTAssertEqual(model.selection, 0)
+    }
+
+    /// A busy vault without a later `vaultDidChange()` (a sync without changes, a login):
+    /// the model tries the search again after a short delay, until the vault is free.
+    func testBusyVaultRetriesAfterDelay() {
+        let vault = FakeVault(accounts: [alice])
+        let state = AppState(vault: vault, settings: Settings())
+        state.refreshAccounts()
+        let clock = ManualClock()
+        let model = SearchModel(appState: state, clock: clock)
+        vault.rows = [Self.row("old")]
+        model.refresh()
+
+        vault.busy = true
+        vault.rows = [Self.row("new")]
+        model.query = "n"
+        XCTAssertEqual(model.rows, [Self.row("old")])
+        clock.advance(by: SearchModel.busyRetryDelay)
+        XCTAssertEqual(model.rows, [Self.row("old")])
+
+        vault.busy = false
+        clock.advance(by: SearchModel.busyRetryDelay)
+        XCTAssertEqual(vault.searchQueries.last, "n")
+        XCTAssertEqual(model.rows, [Self.row("new")])
+        XCTAssertEqual(clock.pendingCount, 0)
+    }
+
     /// The code is read once per second, only while the panel shows an item with TOTP. No
     /// timer runs otherwise.
     func testTotpPollsOnlyWhileShown() {
