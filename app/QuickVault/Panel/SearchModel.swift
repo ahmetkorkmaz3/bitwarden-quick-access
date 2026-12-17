@@ -50,6 +50,17 @@ enum PanelShortcut: Equatable {
     }
 }
 
+/// The one-time code of the detail.
+enum TotpDisplay: Equatable {
+    /// The item has no TOTP, or the panel is hidden.
+    case none
+    case code(TotpCode)
+    /// The item asks for the master password first (an item action asks for it).
+    case needsReprompt
+    /// The code could not be made.
+    case unavailable
+}
+
 /// One hint of the footer: the keys and what they do.
 struct FooterHint: Equatable, Identifiable {
     let keys: String
@@ -67,10 +78,13 @@ struct FooterHint: Equatable, Identifiable {
 ///   `vault.reveal(purpose: .display)` for the `plain` fields (never guarded, so no
 ///   reprompt). The account list comes from `AppState.accounts`, which the app refreshes.
 /// - The item actions (copy, reveal, TOTP, large type, URL) are hooks: the `on...`
-///   closures. Task 8 sets them. Until then they do nothing.
+///   closures. `ItemActions.connectHooks()` sets them. By default they do nothing.
 /// - `plainValues` holds the values of the plain fields. `revealed` holds the secret values
-///   the user chose to show (Task 8 fills it). A change of the selection and the hide of
-///   the panel empty both. Secret and password fields stay masked.
+///   the user chose to show (`ItemActions` fills it). A change of the selection, the hide
+///   of the panel and a lock (the accounts change) empty both. Secret and password fields
+///   stay masked.
+/// - TOTP: while the panel shows (`panelDidShow` to `panelDidHide`) and the selected item
+///   has TOTP, `vault.totp` runs once per second. No timer runs otherwise.
 /// - Nothing of an item is logged.
 @MainActor
 final class SearchModel: ObservableObject {
@@ -79,6 +93,10 @@ final class SearchModel: ObservableObject {
     /// The text of a plain field whose value could not be read.
     static let unavailable = "—"
     static let searchLimit: UInt32 = 50
+    /// How long `notice` stays.
+    static let noticeDuration: Duration = .seconds(2)
+    /// The interval of the one-time code reads.
+    static let totpInterval: Duration = .seconds(1)
 
     @Published var query = "" {
         didSet { if query != oldValue { runSearch() } }
@@ -103,6 +121,11 @@ final class SearchModel: ObservableObject {
     /// The selected field of the detail (`detail.fields` index). The arrow keys move it while
     /// `focus == .detail`.
     @Published private(set) var selectedField = 0
+    /// The one-time code of the selected item, while the panel shows.
+    @Published private(set) var totp: TotpDisplay = .none
+    /// A short message in the panel ("Hidden by your organization", an error). It goes away
+    /// after `noticeDuration`.
+    @Published private(set) var notice: String?
 
     /// The AppKit field of `SearchField`. `PanelController.show()` makes it the first
     /// responder.
@@ -127,12 +150,18 @@ final class SearchModel: ObservableObject {
     var onToggleReveal: (ItemRef, FieldKey) -> Void = { _, _ in }
 
     private let appState: AppState
+    private let clock: any ClockProtocol
     /// The item whose detail and values are loaded (`nil`: none).
     private var loadedItem: ItemRef?
     private var accountsSubscription: AnyCancellable?
+    /// True from `panelDidShow()` to `panelDidHide()`.
+    private var isShown = false
+    private var totpTimer: (any ScheduledAction)?
+    private var noticeTimer: (any ScheduledAction)?
 
-    init(appState: AppState) {
+    init(appState: AppState, clock: any ClockProtocol = SystemClock()) {
         self.appState = appState
+        self.clock = clock
         onAddAccountRequested = { [weak appState] in appState?.onAddAccount() }
         onUnlockRequested = { [weak appState] in appState?.onUnlockRequested($0) }
         apply(accounts: appState.accounts)
@@ -151,10 +180,37 @@ final class SearchModel: ObservableObject {
         apply(accounts: appState.accounts)
     }
 
-    /// The panel hid: forget the shown values and go back to the list.
+    /// The panel shows: read the state again and start the code of the selected item.
+    func panelDidShow() {
+        isShown = true
+        refresh()
+    }
+
+    /// The panel hid: forget the shown values and the notice, and go back to the list.
     func panelDidHide() {
+        isShown = false
         clearValues()
+        clearNotice()
         focus = .list
+    }
+
+    /// Shows `text` in the panel for `noticeDuration`.
+    func showNotice(_ text: String) {
+        noticeTimer?.cancel()
+        notice = text
+        // VoiceOver reads the notice (it is a fixed message, never item data).
+        NSAccessibility.post(
+            element: NSApp as Any, notification: .announcementRequested,
+            userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        noticeTimer = clock.schedule(after: Self.noticeDuration) { [weak self] in
+            self?.clearNotice()
+        }
+    }
+
+    private func clearNotice() {
+        noticeTimer?.cancel()
+        noticeTimer = nil
+        if notice != nil { notice = nil }
     }
 
     private func apply(accounts: [AccountView]) {
@@ -175,7 +231,8 @@ final class SearchModel: ObservableObject {
     }
 
     /// Searches again and selects the first row. When the first row is the item already
-    /// loaded (and `reload` is false), the detail, the values and the focus stay as they are.
+    /// loaded (and `reload` is false), the detail and the values stay as they are. The focus
+    /// always goes back to the list (R16): Enter and the arrows act on the new results.
     private func runSearch(reload: Bool = false) {
         if state == .ready {
             rows = appState.vault.search(query: query, limit: Self.searchLimit)
@@ -183,6 +240,8 @@ final class SearchModel: ObservableObject {
             rows = []
         }
         select(0, reload: reload)
+        if focus != .list { focus = .list }
+        if selectedField != 0 { selectedField = 0 }
     }
 
     // MARK: Selection
@@ -229,12 +288,48 @@ final class SearchModel: ObservableObject {
         }
         if detailLoadFailed != failed { detailLoadFailed = failed }
         loadPlainValues()
+        reloadTOTP()
     }
 
-    /// Forgets every shown value: the plain values and the revealed secrets.
+    /// Forgets every shown value: the plain values, the revealed secrets and the code. The
+    /// code timer stops.
     private func clearValues() {
         if !revealed.isEmpty { revealed = [:] }
         if !plainValues.isEmpty { plainValues = [:] }
+        stopTOTP()
+    }
+
+    // MARK: TOTP
+
+    /// Reads the code of the selected item again and restarts the timer (also after a
+    /// reprompt grant). Does nothing while the panel is hidden or the item has no TOTP.
+    func reloadTOTP() {
+        stopTOTP()
+        guard isShown, let row = detail?.row, row.hasTotp else { return }
+        readTOTP(row.item)
+    }
+
+    private func readTOTP(_ item: ItemRef) {
+        do {
+            totp = .code(try appState.vault.totp(item))
+        } catch .repromptRequired {
+            // No timer: the code shows after a reprompt (`reloadTOTP`).
+            totp = .needsReprompt
+            return
+        } catch {
+            totp = .unavailable
+            return
+        }
+        totpTimer = clock.schedule(after: Self.totpInterval) { [weak self] in
+            guard let self, self.isShown, self.detail?.row.item == item else { return }
+            self.readTOTP(item)
+        }
+    }
+
+    private func stopTOTP() {
+        totpTimer?.cancel()
+        totpTimer = nil
+        if totp != .none { totp = .none }
     }
 
     /// Reads the plain fields of the detail. A field that fails shows `unavailable`; the

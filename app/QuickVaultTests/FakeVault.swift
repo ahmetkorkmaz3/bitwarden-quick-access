@@ -19,6 +19,19 @@ final class FakeVault: VaultAPI {
         let purpose: Purpose
     }
     var syncError: UserFacingError?
+    /// Items with master password reprompt: `reveal` and `totp` throw `repromptRequired`
+    /// until `verifyPassword` grants the item's account.
+    var repromptItems: Set<ItemRef> = []
+    /// Fields the organization hides: `reveal` for copy or display throws `passwordHidden`.
+    var hiddenFields: [ItemRef: Set<FieldKey>] = [:]
+    /// The codes `totp` returns. A missing code throws `unknownItem`.
+    var totpCodes: [ItemRef: TotpCode] = [:]
+    /// The password `verifyPassword` accepts (`nil`: none).
+    var masterPassword: String?
+    private(set) var grantedAccounts: Set<String> = []
+    private(set) var totpRequests: [ItemRef] = []
+    private(set) var recordedUses: [ItemRef] = []
+    private(set) var verifyPasswordCalls = 0
 
     private(set) var lockAllCalls = 0
     private(set) var lockedAccountIds: [String] = []
@@ -60,13 +73,27 @@ final class FakeVault: VaultAPI {
 
     func reveal(_ ref: ItemRef, field: FieldKey, purpose: Purpose) throws(UserFacingError) -> String {
         revealRequests.append(RevealRequest(item: ref, field: field, purpose: purpose))
+        if repromptItems.contains(ref), !grantedAccounts.contains(ref.accountId) {
+            throw .repromptRequired
+        }
+        if purpose != .fill, hiddenFields[ref]?.contains(field) == true { throw .passwordHidden }
         guard let value = fieldValues[ref]?[field] else { throw .unknownItem }
         return value
     }
 
-    func totp(_ ref: ItemRef) throws(UserFacingError) -> TotpCode { throw .unknownItem }
+    func totp(_ ref: ItemRef) throws(UserFacingError) -> TotpCode {
+        totpRequests.append(ref)
+        if repromptItems.contains(ref), !grantedAccounts.contains(ref.accountId) {
+            throw .repromptRequired
+        }
+        guard let code = totpCodes[ref] else { throw .unknownItem }
+        return code
+    }
 
-    func recordUse(_ ref: ItemRef) throws(UserFacingError) {}
+    func recordUse(_ ref: ItemRef) throws(UserFacingError) { recordedUses.append(ref) }
+
+    /// The grant of a successful reprompt (master password or Touch ID).
+    func grant(accountId: String) { grantedAccounts.insert(accountId) }
 
     func lock(accountId: String) throws(UserFacingError) {
         guard let index = accountList.firstIndex(where: { $0.id == accountId }) else {
@@ -94,7 +121,9 @@ final class FakeVault: VaultAPI {
     }
 
     func verifyPassword(accountId: String, password: String) async throws(UserFacingError) {
-        throw .invalidCredentials
+        verifyPasswordCalls += 1
+        guard let masterPassword, password == masterPassword else { throw .invalidCredentials }
+        grantedAccounts.insert(accountId)
     }
 
     func verifyUserKey(accountId: String, key: Data) throws(UserFacingError) {

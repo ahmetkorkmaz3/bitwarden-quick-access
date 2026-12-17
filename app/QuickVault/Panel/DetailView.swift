@@ -3,11 +3,24 @@ import SwiftUI
 
 /// The detail of the selected item: its fields in the core's order. A value that is not
 /// revealed shows the mask. A password the organization hides reads "Hidden by your
-/// organization" and cannot be copied.
+/// organization" and cannot be copied. An item with TOTP shows its one-time code and the
+/// seconds left. The panel's short notice shows at the bottom.
 struct DetailView: View {
     @ObservedObject var model: SearchModel
 
     var body: some View {
+        content
+            .overlay(alignment: .bottom) {
+                if let notice = model.notice {
+                    NoticeView(text: notice)
+                        .padding(10)
+                        .transition(.opacity)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
         if let detail = model.detail {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -41,6 +54,10 @@ struct DetailView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { model.selectField(index) }
                     }
+
+                    if detail.row.hasTotp {
+                        TotpRowView(display: model.totp)
+                    }
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -56,6 +73,74 @@ struct DetailView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+/// The one-time code, in two groups of digits, and the seconds left.
+private struct TotpRowView: View {
+    let display: TotpDisplay
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(String(localized: "One-time code"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text(codeText)
+                    .font(.body.monospaced())
+                    .textSelection(.disabled)
+                if case .code(let code) = display {
+                    Text(String(localized: "\(Int(code.secondsLeft)) seconds left"))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(code.secondsLeft <= 5 ? Color.red : Color.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(String(localized: "One-time code"))
+        .accessibilityValue(accessibilityValue)
+    }
+
+    private var codeText: String {
+        switch display {
+        case .code(let code): Self.grouped(code.code)
+        case .needsReprompt: SearchModel.mask
+        case .none, .unavailable: SearchModel.unavailable
+        }
+    }
+
+    private var accessibilityValue: String {
+        switch display {
+        case .code(let code):
+            code.code + ", " + String(localized: "\(Int(code.secondsLeft)) seconds left")
+        case .needsReprompt: String(localized: "Hidden value")
+        case .none, .unavailable: String(localized: "Not available")
+        }
+    }
+
+    /// "123456" as "123 456", "12345678" as "1234 5678".
+    static func grouped(_ code: String) -> String {
+        guard code.count >= 6, code.count % 2 == 0 else { return code }
+        let half = code.index(code.startIndex, offsetBy: code.count / 2)
+        return code[..<half] + " " + code[half...]
+    }
+}
+
+/// A short message over the bottom of the detail.
+private struct NoticeView: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.callout)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.thickMaterial, in: Capsule())
+            .accessibilityAddTraits(.isStaticText)
+            .accessibilityLabel(text)
     }
 }
 

@@ -156,6 +156,63 @@ final class PanelControllerTests: XCTestCase {
         XCTAssertTrue(controller.isVisible)
     }
 
+    /// R11: an own window (reprompt, large type) lost the keyboard to another app. The
+    /// panel is not key and no own window is key: the panel hides.
+    @MainActor
+    func testOwnWindowLostKeyHidesPanel() {
+        let (_, controller) = makeController()
+        controller.show()
+        controller.keyWindowProvider = { nil }
+
+        controller.auxiliaryWindowDidClose(lostKey: true)
+        XCTAssertTrue(waitUntil { !controller.isVisible })
+    }
+
+    /// R11: the own window lost the keyboard to the panel (a click in the panel): it stays.
+    @MainActor
+    func testOwnWindowLostKeyToPanelKeepsPanel() {
+        let (_, controller) = makeController()
+        controller.show()
+        defer { controller.hide() }
+        let panel = controller.panel
+        controller.keyWindowProvider = { panel }
+
+        controller.auxiliaryWindowDidClose(lostKey: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(controller.isVisible)
+    }
+
+    /// R11: the user closed the own window (Esc, a click, Cancel, OK): the panel takes the
+    /// keyboard back, so it does not stay on screen without it.
+    @MainActor
+    func testOwnWindowDismissedGivesKeyBackToPanel() {
+        let (_, controller) = makeController()
+        controller.show()
+        defer { controller.hide() }
+        let own = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+            styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        own.isReleasedWhenClosed = false
+        own.makeKeyAndOrderFront(nil)
+        XCTAssertTrue(waitUntil { own.isKeyWindow })
+        own.orderOut(nil)
+
+        controller.auxiliaryWindowDidClose(lostKey: false)
+        XCTAssertTrue(waitUntil { controller.panel.isKeyWindow })
+        XCTAssertTrue(controller.isVisible)
+    }
+
+    @MainActor
+    func testHideRunsOnHide() {
+        let (_, controller) = makeController()
+        var calls = 0
+        controller.onHide = { calls += 1 }
+        controller.show()
+        controller.hide()
+        controller.hide()
+        XCTAssertEqual(calls, 1)
+    }
+
     @MainActor
     private func makeReadyController() -> (FakeVault, PanelController) {
         let vault = FakeVault(accounts: [FakeVault.account("a1", email: "a@example.com", unlocked: true)])

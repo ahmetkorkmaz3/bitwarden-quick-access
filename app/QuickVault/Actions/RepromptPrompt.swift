@@ -1,0 +1,266 @@
+import AppKit
+
+/// Touch ID for the master password reprompt (R5). Task 9 provides the real one. A `true`
+/// answer means the core has the reprompt grant (the verifier calls `vault.verifyUserKey`).
+protocol BiometricVerifier {
+    @MainActor func verify(account: String) async -> Bool
+}
+
+extension BiometricVerifier {
+    /// The default: no Touch ID, so the master password is asked.
+    @MainActor func verify(account: String) async -> Bool { false }
+}
+
+/// The verifier until Task 9: it always refuses.
+struct NoBiometricVerifier: BiometricVerifier {}
+
+/// Asks the user to confirm a reprompt item. `true`: the core has the grant and the action
+/// may call the core again.
+@MainActor
+protocol RepromptPresenting: AnyObject {
+    func confirm(accountId: String) async -> Bool
+    /// Closes an open prompt (the panel hides, an account locks). The open `confirm` returns
+    /// false.
+    func cancel()
+}
+
+/// The master password reprompt: Touch ID first when `Settings.touchIDEnabled`, then the
+/// master password (`askPassword`, which checks it with `vault.verifyPassword`). Cancel
+/// gives `false` and does nothing else.
+@MainActor
+final class RepromptPrompt: RepromptPresenting {
+    private let settings: @MainActor () -> Settings
+    private let biometric: any BiometricVerifier
+    private let askPassword: @MainActor (String) async -> Bool
+    private let cancelPassword: @MainActor () -> Void
+
+    init(
+        settings: @escaping @MainActor () -> Settings,
+        biometric: any BiometricVerifier = NoBiometricVerifier(),
+        askPassword: @escaping @MainActor (String) async -> Bool,
+        cancelPassword: @escaping @MainActor () -> Void = {}
+    ) {
+        self.settings = settings
+        self.biometric = biometric
+        self.askPassword = askPassword
+        self.cancelPassword = cancelPassword
+    }
+
+    func confirm(accountId: String) async -> Bool {
+        if settings().touchIDEnabled, await biometric.verify(account: accountId) {
+            return true
+        }
+        return await askPassword(accountId)
+    }
+
+    func cancel() {
+        cancelPassword()
+    }
+}
+
+/// The master password window of the reprompt. It is a child window of the search panel,
+/// so the panel stays while it is open (the panel's resign-key check sees an own key
+/// window). It is a non-activating panel: it takes the keyboard without activating the app.
+///
+/// - OK checks the password with `verify` (nil: right). A wrong password shows the fixed
+///   message and the window stays.
+/// - Cancel, Esc and a loss of the keyboard close it: `ask` returns false.
+/// - `onClose` tells the panel why the window closed (R11): `lostKey` true when another
+///   window took the keyboard.
+/// - The password is never logged. The field is emptied after each try.
+@MainActor
+final class RepromptWindowController {
+    var onClose: (_ lostKey: Bool) -> Void = { _ in }
+
+    private var window: RepromptWindow?
+    private weak var parent: NSWindow?
+    private var continuation: CheckedContinuation<Bool, Never>?
+
+    func ask(
+        email: String, parent: NSWindow?,
+        verify: @escaping @MainActor (String) async -> UserFacingError?
+    ) async -> Bool {
+        cancel()
+        return await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            let window = RepromptWindow(email: email)
+            self.window = window
+            self.parent = parent
+            window.onSubmit = { [weak self, weak window] password in
+                guard let self, let window else { return }
+                self.submit(password, in: window, verify: verify)
+            }
+            window.onCancel = { [weak self] in self?.finish(granted: false, lostKey: false) }
+            window.onLostKey = { [weak self] in self?.finish(granted: false, lostKey: true) }
+            if let parent {
+                let frame = parent.frame
+                window.setFrameOrigin(NSPoint(
+                    x: (frame.midX - window.frame.width / 2).rounded(),
+                    y: (frame.midY - window.frame.height / 2).rounded()))
+                parent.addChildWindow(window, ordered: .above)
+            } else {
+                window.center()
+            }
+            window.present()
+        }
+    }
+
+    /// Closes the window without a callback (the panel hides or an account locks).
+    func cancel() {
+        finish(granted: false, lostKey: nil)
+    }
+
+    private func submit(
+        _ password: String, in window: RepromptWindow,
+        verify: @escaping @MainActor (String) async -> UserFacingError?
+    ) {
+        guard !password.isEmpty else { return }
+        window.setBusy(true)
+        Task { @MainActor [weak self] in
+            let error = await verify(password)
+            guard let self, self.window === window else { return }
+            if let error {
+                window.showError(error.message)
+                window.setBusy(false)
+            } else {
+                self.finish(granted: true, lostKey: false)
+            }
+        }
+    }
+
+    /// `lostKey` nil: no `onClose` call.
+    private func finish(granted: Bool, lostKey: Bool?) {
+        guard let window else { return }
+        self.window = nil
+        parent?.removeChildWindow(window)
+        window.teardown()
+        continuation?.resume(returning: granted)
+        continuation = nil
+        if let lostKey { onClose(lostKey) }
+    }
+}
+
+/// The window of `RepromptWindowController`.
+@MainActor
+final class RepromptWindow: NSPanel {
+    var onSubmit: (String) -> Void = { _ in }
+    var onCancel: () -> Void = {}
+    var onLostKey: () -> Void = {}
+
+    private let passwordField = NSSecureTextField()
+    private let errorLabel = NSTextField(labelWithString: "")
+    private let okButton = NSButton()
+    private let cancelButton = NSButton()
+    private var isTornDown = false
+
+    init(email: String) {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 170),
+            styleMask: [.titled, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        title = String(localized: "Master password required")
+        isReleasedWhenClosed = false
+        hidesOnDeactivate = false
+        isFloatingPanel = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        setAccessibilityLabel(String(localized: "Master password required"))
+
+        let message = NSTextField(wrappingLabelWithString: UserFacingError.repromptRequired.message)
+        // The account's email is user data: shown as it is, never logged.
+        let account = NSTextField(labelWithString: email)
+        account.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        account.textColor = .secondaryLabelColor
+        account.lineBreakMode = .byTruncatingMiddle
+
+        passwordField.placeholderString = String(localized: "Master password")
+        passwordField.setAccessibilityLabel(String(localized: "Master password"))
+
+        errorLabel.textColor = .systemRed
+        errorLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        errorLabel.isHidden = true
+
+        okButton.title = String(localized: "Continue")
+        okButton.bezelStyle = .push
+        okButton.keyEquivalent = "\r"
+        okButton.target = self
+        okButton.action = #selector(submit)
+        cancelButton.title = String(localized: "Cancel")
+        cancelButton.bezelStyle = .push
+        cancelButton.keyEquivalent = "\u{1b}"
+        cancelButton.target = self
+        cancelButton.action = #selector(cancel)
+
+        let buttons = NSStackView(views: [cancelButton, okButton])
+        buttons.orientation = .horizontal
+        let stack = NSStackView(views: [message, account, passwordField, errorLabel, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            passwordField.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32),
+            message.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32),
+            buttons.trailingAnchor.constraint(equalTo: stack.trailingAnchor, constant: -16),
+        ])
+        contentView = content
+        setContentSize(content.fittingSize)
+    }
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    func present() {
+        makeKeyAndOrderFront(nil)
+        makeFirstResponder(passwordField)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        if !isTornDown { onLostKey() }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        cancel()
+    }
+
+    @objc private func submit() {
+        let password = passwordField.stringValue
+        passwordField.stringValue = ""
+        errorLabel.isHidden = true
+        onSubmit(password)
+    }
+
+    @objc private func cancel() {
+        onCancel()
+    }
+
+    func setBusy(_ busy: Bool) {
+        okButton.isEnabled = !busy
+        passwordField.isEnabled = !busy
+        if !busy { makeFirstResponder(passwordField) }
+    }
+
+    func showError(_ message: String) {
+        errorLabel.stringValue = message
+        errorLabel.isHidden = false
+        NSAccessibility.post(
+            element: errorLabel, notification: .announcementRequested,
+            userInfo: [.announcement: message])
+    }
+
+    /// Closes the window. No callback runs after this.
+    func teardown() {
+        isTornDown = true
+        passwordField.stringValue = ""
+        orderOut(nil)
+        close()
+    }
+}

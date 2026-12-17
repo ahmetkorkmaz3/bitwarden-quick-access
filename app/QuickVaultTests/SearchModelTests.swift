@@ -396,12 +396,13 @@ final class SearchModelTests: XCTestCase {
         model.revealed[.password] = "test-value"
         model.focusDetail()
 
-        // The next keystroke keeps the same top row: nothing reloads, nothing resets.
+        // The next keystroke keeps the same top row: nothing reloads. The focus goes back
+        // to the list (R16).
         model.query = "i"
         XCTAssertEqual(vault.itemRequests.count, items)
         XCTAssertEqual(vault.revealRequests.count, reveals)
         XCTAssertEqual(model.revealed, [.password: "test-value"])
-        XCTAssertEqual(model.focus, .detail)
+        XCTAssertEqual(model.focus, .list)
 
         // Another top row loads and clears.
         let second = Self.row("2")
@@ -411,6 +412,135 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(vault.itemRequests.last, second.item)
         XCTAssertTrue(model.revealed.isEmpty)
         XCTAssertEqual(model.focus, .list)
+    }
+
+    /// R16: any change of the query gives Enter and the arrows back to the list, also when
+    /// the top row stays the same.
+    func testQueryChangeMovesFocusToList() {
+        let (vault, _, model) = makeModel(accounts: [alice])
+        let first = Self.row("1")
+        let second = Self.row("2")
+        vault.rows = [first, second]
+        vault.details = [first.item: Self.loginDetail(first), second.item: Self.loginDetail(second)]
+        model.refresh()
+        model.focusDetail()
+        model.moveDown()
+        XCTAssertEqual(model.focus, .detail)
+        XCTAssertEqual(model.selectedField, 1)
+
+        model.query = "i"
+        XCTAssertEqual(model.focus, .list)
+        XCTAssertEqual(model.selection, 0)
+        // The arrows move the list again.
+        model.moveDown()
+        XCTAssertEqual(model.selection, 1)
+    }
+
+    /// The code is read once per second, only while the panel shows an item with TOTP. No
+    /// timer runs otherwise.
+    func testTotpPollsOnlyWhileShown() {
+        let vault = FakeVault(accounts: [alice])
+        let state = AppState(vault: vault, settings: Settings())
+        state.refreshAccounts()
+        let clock = ManualClock()
+        let model = SearchModel(appState: state, clock: clock)
+        let withCode = Self.row("1", totp: true)
+        let without = Self.row("2")
+        vault.rows = [withCode, without]
+        vault.details = [
+            withCode.item: Self.loginDetail(withCode), without.item: Self.loginDetail(without),
+        ]
+        vault.totpCodes[withCode.item] = TotpCode(code: "123456", secondsLeft: 20)
+
+        // The panel is hidden: no call, no timer.
+        model.refresh()
+        XCTAssertTrue(vault.totpRequests.isEmpty)
+        XCTAssertEqual(clock.pendingCount, 0)
+        XCTAssertEqual(model.totp, .none)
+
+        model.panelDidShow()
+        XCTAssertEqual(vault.totpRequests.count, 1)
+        XCTAssertEqual(model.totp, .code(TotpCode(code: "123456", secondsLeft: 20)))
+        vault.totpCodes[withCode.item] = TotpCode(code: "123456", secondsLeft: 19)
+        clock.advance(by: .seconds(1))
+        XCTAssertEqual(vault.totpRequests.count, 2)
+        XCTAssertEqual(model.totp, .code(TotpCode(code: "123456", secondsLeft: 19)))
+        clock.advance(by: .seconds(3))
+        XCTAssertEqual(vault.totpRequests.count, 5)
+
+        // An item without TOTP: the timer stops.
+        model.moveDown()
+        XCTAssertEqual(model.totp, .none)
+        XCTAssertEqual(clock.pendingCount, 0)
+        clock.advance(by: .seconds(5))
+        XCTAssertEqual(vault.totpRequests.count, 5)
+
+        // Back to the item, then the panel hides: the timer stops and the code is dropped.
+        model.moveUp()
+        XCTAssertEqual(vault.totpRequests.count, 6)
+        model.panelDidHide()
+        XCTAssertEqual(model.totp, .none)
+        XCTAssertEqual(clock.pendingCount, 0)
+        clock.advance(by: .seconds(5))
+        XCTAssertEqual(vault.totpRequests.count, 6)
+    }
+
+    func testTotpRepromptStopsPolling() {
+        let vault = FakeVault(accounts: [alice])
+        let state = AppState(vault: vault, settings: Settings())
+        state.refreshAccounts()
+        let clock = ManualClock()
+        let model = SearchModel(appState: state, clock: clock)
+        let first = Self.row("1", reprompt: true, totp: true)
+        vault.rows = [first]
+        vault.details = [first.item: Self.loginDetail(first)]
+        vault.totpCodes[first.item] = TotpCode(code: "654321", secondsLeft: 5)
+        vault.repromptItems = [first.item]
+
+        model.panelDidShow()
+        XCTAssertEqual(model.totp, .needsReprompt)
+        XCTAssertEqual(clock.pendingCount, 0)
+
+        // After a reprompt grant the code shows and the polling starts.
+        vault.grant(accountId: "a1")
+        model.reloadTOTP()
+        XCTAssertEqual(model.totp, .code(TotpCode(code: "654321", secondsLeft: 5)))
+        XCTAssertEqual(clock.pendingCount, 1)
+    }
+
+    func testLockDropsRevealedAndTotp() {
+        let vault = FakeVault(accounts: [alice])
+        let state = AppState(vault: vault, settings: Settings())
+        state.refreshAccounts()
+        let clock = ManualClock()
+        let model = SearchModel(appState: state, clock: clock)
+        let first = Self.row("1", totp: true)
+        vault.rows = [first]
+        vault.details = [first.item: Self.loginDetail(first)]
+        vault.totpCodes[first.item] = TotpCode(code: "123456", secondsLeft: 20)
+        model.panelDidShow()
+        model.revealed[.password] = "test-value"
+        XCTAssertEqual(clock.pendingCount, 1)
+
+        state.lockAll()
+        XCTAssertTrue(model.revealed.isEmpty)
+        XCTAssertEqual(model.totp, .none)
+        XCTAssertEqual(clock.pendingCount, 0)
+    }
+
+    func testNoticeClearsAfterDelayAndOnHide() {
+        let (_, state, _) = makeModel(accounts: [alice])
+        let clock = ManualClock()
+        let model = SearchModel(appState: state, clock: clock)
+        model.showNotice("A notice")
+        XCTAssertEqual(model.notice, "A notice")
+        clock.advance(by: SearchModel.noticeDuration)
+        XCTAssertNil(model.notice)
+
+        model.showNotice("A notice")
+        model.panelDidHide()
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(clock.pendingCount, 0)
     }
 
     func testKeystrokeCostWith10kRows() {

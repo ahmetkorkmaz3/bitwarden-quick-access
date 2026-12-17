@@ -13,6 +13,10 @@ final class PanelController {
     let panel: SearchPanel
     private let appState: AppState
     let content: SearchModel
+    /// Runs after each hide (`ItemActions.panelDidHide`: closes the prompt and large type).
+    var onHide: () -> Void = {}
+    /// The app's key window. The tests replace it.
+    var keyWindowProvider: () -> NSWindow? = { NSApp.keyWindow }
 
     /// The `PanelShow` interval (Instruments, Points of Interest) runs from the call of
     /// `show()`, which the shortcut's handler makes in the same turn of the run loop as
@@ -37,15 +41,37 @@ final class PanelController {
     }
 
     /// A click in another app hides the panel. A window of this app that takes the
-    /// keyboard (the reprompt or large type windows of later tasks) keeps it. The new key
-    /// window is known only on the next turn of the run loop.
+    /// keyboard (the reprompt or large type window) keeps it. The new key window is known
+    /// only on the next turn of the run loop.
     private func panelDidResignKey() {
+        // The panel itself does not count: it just gave the keyboard away.
+        hideOnNextTurnUnlessOwnWindowIsKey(panelCounts: false)
+    }
+
+    /// An own window (reprompt, large type) closed (R11).
+    /// - `lostKey` false: the user closed it (Esc, a click, Cancel, OK). The panel takes the
+    ///   keyboard back and the search field gets the focus.
+    /// - `lostKey` true: another window took the keyboard. When it is not the panel or
+    ///   another own window (a click in another app), the panel hides.
+    func auxiliaryWindowDidClose(lostKey: Bool) {
+        guard isVisible else { return }
+        if lostKey {
+            hideOnNextTurnUnlessOwnWindowIsKey(panelCounts: true)
+        } else {
+            panel.makeKeyAndOrderFront(nil)
+            if let field = content.searchField { panel.makeFirstResponder(field) }
+        }
+    }
+
+    private func hideOnNextTurnUnlessOwnWindowIsKey(panelCounts: Bool) {
         let showsBefore = showCount
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             // A show after the resign wins (the menu's "Open QuickVault").
             guard self.showCount == showsBefore else { return }
-            if let key = NSApp.keyWindow, key !== self.panel { return }
+            // Another window of this app (or the panel, when `panelCounts`) has the
+            // keyboard: keep the panel.
+            if let key = self.keyWindowProvider(), panelCounts || key !== self.panel { return }
             self.hide()
         }
     }
@@ -65,7 +91,7 @@ final class PanelController {
         if !isVisible {
             // Read the accounts and repeat the search: an item may have changed since the
             // last show.
-            content.refresh()
+            content.panelDidShow()
         }
         if !isVisible, let screen = NSScreen.main ?? NSScreen.screens.first {
             panel.setFrame(SearchPanel.frame(on: screen), display: false)
@@ -90,5 +116,6 @@ final class PanelController {
         guard isVisible else { return }
         panel.orderOut(nil)
         content.panelDidHide()
+        onHide()
     }
 }

@@ -6,6 +6,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) var appState: AppState?
     private var statusItemController: StatusItemController?
     private var panelController: PanelController?
+    private var clipboard: Clipboard?
+    private var itemActions: ItemActions?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // The unit tests run inside the app (hosted tests). They build their own state with a
@@ -33,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelController = panel
         state.onOpenPanel = { [weak panel] in panel?.toggle() }
         state.onHotkey = { [weak panel] in panel?.toggle() }
+        installItemActions(state: state, panel: panel)
         // A failure leaves the app running: the menu shows it and still opens the panel.
         state.registerHotkey()
 
@@ -42,8 +45,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // A copied value does not outlive the app: the pending clear runs now.
+        clipboard?.clearPendingNow()
         // Quitting locks every account, so no key stays in memory.
         appState?.vault.lockAll()
+    }
+
+    /// The item actions of the panel: the clipboard, the reprompt window (a child of the
+    /// panel), the large type window and the "Copied" note.
+    private func installItemActions(state: AppState, panel: PanelController) {
+        let clipboard = Clipboard(pasteboard: .general, clock: SystemClock())
+        self.clipboard = clipboard
+
+        let promptWindow = RepromptWindowController()
+        promptWindow.onClose = { [weak panel] lostKey in panel?.auxiliaryWindowDidClose(lostKey: lostKey) }
+        let reprompt = RepromptPrompt(
+            settings: { [weak state] in state?.settings ?? Settings() },
+            // Task 9 replaces it with the Touch ID verifier.
+            biometric: NoBiometricVerifier(),
+            askPassword: { [weak state, weak panel] accountId in
+                guard let state, let panel else { return false }
+                let email = state.accounts.first { $0.id == accountId }?.email ?? ""
+                return await promptWindow.ask(email: email, parent: panel.panel) { [weak state] password in
+                    guard let state else { return .other }
+                    do {
+                        try await state.vault.verifyPassword(accountId: accountId, password: password)
+                        return nil
+                    } catch {
+                        return UserFacingError(any: error)
+                    }
+                }
+            },
+            cancelPassword: { promptWindow.cancel() })
+
+        let largeType = LargeTypeController()
+        largeType.onClose = { [weak panel] lostKey in panel?.auxiliaryWindowDidClose(lostKey: lostKey) }
+
+        let hud = CopiedHUD()
+        let actions = ItemActions(
+            appState: state, model: panel.content, clipboard: clipboard,
+            reprompt: reprompt, largeType: largeType,
+            closePanel: { [weak panel] in panel?.hide() },
+            showCopied: { [weak panel] in
+                guard let panel else { return }
+                hud.show(near: panel.panel.frame)
+            })
+        actions.connectHooks()
+        panel.onHide = { [weak actions] in actions?.panelDidHide() }
+        itemActions = actions
     }
 
     private static var isRunningUnitTests: Bool {

@@ -1,0 +1,301 @@
+import AppKit
+import Combine
+import QuickVaultCore
+
+/// The actions on the selected item of the panel: copy, show or hide, large type, open URL
+/// and copy the one-time code.
+///
+/// Each action:
+/// 1. reads the value with `vault.reveal` (`.copy` to copy, `.display` to show, to open a
+///    URL and for large type) or `vault.totp`;
+/// 2. on `repromptRequired` asks `reprompt` (Touch ID first, then the master password) and,
+///    when it is confirmed, calls the core once more;
+/// 3. on `passwordHidden` does nothing and shows "Hidden by your organization" in the panel
+///    (other errors show their fixed message);
+/// 4. after a copy or an opened URL calls `vault.recordUse`;
+/// 5. after a copy closes the panel at once and shows the short "Copied" note (`showCopied`,
+///    a HUD near the panel). The panel closes first, so a ⌘V goes to the user's app.
+///
+/// The values are not logged and not kept: a copied value is on the pasteboard only, a
+/// shown value in `SearchModel.revealed` or the large type window only.
+@MainActor
+final class ItemActions {
+    private let appState: AppState
+    private let model: SearchModel
+    private let clipboard: Clipboard
+    private let reprompt: any RepromptPresenting
+    private let largeType: any LargeTypePresenting
+    private let openURLHandler: (URL) -> Bool
+    private let closePanel: () -> Void
+    private let showCopied: () -> Void
+    /// True while an action runs (it may wait for the reprompt): a second action is dropped.
+    private var isRunning = false
+    private var accountsSubscription: AnyCancellable?
+
+    init(
+        appState: AppState, model: SearchModel, clipboard: Clipboard,
+        reprompt: any RepromptPresenting, largeType: any LargeTypePresenting,
+        openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        closePanel: @escaping () -> Void,
+        showCopied: @escaping () -> Void
+    ) {
+        self.appState = appState
+        self.model = model
+        self.clipboard = clipboard
+        self.reprompt = reprompt
+        self.largeType = largeType
+        self.openURLHandler = openURL
+        self.closePanel = closePanel
+        self.showCopied = showCopied
+        // A lock (or any change of the accounts) closes the prompt and the large type: no
+        // value stays on screen for a locked account.
+        accountsSubscription = appState.$accounts
+            .dropFirst()
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.closeWindows() }
+            }
+    }
+
+    /// Sets the panel's action hooks (`SearchModel.on...`).
+    func connectHooks() {
+        model.onCopy = { [weak self] _, field in self?.run { await $0.copy(field: field) } }
+        model.onCopyTOTP = { [weak self] _ in self?.run { await $0.copyTOTP() } }
+        model.onLargeType = { [weak self] _, field in self?.run { await $0.showLargeType(field: field) } }
+        model.onOpenURL = { [weak self] _, index in self?.run { await $0.openURL(index: index) } }
+        model.onToggleReveal = { [weak self] _, field in self?.run { await $0.toggleReveal(field: field) } }
+    }
+
+    /// The panel hid: close the prompt and the large type window.
+    func panelDidHide() {
+        closeWindows()
+    }
+
+    private func closeWindows() {
+        reprompt.cancel()
+        largeType.close()
+    }
+
+    private func run(_ action: @escaping @MainActor (ItemActions) async -> Void) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await action(self)
+        }
+    }
+
+    /// The hooks pass the selected item: the actions use the selected item too.
+    private var currentItem: ItemRef? { model.selectedRow?.item }
+
+    // MARK: Actions
+
+    func copy(field: FieldKey) async {
+        await exclusive { [self] in
+            guard let item = currentItem,
+                  let value = await withReprompt(item, { [vault] () throws(UserFacingError) in
+                      try vault.reveal(item, field: field, purpose: .copy)
+                  })
+            else { return }
+            finishCopy(value, of: item)
+        }
+    }
+
+    func copyTOTP() async {
+        await exclusive { [self] in
+            guard let item = currentItem,
+                  let code = await withReprompt(item, { [vault] () throws(UserFacingError) in
+                      try vault.totp(item)
+                  })
+            else { return }
+            finishCopy(code.code, of: item)
+        }
+    }
+
+    /// Shows the field in clear text, or hides it when it is shown.
+    func toggleReveal(field: FieldKey) async {
+        await exclusive { [self] in
+            guard let item = currentItem else { return }
+            if model.revealed[field] != nil {
+                model.revealed[field] = nil
+                return
+            }
+            guard let value = await withReprompt(item, { [vault] () throws(UserFacingError) in
+                try vault.reveal(item, field: field, purpose: .display)
+            }) else { return }
+            // The selection may have changed meanwhile: show only on the same item.
+            guard currentItem == item else { return }
+            model.revealed[field] = value
+        }
+    }
+
+    func showLargeType(field: FieldKey) async {
+        await exclusive { [self] in
+            guard let item = currentItem,
+                  let value = await withReprompt(item, { [vault] () throws(UserFacingError) in
+                      try vault.reveal(item, field: field, purpose: .display)
+                  })
+            else { return }
+            largeType.show(value)
+        }
+    }
+
+    /// Opens a URL of the item (`UriView.index`) in the default browser. Only http and
+    /// https open (`webURL(from:)`).
+    func openURL(index: UInt32) async {
+        await exclusive { [self] in
+            guard let item = currentItem,
+                  let text = await withReprompt(item, { [vault] () throws(UserFacingError) in
+                      try vault.reveal(item, field: .uri(index: index), purpose: .display)
+                  })
+            else { return }
+            guard let url = Self.webURL(from: text) else {
+                model.showNotice(String(localized: "Only web addresses (http and https) can be opened."))
+                return
+            }
+            guard openURLHandler(url) else {
+                model.showNotice(UserFacingError.other.message)
+                return
+            }
+            recordUse(item)
+            closePanel()
+        }
+    }
+
+    // MARK: Helpers
+
+    private var vault: any VaultAPI { appState.vault }
+
+    private func exclusive(_ body: () async -> Void) async {
+        guard !isRunning else { return }
+        isRunning = true
+        defer { isRunning = false }
+        await body()
+    }
+
+    /// Runs `body`. On `repromptRequired` asks for the reprompt and runs it once more. Any
+    /// error shows its fixed message in the panel and gives `nil`. A cancelled reprompt
+    /// gives `nil` and shows nothing.
+    private func withReprompt<Value>(
+        _ item: ItemRef, _ body: () throws(UserFacingError) -> Value
+    ) async -> Value? {
+        do {
+            return try body()
+        } catch .repromptRequired {
+            guard await reprompt.confirm(accountId: item.accountId) else { return nil }
+            // The grant also lets the detail show the one-time code.
+            model.reloadTOTP()
+            do {
+                return try body()
+            } catch {
+                model.showNotice(error.message)
+                return nil
+            }
+        } catch {
+            model.showNotice(error.message)
+            return nil
+        }
+    }
+
+    private func finishCopy(_ value: String, of item: ItemRef) {
+        clipboard.copy(value, clearAfter: .seconds(appState.settings.clipboardSeconds))
+        recordUse(item)
+        closePanel()
+        showCopied()
+    }
+
+    /// The use only ranks the search: a failure is ignored.
+    private func recordUse(_ item: ItemRef) {
+        try? vault.recordUse(item)
+    }
+
+    // MARK: URL
+
+    /// The URL to open for an item's URI: http and https only. A URI without a scheme gets
+    /// `https://` ("example.com", "localhost:8080"). Any other scheme (javascript:, file:,
+    /// data:, an app's own scheme) gives nil.
+    static func webURL(from text: String) -> URL? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let candidate = hasScheme(trimmed) ? trimmed : "https://" + trimmed
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty
+        else { return nil }
+        return URL(string: candidate)
+    }
+
+    /// True when `text` starts with a URI scheme ("name:"). "host:port" is not a scheme.
+    private static func hasScheme(_ text: String) -> Bool {
+        guard let colon = text.firstIndex(of: ":") else { return false }
+        let scheme = text[..<colon]
+        guard let first = scheme.first, first.isASCII, first.isLetter,
+              scheme.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "+-.".contains($0)) })
+        else { return false }
+        // "localhost:8080" and "example.com:443/path": a port follows, not a scheme part.
+        let rest = text[text.index(after: colon)...]
+        let port = rest.prefix { $0 != "/" && $0 != "?" && $0 != "#" }
+        if !port.isEmpty, port.allSatisfy(\.isNumber), !rest.hasPrefix("//") { return false }
+        return true
+    }
+}
+
+/// The short "Copied" note after a copy: a small HUD near the panel's place for 1 second.
+/// It never takes the keyboard or the mouse and does not activate the app, so the user's
+/// app keeps the focus for ⌘V.
+@MainActor
+final class CopiedHUD {
+    static let duration: Duration = .seconds(1)
+    private var window: NSPanel?
+    private var hideTask: Task<Void, Never>?
+
+    func show(near frame: NSRect) {
+        hideTask?.cancel()
+        let window = self.window ?? Self.makeWindow()
+        self.window = window
+        let size = window.frame.size
+        window.setFrameOrigin(NSPoint(
+            x: (frame.midX - size.width / 2).rounded(),
+            y: (frame.midY - size.height / 2).rounded()))
+        window.orderFrontRegardless()
+        NSAccessibility.post(
+            element: window, notification: .announcementRequested,
+            userInfo: [.announcement: String(localized: "Copied")])
+        hideTask = Task { @MainActor [weak window] in
+            try? await Task.sleep(for: Self.duration)
+            guard !Task.isCancelled else { return }
+            window?.orderOut(nil)
+        }
+    }
+
+    private static func makeWindow() -> NSPanel {
+        let window = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 160, height: 56),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
+        window.ignoresMouseEvents = true
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = true
+
+        let background = NSVisualEffectView(frame: window.contentLayoutRect)
+        background.material = .hudWindow
+        background.blendingMode = .behindWindow
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 12
+        background.layer?.masksToBounds = true
+        let label = NSTextField(labelWithString: String(localized: "Copied"))
+        label.font = .systemFont(ofSize: 17, weight: .semibold)
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: background.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: background.centerYAnchor),
+        ])
+        window.contentView = background
+        window.setAccessibilityLabel(String(localized: "Copied"))
+        return window
+    }
+}
