@@ -29,6 +29,16 @@ enum FeedOverride {
     }
 }
 
+/// Picks the feed address. A valid loopback override wins. Otherwise the address is the one
+/// from the app's Info.plist. Sparkle does not read `SUFeedURL` from the user defaults then,
+/// because the delegate value wins over them.
+enum FeedResolver {
+    static func feed(defaults: UserDefaults, bundledFeed: String?) -> String? {
+        FeedOverride.url(from: defaults.string(forKey: FeedOverride.defaultsKey))?.absoluteString
+            ?? bundledFeed
+    }
+}
+
 /// Sparkle 2 behind `AppUpdating`.
 ///
 /// - Sparkle checks the EdDSA signature of each update with `SUPublicEDKey`.
@@ -38,9 +48,14 @@ enum FeedOverride {
 @MainActor
 final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate {
     private var controller: SPUStandardUpdaterController?
+    nonisolated(unsafe) private let defaults: UserDefaults
+    /// `SUFeedURL` of the Info.plist, read once at start-up.
+    nonisolated private let bundledFeed: String?
 
     /// Starts Sparkle. Call it once, from the main thread, at start-up.
-    override init() {
+    init(bundle: Bundle = .main, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        bundledFeed = bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String
         super.init()
         controller = SPUStandardUpdaterController(
             startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
@@ -57,10 +72,10 @@ final class SparkleUpdater: NSObject, AppUpdating, SPUUpdaterDelegate {
 
     // MARK: SPUUpdaterDelegate
 
-    /// Sparkle calls this on the main thread. It reads `UserDefaults` only, so it needs no
-    /// actor.
+    /// Sparkle calls this on the main thread. It reads constants and `UserDefaults` only, so it
+    /// needs no actor.
     nonisolated func feedURLString(for updater: SPUUpdater) -> String? {
-        FeedOverride.url(from: UserDefaults.standard.string(forKey: FeedOverride.defaultsKey))?.absoluteString
+        FeedResolver.feed(defaults: defaults, bundledFeed: bundledFeed)
     }
 }
 
