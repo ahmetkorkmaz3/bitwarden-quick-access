@@ -61,6 +61,22 @@ final class FillTargetTests: XCTestCase {
         XCTAssertNil(SystemContextReader.webURL(from: "", addsScheme: true))
     }
 
+    /// The page of the focused window: its web area's URL first, else its address field.
+    /// Nothing else (no other window) is a source.
+    func testFocusedPageURL() {
+        let page = URL(string: "https://www.adobe.com/login")
+        XCTAssertEqual(
+            SystemContextReader.focusedPageURL(webArea: page, addressField: "localhost:3000"),
+            page, "The web area wins over the address field")
+        XCTAssertEqual(
+            SystemContextReader.focusedPageURL(webArea: nil, addressField: "adobe.com/login"),
+            URL(string: "https://adobe.com/login"))
+        XCTAssertNil(
+            SystemContextReader.focusedPageURL(webArea: URL(string: "chrome://newtab"), addressField: nil))
+        XCTAssertNil(SystemContextReader.focusedPageURL(webArea: nil, addressField: "Search Google or type a URL"))
+        XCTAssertNil(SystemContextReader.focusedPageURL(webArea: nil, addressField: nil))
+    }
+
     /// The frontmost app is QuickVault itself: no target.
     @MainActor
     func testOwnAppIsNoTarget() {

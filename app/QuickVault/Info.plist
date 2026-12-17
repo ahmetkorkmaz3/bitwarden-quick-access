@@ -31,8 +31,6 @@
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSAppleEventsUsageDescription</key>
-	<string>QuickVault reads the address of the active tab to suggest and fill the matching login.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>GPL-3.0</string>
 </dict>

@@ -3558,6 +3558,23 @@
         }
       }
     },
+    "Username filled. Go to the password step, then fill again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Username filled. Go to the password step, then fill again."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kullanıcı adı yazıldı. Şifre adımına geçin, sonra tekrar doldurun."
+          }
+        }
+      }
+    },
     "Waiting for the browser…" : {
       "extractionState" : "manual",
       "localizations" : {

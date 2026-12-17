@@ -13,22 +13,23 @@ protocol ContextReading {
     func pageURL(for target: FillTarget) async -> URL?
 }
 
-/// The real `ContextReading`: `NSWorkspace`, Apple Events (Safari, Chromium) and
-/// Accessibility (Firefox).
+/// The real `ContextReading`: `NSWorkspace` and Accessibility.
 ///
-/// - Apple Events go only to the browsers of `Browser.kind(bundleId:)` and only ask for the
-///   URL of the active tab. Nothing else is sent.
-/// - The scripts and the Accessibility reads run on one serial queue, never on the main
-///   thread. After `pageURLTimeout` or on any error the result is `nil`.
+/// - The page URL comes from the browser's focused window only: its web area's URL, else
+///   its address field. A script's "front window" can be another window (trial, Plan 4).
+/// - The Accessibility reads run on one serial queue, never on the main thread. After
+///   `pageURLTimeout` or on any error the result is `nil`.
 /// - URLs are never logged.
 @MainActor
 final class SystemContextReader: ContextReading {
     /// How long `pageURL(for:)` waits for the browser.
     nonisolated static let pageURLTimeout: DispatchTimeInterval = .milliseconds(500)
-    /// The depth limit of the Accessibility search for Firefox's toolbar and field.
+    /// The depth limit of the Accessibility search for a toolbar and its address field.
     nonisolated static let accessibilityDepth = 6
+    /// How deep below the window the web area may be (browsers nest it in many groups).
+    nonisolated static let webAreaDepth = 20
 
-    /// The one serial queue of the Apple Events and the Accessibility reads.
+    /// The one serial queue of the Accessibility reads.
     private nonisolated static let queue = DispatchQueue(
         label: "org.quickvault.QuickVault.context", qos: .userInitiated)
 
@@ -87,23 +88,34 @@ final class SystemContextReader: ContextReading {
     }
 
     func pageURL(for target: FillTarget) async -> URL? {
-        // The bundle id goes into the script only when it is one of the listed browsers. An
-        // `.other` browser is never in the list: its URL is not read.
+        // Only the listed browsers: an `.other` browser's URL is not read (a fill always asks).
         guard let bundleId = target.bundleId, let browser = Browser.kind(bundleId: bundleId)
         else { return nil }
         let pid = target.pid
-        let raw: String?
         switch browser {
-        case .safari:
-            raw = await Self.run(Self.appleScript(bundleId: bundleId, "URL of front document"))
-        case .chromium:
-            raw = await Self.run(Self.appleScript(bundleId: bundleId, "URL of active tab of front window"))
-        case .firefox:
-            raw = await Self.run { Self.firefoxAddress(pid: pid) }
+        case .safari, .chromium, .firefox:
+            // Only the focused window counts: a browser's "front window" for scripts can be
+            // another window (a page on another site would then match or not match the item).
+            let raw = await Self.run {
+                Self.focusedPageURL(pid: pid, enablesWebTree: browser == .chromium)?.absoluteString
+            }
+            return raw.flatMap { URL(string: $0) }
         case .other:
             return nil
         }
-        return raw.flatMap { Self.webURL(from: $0, addsScheme: browser == .firefox) }
+    }
+
+    /// The page of the focused window: the URL of its web area (the page the user sees), else
+    /// the text of its address field (a browser can hide the `https://`). `nil` when neither
+    /// is an `http` or `https` address with a host.
+    nonisolated static func focusedPageURL(webArea: URL?, addressField: String?) -> URL? {
+        if let webArea {
+            return webURL(from: webArea.absoluteString, addsScheme: false)
+        }
+        guard let text = addressField?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.contains(where: \.isWhitespace)
+        else { return nil }
+        return webURL(from: text, addsScheme: true)
     }
 
     /// The URL of `raw` when it is an `http` or `https` address with a host, else `nil`.
@@ -150,58 +162,60 @@ final class SystemContextReader: ContextReading {
         }
     }
 
-    /// A job that asks the app `bundleId` for `query` with `NSAppleScript` and returns the
-    /// string result, or `nil` on any error (the error is not logged: it may name the page).
-    /// The script gives up after 1 s, so that a browser that does not answer cannot keep the
-    /// serial queue busy (the default Apple Event timeout is 120 s).
-    private nonisolated static func appleScript(
-        bundleId: String, _ query: String
-    ) -> @Sendable () -> String? {
-        let source = """
-            with timeout of 1 second
-            tell application id "\(bundleId)" to return \(query)
-            end timeout
-            """
-        return {
-            var error: NSDictionary?
-            guard let script = NSAppleScript(source: source) else { return nil }
-            let result = script.executeAndReturnError(&error)
-            guard error == nil else { return nil }
-            return result.stringValue
-        }
+    // MARK: The focused window (Accessibility)
+
+    /// Chromium builds the web page's tree only for an assistive client. These attributes ask
+    /// for it (`AXManualAccessibility` for Chromium apps, `AXEnhancedUserInterface` as a
+    /// screen reader does). Other apps refuse them: the result does not matter.
+    nonisolated static func enableWebTree(_ app: AXUIElement) {
+        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
     }
 
-    // MARK: Firefox (Accessibility)
-
-    /// The value of the first text field in the toolbar of Firefox's focused window: the
-    /// address field. `nil` without the Accessibility permission or when not found.
-    private nonisolated static func firefoxAddress(pid: pid_t) -> String? {
+    /// The page URL of the focused window of `pid`, with `focusedPageURL(webArea:addressField:)`.
+    /// `nil` without the Accessibility permission or when nothing is found.
+    private nonisolated static func focusedPageURL(pid: pid_t, enablesWebTree: Bool) -> URL? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.4)
+        if enablesWebTree { enableWebTree(app) }
         guard let window = element(attribute(kAXFocusedWindowAttribute, of: app)) else {
             return nil
         }
-        // Firefox has more than one toolbar (the tab strip, the navigation bar): the address
-        // field is the first text field of a toolbar.
-        for toolbar in descendants(of: window, role: kAXToolbarRole as String, depth: 0) {
-            if let field = descendants(
-                of: toolbar.element, role: kAXTextFieldRole as String, depth: toolbar.depth
-            ).first {
-                return attribute(kAXValueAttribute, of: field.element) as? String
+        AXUIElementSetMessagingTimeout(window, 0.4)
+        // The web area of the active tab. A tree that is still being built has none yet.
+        var webArea: URL?
+        if let area = descendants(
+            of: window, role: "AXWebArea", depth: 0, maxDepth: webAreaDepth, firstLevelOnly: true
+        ).first {
+            webArea = attribute(kAXURLAttribute, of: area.element).flatMap { value -> URL? in
+                CFGetTypeID(value) == CFURLGetTypeID() ? (value as! URL) : nil
             }
         }
-        return nil
+        // The address field: the first text field of a toolbar.
+        var address: String?
+        if webArea == nil {
+            for toolbar in descendants(of: window, role: kAXToolbarRole as String, depth: 0) {
+                if let field = descendants(
+                    of: toolbar.element, role: kAXTextFieldRole as String, depth: toolbar.depth
+                ).first {
+                    address = attribute(kAXValueAttribute, of: field.element) as? String
+                    break
+                }
+            }
+        }
+        return focusedPageURL(webArea: webArea, addressField: address)
     }
 
     /// The elements with `role` below `root` (which is at `depth`), breadth first, down to
     /// `accessibilityDepth` levels below the window. The search does not go below a match.
     private nonisolated static func descendants(
-        of root: AXUIElement, role: String, depth: Int
+        of root: AXUIElement, role: String, depth: Int, maxDepth: Int = accessibilityDepth,
+        firstLevelOnly: Bool = false
     ) -> [(element: AXUIElement, depth: Int)] {
         var matches: [(element: AXUIElement, depth: Int)] = []
         var level = children(of: root)
         var levelDepth = depth + 1
-        while !level.isEmpty, levelDepth <= accessibilityDepth {
+        while !level.isEmpty, levelDepth <= maxDepth {
             var next: [AXUIElement] = []
             for child in level {
                 if attribute(kAXRoleAttribute, of: child) as? String == role {
@@ -210,6 +224,8 @@ final class SystemContextReader: ContextReading {
                     next.append(contentsOf: children(of: child))
                 }
             }
+            // `firstLevelOnly`: stop at the first level with a match (the tree can be large).
+            if firstLevelOnly, !matches.isEmpty { break }
             level = next
             levelDepth += 1
         }

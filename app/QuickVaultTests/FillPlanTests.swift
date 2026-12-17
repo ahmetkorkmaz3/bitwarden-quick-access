@@ -64,6 +64,31 @@ final class FillPlanTests: XCTestCase {
         XCTAssertFalse(driver.sentAnything, "\(driver.calls)")
     }
 
+    /// The target app itself turns on secure keyboard entry in a password field (Chrome
+    /// does): its own secure input does not block typing into it.
+    func testSecureInputOfTheTargetDoesNotBlock() throws {
+        let driver = FakeFillDriver()
+        driver.secureInputOn = true
+        driver.secureInputOwner = pid
+        try runFill(steps: [.text(.password)], values: values, pid: pid, browser: true, driver: driver)
+        XCTAssertEqual(driver.calls, [.type("pass-test")])
+    }
+
+    /// Secure input of an unknown or other app still blocks.
+    func testSecureInputOfAnotherAppBlocks() {
+        for owner in [pid_t?.none, pid + 1] {
+            let driver = FakeFillDriver()
+            driver.secureInputOn = true
+            driver.secureInputOwner = owner
+            XCTAssertThrowsError(
+                try runFill(steps: [.text(.password)], values: values, pid: pid, browser: true, driver: driver)
+            ) { error in
+                XCTAssertEqual(error as? FillError, .secureInput)
+            }
+            XCTAssertFalse(driver.sentAnything)
+        }
+    }
+
     func testBrowserAlwaysTypes() throws {
         let driver = FakeFillDriver()
         driver.setValueResult = true
@@ -72,8 +97,37 @@ final class FillPlanTests: XCTestCase {
             values: values, pid: pid, browser: true, driver: driver
         )
         XCTAssertEqual(driver.calls, [
-            .type("user-test"), .press(.tab), .type("pass-test"), .press(.returnKey),
+            .type("user-test"), .press(.tab), .secureFocus, .type("pass-test"), .press(.returnKey),
         ])
+    }
+
+    /// Two-step pages (the username first, the password on a later page): the Tab does not
+    /// reach a password field. The password is not typed, and the fill says why.
+    func testPasswordAfterTabNeedsPasswordField() {
+        for browser in [true, false] {
+            let driver = FakeFillDriver()
+            driver.setValueResult = true
+            driver.secureAfterTab = false
+            XCTAssertThrowsError(
+                try runFill(
+                    steps: [.text(.username), .key(.tab), .text(.password), .key(.returnKey)],
+                    values: values, pid: pid, browser: browser, driver: driver
+                )
+            ) { error in
+                XCTAssertEqual(error as? FillError, .usernameOnly)
+            }
+            XCTAssertFalse(driver.calls.contains(.type("pass-test")), "\(driver.calls)")
+            XCTAssertFalse(driver.calls.contains(.setValue("pass-test")), "\(driver.calls)")
+            XCTAssertFalse(driver.calls.contains(.press(.returnKey)), "\(driver.calls)")
+        }
+    }
+
+    /// A password step with no Tab before it (the focus was a password field) needs no check.
+    func testPasswordWithoutTabSkipsTheCheck() throws {
+        let driver = FakeFillDriver()
+        driver.secureAfterTab = false
+        try runFill(steps: [.text(.password)], values: values, pid: pid, browser: true, driver: driver)
+        XCTAssertEqual(driver.calls, [.type("pass-test")])
     }
 
     func testNativeTriesAccessibilityFirst() throws {
@@ -85,7 +139,7 @@ final class FillPlanTests: XCTestCase {
         )
         // After the Tab, the password is typed: the Tab event is posted asynchronously, so
         // an Accessibility set could still reach the username field.
-        XCTAssertEqual(set.calls, [.setValue("user-test"), .press(.tab), .type("pass-test")])
+        XCTAssertEqual(set.calls, [.setValue("user-test"), .press(.tab), .secureFocus, .type("pass-test")])
         XCTAssertEqual(set.pids, [pid])
 
         let fallback = FakeFillDriver()
@@ -103,7 +157,7 @@ final class FillPlanTests: XCTestCase {
             values: values, pid: pid, browser: false, driver: driver
         )
         XCTAssertEqual(driver.calls, [
-            .setValue("user-test"), .press(.tab), .type("pass-test"), .press(.returnKey),
+            .setValue("user-test"), .press(.tab), .secureFocus, .type("pass-test"), .press(.returnKey),
         ])
         if let firstPress = driver.calls.firstIndex(where: { if case .press = $0 { true } else { false } }) {
             let afterPress = driver.calls[firstPress...]
@@ -149,7 +203,10 @@ final class FillPlanTests: XCTestCase {
     // MARK: - Messages
 
     func testEveryErrorHasItsOwnMessage() {
-        let all: [FillError] = [.notTrusted, .secureInput, .targetChanged, .needsPasswordField, .typingFailed]
+        let all: [FillError] = [
+            .notTrusted, .secureInput, .targetChanged, .needsPasswordField, .typingFailed,
+            .modifierHeld, .focusUnknown, .usernameOnly,
+        ]
         for error in all {
             XCTAssertFalse(error.message.isEmpty, "\(error)")
         }

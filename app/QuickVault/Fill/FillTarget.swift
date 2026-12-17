@@ -12,8 +12,8 @@ enum Browser: Equatable, Sendable {
     /// Another app that opens `https` URLs. Its URL is never read: a fill always asks.
     case other
 
-    /// The browser of an app, or `nil` when the app is not in the list. Only the bundle
-    /// ids of this list get Apple Events (Plan 4 constraint). It never returns `.other`:
+    /// The browser of an app, or `nil` when the app is not in the list. Only the apps of
+    /// this list get their page URL read. It never returns `.other`:
     /// `SystemContextReader` picks `.other` for an unlisted app that opens `https` URLs.
     static func kind(bundleId: String) -> Browser? {
         switch bundleId {

@@ -907,6 +907,28 @@ mod tests {
     }
 
     #[test]
+    fn localhost_items_do_not_match_other_sites() {
+        let ix = SearchIndex::build(vec![
+            item(1, "Local app", &["http://localhost:3000"]),
+            item(2, "Local bare", &["localhost:3000"]),
+            item(3, "Local host", &["localhost"]),
+            item(4, "Loopback", &["http://127.0.0.1:8080/login"]),
+            item(5, "Facebook", &["https://www.facebook.com"]),
+        ]);
+        let c = Context {
+            url: Some(Url::parse("https://www.facebook.com/login").unwrap()),
+            app_bundle_id: Some("com.google.Chrome".into()),
+            app_name: Some("Google Chrome".into()),
+        };
+        let h = ix.search("", Some(&c), &UsageStats::new(), 0, 10);
+        let matched: Vec<ItemId> = h.iter().filter(|h| h.context_match).map(|h| h.id).collect();
+        assert_eq!(matched, vec![id(5)]);
+        let app = Context { url: None, ..c };
+        let h = ix.search("", Some(&app), &UsageStats::new(), 0, 10);
+        assert!(h.iter().all(|h| !h.context_match), "app context: {h:?}");
+    }
+
+    #[test]
     fn context_url_wins_over_app() {
         let ix = SearchIndex::build(vec![
             item(1, "App", &["macapp://com.example.mail"]),

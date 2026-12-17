@@ -191,7 +191,7 @@ final class FillControllerTests: XCTestCase {
         XCTAssertEqual(outcome, .filled)
         XCTAssertEqual(confirmer.hosts, [nil])
         XCTAssertTrue(vault.pageMatchRequests.isEmpty)
-        XCTAssertEqual(driver.calls, [.focused, .type("user-1"), .press(.tab), .type("pass-1")])
+        XCTAssertEqual(driver.calls, [.focused, .type("user-1"), .press(.tab), .secureFocus, .type("pass-1")])
     }
 
     func testMatchingPageFillsWithoutPrompt() async {
@@ -205,7 +205,7 @@ final class FillControllerTests: XCTestCase {
         // A browser: every value is typed, then Return.
         XCTAssertEqual(
             driver.calls,
-            [.focused, .type("user-1"), .press(.tab), .type("pass-1"), .press(.returnKey)])
+            [.focused, .type("user-1"), .press(.tab), .secureFocus, .type("pass-1"), .press(.returnKey)])
         XCTAssertEqual(driver.pids, [Self.safari.pid])
         XCTAssertEqual(hideCalls, 1)
     }
@@ -233,7 +233,7 @@ final class FillControllerTests: XCTestCase {
         XCTAssertTrue(reader.pageURLRequests.isEmpty)
         XCTAssertTrue(confirmer.hosts.isEmpty)
         // A native app: the first value is set with Accessibility, the rest typed after Tab.
-        XCTAssertEqual(driver.calls, [.focused, .setValue("user-1"), .press(.tab), .type("pass-1")])
+        XCTAssertEqual(driver.calls, [.focused, .setValue("user-1"), .press(.tab), .secureFocus, .type("pass-1")])
     }
 
     /// No Accessibility permission: the system prompt shows once per run of the app, nothing
@@ -293,7 +293,7 @@ final class FillControllerTests: XCTestCase {
         XCTAssertEqual(reprompt.accountIds, ["a1"])
         XCTAssertEqual(
             driver.calls,
-            [.focused, .setValue("user-1"), .type("user-1"), .press(.tab), .type("pass-1")])
+            [.focused, .setValue("user-1"), .type("user-1"), .press(.tab), .secureFocus, .type("pass-1")])
     }
 
     func testValuesAreReadForFill() async {
@@ -453,7 +453,7 @@ final class FillControllerTests: XCTestCase {
 
         XCTAssertEqual(outcome, .filled)
         XCTAssertEqual(reader.pageURLRequests.count, 2)
-        XCTAssertEqual(driver.calls, [.focused, .type("user-1"), .press(.tab), .type("pass-1")])
+        XCTAssertEqual(driver.calls, [.focused, .type("user-1"), .press(.tab), .secureFocus, .type("pass-1")])
     }
 
     /// R9: the URL could not be read for the prompt, and then the page became a matching
@@ -503,7 +503,7 @@ final class FillControllerTests: XCTestCase {
 
         XCTAssertEqual(outcome, .filled)
         XCTAssertEqual(confirmer.hosts, [nil, nil])
-        XCTAssertEqual(driver.calls, [.focused, .type("user-1"), .press(.tab), .type("pass-1")])
+        XCTAssertEqual(driver.calls, [.focused, .type("user-1"), .press(.tab), .secureFocus, .type("pass-1")])
     }
 
     /// R11: the keys of the shortcut are still down after the panel hid. The fill waits
@@ -518,7 +518,7 @@ final class FillControllerTests: XCTestCase {
         XCTAssertEqual(driver.modifierReads, 4)
         XCTAssertEqual(sleeps.count, 3)
         XCTAssertTrue(sleeps.allSatisfy { $0 == .milliseconds(10) })
-        XCTAssertEqual(driver.calls, [.focused, .setValue("user-1"), .type("user-1"), .press(.tab), .type("pass-1")])
+        XCTAssertEqual(driver.calls, [.focused, .setValue("user-1"), .type("user-1"), .press(.tab), .secureFocus, .type("pass-1")])
     }
 
     /// R11: the keys are never released: after 1 s the fill stops, and nothing is sent.
@@ -568,7 +568,7 @@ final class FillControllerTests: XCTestCase {
         XCTAssertEqual(outcome, .filled)
         XCTAssertEqual(driver.focusBrowsers, [nil])
         XCTAssertEqual(
-            driver.calls, [.focused, .setValue("user-1"), .type("user-1"), .press(.tab), .type("pass-1")])
+            driver.calls, [.focused, .setValue("user-1"), .type("user-1"), .press(.tab), .secureFocus, .type("pass-1")])
     }
 
     /// A value that cannot be read shows its message in the panel and fills nothing.

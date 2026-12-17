@@ -1,6 +1,7 @@
 import ApplicationServices
 import Carbon
 import Foundation
+import IOKit
 
 /// Reads the focused field of another app and sends text and keys to it.
 @MainActor
@@ -18,8 +19,13 @@ protocol FillDriving {
     func type(_ text: String) throws(FillError)
     /// Presses `key` in the front app.
     func press(_ key: FillKey) throws(FillError)
-    /// True when secure keyboard entry is on: typed keys would not arrive.
-    var secureInputOn: Bool { get }
+    /// Waits a short time for the focus of `pid` to be a password field (after a Tab).
+    /// False when it does not become one.
+    func waitForSecureFocus(pid: pid_t) -> Bool
+    /// True when secure keyboard entry is on and an app other than `pid` turned it on:
+    /// typed keys would not arrive. A browser turns it on itself in a password field,
+    /// and keys still reach that browser. An unknown owner blocks.
+    func secureInputBlocks(pid: pid_t) -> Bool
     /// True while Command, Option, Control or Shift is down. A fill waits until it is false:
     /// the system could apply a held key to the typed text (⌘W, ⌘Tab).
     var modifiersHeld: Bool { get }
@@ -40,9 +46,12 @@ final class SystemFillDriver: FillDriving {
     private static let modifierFlags: CGEventFlags = [
         .maskCommand, .maskAlternate, .maskControl, .maskShift,
     ]
-    /// The Chromium attribute that turns on the web content accessibility tree for a client
-    /// that is not a screen reader.
-    private static let manualAccessibility = "AXManualAccessibility"
+    /// The longest wait for Chromium's web tree after the request, in microseconds.
+    private static let webTreeWait: useconds_t = 400_000
+    /// The longest wait for the focus to reach a password field after a Tab, in microseconds.
+    private static let secureFocusWait: useconds_t = 500_000
+    /// The pause between two reads of the focus while the tree is built, in microseconds.
+    private static let webTreePoll: useconds_t = 25_000
 
     private static let tabKey: CGKeyCode = 48
     private static let returnKey: CGKeyCode = 36
@@ -50,16 +59,22 @@ final class SystemFillDriver: FillDriving {
     init() {}
 
     func focusedField(pid: pid_t, browser: Browser?) -> FocusedField {
+        var element = focusedElement(pid: pid)
         if browser == .chromium {
             // Chrome, Edge, Brave and Arc build the web page's tree only for an assistive
-            // client. Without it the focus reads as the web area (`.unknown`). Other apps
-            // refuse the attribute: the result does not matter.
+            // client: before it, the app has no focused element. The tree is built after the
+            // request, so wait for it a short time.
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, Self.axTimeout)
-            _ = AXUIElementSetAttributeValue(
-                app, Self.manualAccessibility as CFString, kCFBooleanTrue)
+            SystemContextReader.enableWebTree(app)
+            var waited: useconds_t = 0
+            while !Self.isTextRole(element), waited < Self.webTreeWait {
+                usleep(Self.webTreePoll)
+                waited += Self.webTreePoll
+                element = focusedElement(pid: pid)
+            }
         }
-        guard let element = focusedElement(pid: pid) else { return .unknown }
+        guard let element else { return .unknown }
         if stringAttribute(element, kAXSubroleAttribute) == "AXSecureTextField" { return .secure }
         switch stringAttribute(element, kAXRoleAttribute) {
         case "AXTextField", "AXTextArea", "AXComboBox":
@@ -124,8 +139,12 @@ final class SystemFillDriver: FillDriving {
         }
     }
 
-    var secureInputOn: Bool {
-        IsSecureEventInputEnabled()
+    func secureInputBlocks(pid: pid_t) -> Bool {
+        guard IsSecureEventInputEnabled() else { return false }
+        let owner = Self.secureInputOwner()
+        guard let owner else { return true }
+        // A browser helper process (a child of the browser) can own it too.
+        return owner != pid && Self.parentPID(of: owner) != pid
     }
 
     var modifiersHeld: Bool {
@@ -133,6 +152,31 @@ final class SystemFillDriver: FillDriving {
     }
 
     // MARK: - Helpers
+
+    /// The parent pid of the process `pid`. `nil` when the system does not give it.
+    nonisolated static func parentPID(of pid: pid_t) -> pid_t? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&name, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        return info.kp_eproc.e_ppid
+    }
+
+    /// The pid of the app that turned secure keyboard entry on in this user's session.
+    /// The window server shows it in the registry entry `IOConsoleUsers`. `nil`: not known.
+    nonisolated static func secureInputOwner() -> pid_t? {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard root != 0 else { return nil }
+        defer { IOObjectRelease(root) }
+        guard let value = IORegistryEntryCreateCFProperty(
+            root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0
+        )?.takeRetainedValue(), let users = value as? [[String: Any]] else { return nil }
+        let uid = Int(getuid())
+        for user in users where (user["kCGSSessionUserIDKey"] as? Int) == uid {
+            if let owner = user["kCGSSessionSecureInputPID"] as? Int { return pid_t(owner) }
+        }
+        return nil
+    }
 
     /// `text` as UTF-16 chunks of at most `chunkLength` units. A chunk ends only between
     /// Unicode scalars, so a surrogate pair is never split.
@@ -149,6 +193,30 @@ final class SystemFillDriver: FillDriving {
         }
         if !current.isEmpty { chunks.append(current) }
         return chunks
+    }
+
+    func waitForSecureFocus(pid: pid_t) -> Bool {
+        // The Tab is posted asynchronously: the app moves the focus a little later.
+        var waited: useconds_t = 0
+        while true {
+            if let element = focusedElement(pid: pid),
+               stringAttribute(element, kAXSubroleAttribute) == "AXSecureTextField" {
+                return true
+            }
+            guard waited < Self.secureFocusWait else { return false }
+            usleep(Self.webTreePoll)
+            waited += Self.webTreePoll
+        }
+    }
+
+    /// True when `element` is a field the fill knows: a secure field or a text field.
+    private static func isTextRole(_ element: AXUIElement?) -> Bool {
+        guard let element else { return false }
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
+              let role = role as? String
+        else { return false }
+        return ["AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField"].contains(role)
     }
 
     private func focusedElement(pid: pid_t) -> AXUIElement? {

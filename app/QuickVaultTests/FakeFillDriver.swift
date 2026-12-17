@@ -10,7 +10,11 @@ final class FakeFillDriver: FillDriving {
         case setValue(String)
         case type(String)
         case press(FillKey)
+        case secureFocus
     }
+
+    /// What `waitForSecureFocus(pid:)` returns: the Tab reached a password field.
+    var secureAfterTab = true
 
     /// What `focusedField(pid:browser:)` returns.
     var focused: FocusedField = .text
@@ -24,7 +28,10 @@ final class FakeFillDriver: FillDriving {
     private(set) var modifierReads = 0
     /// What `setFocusedValue(_:pid:)` returns.
     var setValueResult = false
+    /// True when secure keyboard entry is on.
     var secureInputOn = false
+    /// The pid of the app that turned secure keyboard entry on. `nil`: not known.
+    var secureInputOwner: pid_t?
     /// When true, `type(_:)` throws `.typingFailed` (after it records the call).
     var failOnType = false
     private(set) var calls: [Call] = []
@@ -51,8 +58,17 @@ final class FakeFillDriver: FillDriving {
         if failOnType { throw .typingFailed }
     }
 
+    func secureInputBlocks(pid: pid_t) -> Bool {
+        secureInputOn && secureInputOwner != pid
+    }
+
     func press(_ key: FillKey) throws(FillError) {
         calls.append(.press(key))
+    }
+
+    func waitForSecureFocus(pid: pid_t) -> Bool {
+        calls.append(.secureFocus)
+        return secureAfterTab
     }
 
     var modifiersHeld: Bool {
@@ -67,7 +83,7 @@ final class FakeFillDriver: FillDriving {
     var sentAnything: Bool {
         calls.contains { call in
             switch call {
-            case .focused: false
+            case .focused, .secureFocus: false
             case .setValue, .type, .press: true
             }
         }

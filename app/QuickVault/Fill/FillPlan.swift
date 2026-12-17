@@ -38,7 +38,7 @@ enum FillStep: Equatable, Sendable {
 enum FillError: Error, Equatable, Sendable {
     /// No Accessibility permission.
     case notTrusted
-    /// Secure keyboard entry is on in another app: typed keys would not arrive.
+    /// Another app turned secure keyboard entry on: typed keys would not arrive.
     case secureInput
     /// The front app is not the app the panel opened for.
     case targetChanged
@@ -50,6 +50,9 @@ enum FillError: Error, Equatable, Sendable {
     case modifierHeld
     /// In a browser the focused field could not be read.
     case focusUnknown
+    /// The username is typed, but the Tab did not reach a password field (a two-step page):
+    /// the password is not typed.
+    case usernameOnly
 
     /// The localized message for the user.
     var message: String {
@@ -68,6 +71,8 @@ enum FillError: Error, Equatable, Sendable {
             String(localized: "Release the keys, then fill again.")
         case .focusUnknown:
             String(localized: "Click the field, then fill again.")
+        case .usernameOnly:
+            String(localized: "Username filled. Go to the password step, then fill again.")
         }
     }
 }
@@ -120,7 +125,7 @@ func runFill(
     browser: Bool,
     driver: any FillDriving
 ) throws(FillError) {
-    if driver.secureInputOn { throw .secureInput }
+    if driver.secureInputBlocks(pid: pid) { throw .secureInput }
     for case .text(let field) in steps where values[field] == nil {
         throw .typingFailed
     }
@@ -130,7 +135,12 @@ func runFill(
         case .text(let field):
             guard let value = values[field] else { throw .typingFailed }
             // Secure input can turn on during a fill: check again before each text.
-            if driver.secureInputOn { throw .secureInput }
+            if driver.secureInputBlocks(pid: pid) { throw .secureInput }
+            // After a Tab the password goes only into a password field. On a two-step page the
+            // Tab does not reach one: the password would land in a visible field (spec 4).
+            if field == .password, keySent, !driver.waitForSecureFocus(pid: pid) {
+                throw .usernameOnly
+            }
             if !browser, !keySent, driver.setFocusedValue(value, pid: pid) { continue }
             try driver.type(value)
         case .key(let key):
