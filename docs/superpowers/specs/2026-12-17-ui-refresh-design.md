@@ -1,7 +1,7 @@
 # QuickVault arayüz yenileme: tasarım belgesi
 
 Tarih: 2026-12-17
-Durum: Taslak (kullanıcı onayı bekleniyor)
+Durum: Onaylandı (2026-12-17)
 Dal: `ui-refresh`
 
 ## 1. Amaç ve neden
