@@ -24,6 +24,10 @@ final class PanelController {
     /// The idle check (`LockMonitor.tick`). It runs at each show, before `vault.touch()`, so
     /// an idle timeout that ended locks the account instead of a restart (M-1).
     var idleCheck: () -> Void = {}
+    /// Reads the frontmost app and the browser's page URL at each show.
+    private let contextReader: any ContextReading
+    /// The read of the page URL of the current show. A hide cancels it.
+    private var pageURLTask: Task<Void, Never>?
 
     /// The `PanelShow` interval (Instruments, Points of Interest) runs from the call of
     /// `show()`, which the shortcut's handler makes in the same turn of the run loop as
@@ -31,8 +35,9 @@ final class PanelController {
     private static let signposter = OSSignposter(
         subsystem: "org.quickvault.QuickVault", category: .pointsOfInterest)
 
-    init(appState: AppState) {
+    init(appState: AppState, contextReader: any ContextReading = SystemContextReader()) {
         self.appState = appState
+        self.contextReader = contextReader
         panel = SearchPanel()
         content = SearchModel(appState: appState)
         let host = NSHostingView(rootView: SearchView(model: content))
@@ -104,9 +109,13 @@ final class PanelController {
         // restart it (M-1).
         idleCheck()
         if !isVisible {
-            // Read the accounts and repeat the search: an item may have changed since the
-            // last show.
-            content.panelDidShow()
+            // The target is read before the panel takes the keyboard. The panel does not
+            // activate the app, so the frontmost app stays the target.
+            let target = contextReader.frontmostTarget()
+            // Read the accounts and repeat the search with the app context: an item may have
+            // changed since the last show.
+            content.panelDidShow(target: target)
+            readPageURL(of: target)
         }
         if !isVisible, let screen = NSScreen.main ?? NSScreen.screens.first {
             panel.setFrame(SearchPanel.frame(on: screen), display: false)
@@ -127,8 +136,23 @@ final class PanelController {
         appState.vault.touch()
     }
 
+    /// A browser: reads the active tab URL in a task. The panel does not wait for it.
+    private func readPageURL(of target: FillTarget?) {
+        pageURLTask?.cancel()
+        pageURLTask = nil
+        guard let target, target.browser != nil else { return }
+        let reader = contextReader
+        pageURLTask = Task { [weak self] in
+            let url = await reader.pageURL(for: target)
+            guard !Task.isCancelled else { return }
+            self?.content.pageURLDidLoad(url, for: target)
+        }
+    }
+
     func hide() {
         guard isVisible else { return }
+        pageURLTask?.cancel()
+        pageURLTask = nil
         panel.orderOut(nil)
         content.panelDidHide()
         onHide()

@@ -2,8 +2,8 @@ import QuickVaultCore
 import SwiftUI
 
 /// One search result: the type symbol, the name, the subtitle, the account (when more than
-/// one account is added) and the TOTP and reprompt marks. VoiceOver reads the name and the
-/// subtitle.
+/// one account is added), the "Suggested" tag (the item matches the front app or page) and
+/// the TOTP and reprompt marks. VoiceOver reads the name and the subtitle.
 struct ResultRowView: View {
     let row: ItemRow
     let showsAccount: Bool
@@ -36,6 +36,14 @@ struct ResultRowView: View {
                 .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
+            if row.contextMatch {
+                Text("Suggested")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.quaternary, in: Capsule())
+            }
             if row.hasTotp {
                 Image(systemName: "clock")
                     .foregroundStyle(.secondary)
@@ -64,6 +72,7 @@ struct ResultRowView: View {
         if let subtitle = row.subtitle, !subtitle.isEmpty { parts.append(subtitle) }
         parts.append(row.kind.localizedName)
         if showsAccount { parts.append(row.accountLabel) }
+        if row.contextMatch { parts.append(String(localized: "Suggested")) }
         if row.hasTotp { parts.append(String(localized: "Has a verification code")) }
         if row.reprompt { parts.append(String(localized: "Asks for the master password")) }
         return parts.joined(separator: ", ")

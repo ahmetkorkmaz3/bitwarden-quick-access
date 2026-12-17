@@ -504,7 +504,7 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(clock.pendingCount, 0)
         XCTAssertEqual(model.totp, .none)
 
-        model.panelDidShow()
+        model.panelDidShow(target: nil)
         XCTAssertEqual(vault.totpRequests.count, 1)
         XCTAssertEqual(model.totp, .code(TotpCode(code: "123456", secondsLeft: 20)))
         vault.totpCodes[withCode.item] = TotpCode(code: "123456", secondsLeft: 19)
@@ -543,7 +543,7 @@ final class SearchModelTests: XCTestCase {
         vault.totpCodes[first.item] = TotpCode(code: "654321", secondsLeft: 5)
         vault.repromptItems = [first.item]
 
-        model.panelDidShow()
+        model.panelDidShow(target: nil)
         XCTAssertEqual(model.totp, .needsReprompt)
         XCTAssertEqual(clock.pendingCount, 0)
 
@@ -564,7 +564,7 @@ final class SearchModelTests: XCTestCase {
         vault.rows = [first]
         vault.details = [first.item: Self.loginDetail(first)]
         vault.totpCodes[first.item] = TotpCode(code: "123456", secondsLeft: 20)
-        model.panelDidShow()
+        model.panelDidShow(target: nil)
         model.revealed[.password] = "test-value"
         XCTAssertEqual(clock.pendingCount, 1)
 
@@ -627,5 +627,111 @@ final class SearchModelTests: XCTestCase {
         XCTAssertNil(PanelShortcut(characters: "c", modifiers: []))
         XCTAssertNil(PanelShortcut(characters: "x", modifiers: [.command]))
         XCTAssertNil(PanelShortcut(characters: "c", modifiers: [.command, .control]))
+    }
+}
+
+// MARK: Context (Plan 4 Task 3)
+
+extension SearchModelTests {
+    private static let safari = FillTarget(
+        pid: 5151, bundleId: "com.apple.Safari", appName: "Safari", browser: .safari)
+    private static let page = URL(string: "https://github.com/login")!
+
+    private func makeShownModel() -> (FakeVault, SearchModel, ManualClock) {
+        let vault = FakeVault(accounts: [alice])
+        let state = AppState(vault: vault, settings: Settings())
+        state.refreshAccounts()
+        let clock = ManualClock()
+        let model = SearchModel(appState: state, clock: clock)
+        vault.rows = [Self.row("other"), Self.row("github")]
+        model.panelDidShow(target: Self.safari)
+        return (vault, model, clock)
+    }
+
+    /// The query is empty, the selection is 0 and no arrow was pressed: the page URL
+    /// searches again, and the matching item moves to the top.
+    func testPageURLReordersWhenUntouched() {
+        let (vault, model, _) = makeShownModel()
+        XCTAssertEqual(
+            vault.searchContexts.last,
+            SearchContext(url: nil, appBundleId: "com.apple.Safari", appName: "Safari"))
+        XCTAssertEqual(model.rows.map(\.item.cipherId), ["other", "github"])
+
+        vault.contextMatches = ["github"]
+        model.pageURLDidLoad(Self.page, for: Self.safari)
+        XCTAssertEqual(
+            vault.searchContexts.last,
+            SearchContext(
+                url: "https://github.com/login", appBundleId: "com.apple.Safari", appName: "Safari"))
+        XCTAssertEqual(model.rows.map(\.item.cipherId), ["github", "other"])
+        XCTAssertTrue(model.rows[0].contextMatch)
+        XCTAssertEqual(model.selection, 0)
+        XCTAssertEqual(model.pageURL, Self.page)
+    }
+
+    /// The user typed or moved the selection: the URL only updates the context. The rows
+    /// and the selection stay. The next search carries the URL.
+    func testPageURLDoesNotMoveUserSelection() {
+        // An arrow key.
+        do {
+            let (vault, model, _) = makeShownModel()
+            model.moveDown()
+            vault.contextMatches = ["github"]
+            let searches = vault.searchContexts.count
+            model.pageURLDidLoad(Self.page, for: Self.safari)
+            XCTAssertEqual(vault.searchContexts.count, searches)
+            XCTAssertEqual(model.rows.map(\.item.cipherId), ["other", "github"])
+            XCTAssertEqual(model.selection, 1)
+            XCTAssertEqual(model.pageURL, Self.page)
+        }
+        // Typing, also when the query is empty again.
+        do {
+            let (vault, model, _) = makeShownModel()
+            model.query = "g"
+            model.query = ""
+            vault.contextMatches = ["github"]
+            let searches = vault.searchContexts.count
+            model.pageURLDidLoad(Self.page, for: Self.safari)
+            XCTAssertEqual(vault.searchContexts.count, searches)
+            XCTAssertEqual(model.rows.map(\.item.cipherId), ["other", "github"])
+
+            model.query = "gi"
+            XCTAssertEqual(vault.searchContexts.last??.url, "https://github.com/login")
+        }
+    }
+
+    /// A URL of an earlier show (another target, or the panel hid) is ignored.
+    func testPageURLOfOldTargetIsIgnored() {
+        let (vault, model, _) = makeShownModel()
+        let chrome = FillTarget(
+            pid: 6161, bundleId: "com.google.Chrome", appName: "Google Chrome", browser: .chromium)
+        let searches = vault.searchContexts.count
+        model.pageURLDidLoad(Self.page, for: chrome)
+        XCTAssertNil(model.pageURL)
+        XCTAssertEqual(vault.searchContexts.count, searches)
+
+        model.panelDidHide()
+        XCTAssertNil(model.target)
+        model.pageURLDidLoad(Self.page, for: Self.safari)
+        XCTAssertNil(model.pageURL)
+        XCTAssertEqual(vault.searchContexts.count, searches)
+    }
+
+    /// The busy-vault retry does not run after the panel hid (ruling R6): it would load the
+    /// detail and the plain values of a hidden panel.
+    func testPanelDidHideCancelsBusyRetry() {
+        let (vault, model, clock) = makeShownModel()
+        vault.busy = true
+        model.query = "n"
+        XCTAssertTrue(model.pendingSearch)
+        XCTAssertGreaterThan(clock.pendingCount, 0)
+
+        model.panelDidHide()
+        XCTAssertEqual(clock.pendingCount, 0)
+        XCTAssertFalse(model.pendingSearch)
+        vault.busy = false
+        let searches = vault.searchQueries.count
+        clock.advance(by: SearchModel.busyRetryDelay)
+        XCTAssertEqual(vault.searchQueries.count, searches)
     }
 }

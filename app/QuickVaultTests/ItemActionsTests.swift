@@ -431,7 +431,7 @@ final class ItemActionsTests: XCTestCase {
     /// panel shows. A cancel by the user shows nothing.
     func testInterruptedRepromptShowsMessage() async {
         setUpActions()
-        model.panelDidShow()
+        model.panelDidShow(target: nil)
         vault.repromptItems = [item]
 
         reprompt.outcome = .declined

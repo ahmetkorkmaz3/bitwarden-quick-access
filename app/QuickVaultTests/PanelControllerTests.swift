@@ -8,7 +8,7 @@ final class PanelControllerTests: XCTestCase {
     private func makeController() -> (FakeVault, PanelController) {
         let vault = FakeVault()
         let state = AppState(vault: vault, settings: Settings())
-        return (vault, PanelController(appState: state))
+        return (vault, PanelController(appState: state, contextReader: FakeContextReader()))
     }
 
     @MainActor
@@ -219,7 +219,7 @@ final class PanelControllerTests: XCTestCase {
     @MainActor
     private func makeReadyController() -> (FakeVault, PanelController) {
         let (vault, state) = makeReadyState()
-        return (vault, PanelController(appState: state))
+        return (vault, PanelController(appState: state, contextReader: FakeContextReader()))
     }
 
     @MainActor
@@ -255,7 +255,7 @@ final class PanelControllerTests: XCTestCase {
         let (vault, state) = makeReadyState()
         let item = ItemRef(accountId: "a1", cipherId: "1")
         vault.fieldValues[item] = [.username: "user-1", .password: "test-pass"]
-        let controller = PanelController(appState: state)
+        let controller = PanelController(appState: state, contextReader: FakeContextReader())
         let name = NSPasteboard.Name("qv-test-\(UUID().uuidString)")
         addTeardownBlock { @MainActor in NSPasteboard(name: name).releaseGlobally() }
         let actions = ItemActions(
@@ -451,7 +451,7 @@ final class PanelControllerTests: XCTestCase {
     @MainActor
     func testPanelShowAfterTimeoutLocksInsteadOfTouch() {
         let (vault, state) = makeReadyState()
-        let controller = PanelController(appState: state)
+        let controller = PanelController(appState: state, contextReader: FakeContextReader())
         let monitor = LockMonitor(
             appState: state, searchModel: controller.content, clock: ManualClock(),
             workspaceCenter: NotificationCenter(), distributedCenter: NotificationCenter())
@@ -684,5 +684,75 @@ final class ControlledBiometric: BiometricVerifier {
         }
         if result == true { onSuccess() }
         return result ?? false
+    }
+}
+
+// MARK: Context (Plan 4 Task 3)
+
+extension PanelControllerTests {
+    private static let mail = FillTarget(
+        pid: 4242, bundleId: "com.example.mail", appName: "Example Mail", browser: nil)
+    private static let chrome = FillTarget(
+        pid: 4343, bundleId: "com.google.Chrome", appName: "Google Chrome", browser: .chromium)
+
+    /// The first search of a show carries the app context. An app that is not a browser
+    /// has no page to read.
+    @MainActor
+    func testShowPassesAppContextFirst() {
+        let (vault, state) = makeReadyState()
+        let reader = FakeContextReader(target: Self.mail)
+        let controller = PanelController(appState: state, contextReader: reader)
+        let before = vault.searchContexts.count
+
+        controller.show()
+        XCTAssertGreaterThan(vault.searchContexts.count, before)
+        XCTAssertEqual(
+            vault.searchContexts[before],
+            SearchContext(url: nil, appBundleId: "com.example.mail", appName: "Example Mail"))
+        XCTAssertEqual(controller.content.target, Self.mail)
+        XCTAssertTrue(reader.pageURLRequests.isEmpty)
+        controller.hide()
+    }
+
+    /// A browser: the panel shows at once with the app context, then the page URL arrives
+    /// and the untouched list is searched again with it.
+    @MainActor
+    func testShowReadsPageURLOfBrowser() {
+        let (vault, state) = makeReadyState()
+        let reader = FakeContextReader(
+            target: Self.chrome, url: URL(string: "https://github.com/login"))
+        let controller = PanelController(appState: state, contextReader: reader)
+        let before = vault.searchContexts.count
+
+        controller.show()
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertEqual(
+            vault.searchContexts[before],
+            SearchContext(url: nil, appBundleId: "com.google.Chrome", appName: "Google Chrome"))
+        XCTAssertTrue(waitUntil {
+            vault.searchContexts.last
+                == SearchContext(
+                    url: "https://github.com/login", appBundleId: "com.google.Chrome",
+                    appName: "Google Chrome")
+        })
+        XCTAssertEqual(reader.pageURLRequests, [Self.chrome])
+        XCTAssertEqual(controller.content.pageURL, URL(string: "https://github.com/login"))
+        controller.hide()
+        XCTAssertNil(controller.content.pageURL)
+    }
+
+    /// The frontmost app is QuickVault itself (the real reader): the search has no context.
+    @MainActor
+    func testOwnAppIsNoTarget() {
+        let (vault, state) = makeReadyState()
+        let reader = SystemContextReader(frontmostApp: { NSRunningApplication.current })
+        let controller = PanelController(appState: state, contextReader: reader)
+        let before = vault.searchContexts.count
+
+        controller.show()
+        XCTAssertGreaterThan(vault.searchContexts.count, before)
+        XCTAssertNil(vault.searchContexts[before])
+        XCTAssertNil(controller.content.target)
+        controller.hide()
     }
 }

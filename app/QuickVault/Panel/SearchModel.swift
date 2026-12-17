@@ -103,7 +103,12 @@ final class SearchModel: ObservableObject {
     static let busyRetryDelay: Duration = .milliseconds(50)
 
     @Published var query = "" {
-        didSet { if query != oldValue { runSearch(waits: false) } }
+        didSet {
+            if query != oldValue {
+                userMoved = true
+                runSearch(waits: false)
+            }
+        }
     }
     @Published private(set) var rows: [ItemRow] = []
     /// The selected result row (`ready`) or unlock row (`allLocked`).
@@ -130,6 +135,12 @@ final class SearchModel: ObservableObject {
     /// A short message in the panel ("Hidden by your organization", an error). It goes away
     /// after `noticeDuration`.
     @Published private(set) var notice: String?
+
+    /// The app that was frontmost when the panel opened (`panelDidShow(target:)`), or `nil`.
+    /// Every search carries its context (`searchContext`).
+    private(set) var target: FillTarget?
+    /// The active tab URL of `target` (a browser), once read (`pageURLDidLoad`). Never logged.
+    private(set) var pageURL: URL?
 
     /// The AppKit field of `SearchField`. `PanelController.show()` makes it the first
     /// responder.
@@ -159,7 +170,7 @@ final class SearchModel: ObservableObject {
     private var loadedItem: ItemRef?
     private var accountsSubscription: AnyCancellable?
     private var vaultSubscription: AnyCancellable?
-    /// True from `panelDidShow()` to `panelDidHide()`.
+    /// True from `panelDidShow(target:)` to `panelDidHide()`.
     private(set) var isShown = false
     private var totpTimer: (any ScheduledAction)?
     private var noticeTimer: (any ScheduledAction)?
@@ -167,6 +178,9 @@ final class SearchModel: ObservableObject {
     /// belong to an older query. `vaultDidChange()` or `busyRetry` searches again.
     private(set) var pendingSearch = false
     private var busyRetry: (any ScheduledAction)?
+    /// True when the user typed or moved the selection since the panel showed: a late page
+    /// URL then does not reorder the rows under the user.
+    private var userMoved = false
 
     init(appState: AppState, clock: any ClockProtocol = SystemClock()) {
         self.appState = appState
@@ -193,10 +207,33 @@ final class SearchModel: ObservableObject {
         apply(accounts: appState.accounts)
     }
 
-    /// The panel shows: read the state again and start the code of the selected item.
-    func panelDidShow() {
+    /// The panel shows for `target` (the frontmost app, `nil` when unknown or QuickVault):
+    /// read the state again and search with the app context. A browser's page URL comes
+    /// later (`pageURLDidLoad`).
+    func panelDidShow(target: FillTarget?) {
         isShown = true
+        self.target = target
+        pageURL = nil
+        userMoved = false
         refresh()
+    }
+
+    /// The page URL of `target` was read (`nil`: it could not be). A URL of an earlier show
+    /// is ignored. When the user has not typed or moved the selection (the query is empty
+    /// and the first row is selected), the search runs again so the matching items come
+    /// first. Otherwise only the context changes: the next search carries the URL.
+    func pageURLDidLoad(_ url: URL?, for target: FillTarget) {
+        guard isShown, target == self.target, let url else { return }
+        pageURL = url
+        guard query.isEmpty, selection == 0, !userMoved else { return }
+        runSearch(waits: false)
+    }
+
+    /// The context of the searches: the target app and, once read, its page URL.
+    var searchContext: SearchContext? {
+        guard let target else { return nil }
+        return SearchContext(
+            url: pageURL?.absoluteString, appBundleId: target.bundleId, appName: target.appName)
     }
 
     /// The vault content changed (a sync applied changes): search again and load the
@@ -210,7 +247,8 @@ final class SearchModel: ObservableObject {
         }
         let item = selectedRow?.item
         if state == .ready {
-            rows = appState.vault.search(query: query, context: nil, limit: Self.searchLimit)
+            rows = appState.vault.search(
+                query: query, context: searchContext, limit: Self.searchLimit)
         }
         let index = item.flatMap { item in rows.firstIndex { $0.item == item } } ?? 0
         select(index, reload: true)
@@ -231,6 +269,11 @@ final class SearchModel: ObservableObject {
     /// The panel hid: forget the shown values and the notice, and go back to the list.
     func panelDidHide() {
         isShown = false
+        target = nil
+        pageURL = nil
+        // A retry after the hide would load the detail and the plain values again (R6). The
+        // next show searches anyway.
+        clearSearchPending()
         clearValues()
         clearNotice()
         focus = .list
@@ -282,9 +325,10 @@ final class SearchModel: ObservableObject {
     private func runSearch(reload: Bool = false, waits: Bool = true) {
         if state == .ready {
             if waits {
-                rows = appState.vault.search(query: query, context: nil, limit: Self.searchLimit)
+                rows = appState.vault.search(
+                    query: query, context: searchContext, limit: Self.searchLimit)
             } else if let found = appState.vault.trySearch(
-                query: query, context: nil, limit: Self.searchLimit)
+                query: query, context: searchContext, limit: Self.searchLimit)
             {
                 rows = found
             } else {
@@ -331,7 +375,9 @@ final class SearchModel: ObservableObject {
         }
     }
 
+    /// The user chose a row (a click).
     func select(_ index: Int) {
+        userMoved = true
         select(index, reload: false)
     }
 
@@ -416,6 +462,7 @@ final class SearchModel: ObservableObject {
     }
 
     func moveUp() {
+        userMoved = true
         if focus == .detail {
             selectedField = max(selectedField - 1, 0)
         } else if selection > 0 {
@@ -424,6 +471,7 @@ final class SearchModel: ObservableObject {
     }
 
     func moveDown() {
+        userMoved = true
         if focus == .detail {
             selectedField = min(selectedField + 1, max((detail?.fields.count ?? 0) - 1, 0))
         } else if selection < rowCount - 1 {
