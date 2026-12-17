@@ -10,6 +10,10 @@ permissions:
 
 concurrency: release
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   release:
     runs-on: macos-latest
@@ -22,6 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Check the release secrets
         # First step after the checkout. A fork or an unconfigured repository stops here.
@@ -35,37 +40,6 @@ jobs:
         id: version
         run: |
           scripts/version.sh "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-
-      - name: Create the temporary keychain and import the certificate
-        env:
-          QV_SIGNING_P12_BASE64: ${{ secrets.QV_SIGNING_P12_BASE64 }}
-          QV_SIGNING_P12_PASSWORD: ${{ secrets.QV_SIGNING_P12_PASSWORD }}
-        run: |
-          set +x
-          umask 077
-          keychain="$RUNNER_TEMP/qv-release.keychain-db"
-          kcpass="$(openssl rand -base64 24)"
-          echo "::add-mask::$kcpass"
-          # Save the old search list. The cleanup step restores it.
-          security list-keychains -d user | tr -d '"' | sed 's/^ *//' > "$RUNNER_TEMP/keychains.orig"
-          echo "KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
-
-          security create-keychain -p "$kcpass" "$keychain"
-          security set-keychain-settings -lut 3600 "$keychain"
-          security unlock-keychain -p "$kcpass" "$keychain"
-
-          p12="$RUNNER_TEMP/qv-signing.p12"
-          printf '%s' "$QV_SIGNING_P12_BASE64" | base64 --decode > "$p12"
-          security import "$p12" -k "$keychain" -P "$QV_SIGNING_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
-          rm -f "$p12"
-
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$keychain" >/dev/null
-          # make-dmg.sh signs without --keychain, so the keychain joins the search list.
-          old=()
-          while IFS= read -r line; do
-            [ -n "$line" ] && old+=("$line")
-          done < "$RUNNER_TEMP/keychains.orig"
-          security list-keychains -d user -s "$keychain" "${old[@]}"
 
       - name: Select Xcode 27
         run: |
@@ -99,6 +73,40 @@ jobs:
           xcodebuild -project QuickVault.xcodeproj -scheme QuickVault -configuration Release \
             -destination 'generic/platform=macOS' -derivedDataPath ../build/dd build \
             MARKETING_VERSION="$MARKETING" CURRENT_PROJECT_VERSION="$BUILD"
+
+      - name: Create the temporary keychain and import the certificate
+        env:
+          QV_SIGNING_P12_BASE64: ${{ secrets.QV_SIGNING_P12_BASE64 }}
+          QV_SIGNING_P12_PASSWORD: ${{ secrets.QV_SIGNING_P12_PASSWORD }}
+        run: |
+          set +x
+          umask 077
+          keychain="$RUNNER_TEMP/qv-release.keychain-db"
+          kcpass="$(openssl rand -base64 24)"
+          echo "::add-mask::$kcpass"
+          # Save the old search list. The cleanup step restores it.
+          security list-keychains -d user | tr -d '"' | sed 's/^ *//' > "$RUNNER_TEMP/keychains.orig"
+          echo "KEYCHAIN_PATH=$keychain" >> "$GITHUB_ENV"
+
+          # Why secrets are on the command line: "security import" has no stdin option for -P.
+          # The other choice is a key file on disk, and that is worse.
+          # The keychain password is random for each run, and it is masked in the log.
+          security create-keychain -p "$kcpass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$kcpass" "$keychain"
+
+          p12="$RUNNER_TEMP/qv-signing.p12"
+          printf '%s' "$QV_SIGNING_P12_BASE64" | base64 --decode > "$p12"
+          security import "$p12" -k "$keychain" -P "$QV_SIGNING_P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$p12"
+
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$keychain" >/dev/null
+          # make-dmg.sh signs without --keychain, so the keychain joins the search list.
+          old=()
+          while IFS= read -r line; do
+            [ -n "$line" ] && old+=("$line")
+          done < "$RUNNER_TEMP/keychains.orig"
+          security list-keychains -d user -s "$keychain" "${old[@]}"
 
       - name: Sign the app
         run: |
@@ -147,6 +155,10 @@ jobs:
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/QuickVault-${MARKETING}.dmg"
           scripts/make-appcast.sh "$MARKETING" "$BUILD" "$url" "$length" "$sig" > build/release/appcast.xml
           sha="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
+          if ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "The DMG SHA-256 is not 64 hex characters." >&2
+            exit 1
+          fi
           echo "DMG_SHA256=$sha" >> "$GITHUB_ENV"
 
       - name: Create the GitHub release
@@ -161,27 +173,31 @@ jobs:
       - name: Update the Homebrew cask on main
         env:
           MARKETING: ${{ steps.version.outputs.MARKETING }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # The token reaches git only in this step, through the gh credential helper.
+          gh auth setup-git
           # Keep the script from the tag. main can be older than the tag.
           cp scripts/update-cask.sh "$RUNNER_TEMP/update-cask.sh"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          update_and_push() {
-            git fetch origin main
-            git checkout -B main origin/main
-            bash "$RUNNER_TEMP/update-cask.sh" "$MARKETING" "$DMG_SHA256" Casks/quickvault.rb
-            git add Casks/quickvault.rb
-            if git diff --cached --quiet; then
-              echo "Cask already up to date."
-              return 0
-            fi
-            git commit -m "cask: quickvault $MARKETING"
-            git push origin main
-          }
-          if ! update_and_push; then
+          git fetch origin main
+          git checkout -B main origin/main
+          # A failure here fails the job (bash -e).
+          bash "$RUNNER_TEMP/update-cask.sh" "$MARKETING" "$DMG_SHA256" Casks/quickvault.rb
+          git add Casks/quickvault.rb
+          if git diff --cached --quiet; then
+            # No change is fine only when the cask already has this version and this sha.
+            grep -qx "  version \"$MARKETING\"" Casks/quickvault.rb
+            grep -qx "  sha256 \"$DMG_SHA256\"" Casks/quickvault.rb
+            echo "Cask already up to date."
+            exit 0
+          fi
+          git commit -m "cask: quickvault $MARKETING"
+          if ! git push origin main; then
             echo "Push failed. Retrying once after a rebase."
             git pull --rebase origin main
-            update_and_push
+            git push origin main
           fi
 
       - name: Remove the temporary keychain
@@ -192,9 +208,11 @@ jobs:
             while IFS= read -r line; do
               [ -n "$line" ] && keychains+=("$line")
             done < "$RUNNER_TEMP/keychains.orig"
-            security list-keychains -d user -s "${keychains[@]}" || true
+            if [ "${#keychains[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${keychains[@]}" || true
+            fi
           fi
-          if [ -n "${KEYCHAIN_PATH:-}" ]; then
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -e "$KEYCHAIN_PATH" ]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi
           rm -f "$RUNNER_TEMP/qv-signing.p12"
