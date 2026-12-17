@@ -31,8 +31,11 @@ final class PanelControllerTests: XCTestCase {
         controller.show()
         XCTAssertTrue(controller.isVisible)
 
+        // No window of this app takes the keyboard (a click in another app): the panel hides
+        // on the next turn. `resignKey()` called by hand leaves the panel key in AppKit, so
+        // the key window is set here.
+        controller.keyWindowProvider = { nil }
         controller.panel.resignKey()
-        // No window of this app takes the keyboard: the panel hides on the next turn.
         XCTAssertTrue(waitUntil { !controller.isVisible })
     }
 
@@ -215,6 +218,12 @@ final class PanelControllerTests: XCTestCase {
 
     @MainActor
     private func makeReadyController() -> (FakeVault, PanelController) {
+        let (vault, state) = makeReadyState()
+        return (vault, PanelController(appState: state))
+    }
+
+    @MainActor
+    private func makeReadyState() -> (FakeVault, AppState) {
         let vault = FakeVault(accounts: [FakeVault.account("a1", email: "a@example.com", unlocked: true)])
         vault.rows = ["1", "2"].map {
             ItemRow(
@@ -233,7 +242,117 @@ final class PanelControllerTests: XCTestCase {
         }
         let state = AppState(vault: vault, settings: Settings())
         state.refreshAccounts()
-        return (vault, PanelController(appState: state))
+        return (vault, state)
+    }
+
+    // MARK: Own windows and account changes (R11)
+
+    /// The panel, wired like the app, with own windows that really take the keyboard.
+    @MainActor
+    private func makeWiredPanel(
+        largeType: WindowLargeType = WindowLargeType(), reprompt: WindowReprompt = WindowReprompt()
+    ) -> (FakeVault, AppState, PanelController, ItemActions) {
+        let (vault, state) = makeReadyState()
+        let item = ItemRef(accountId: "a1", cipherId: "1")
+        vault.fieldValues[item] = [.username: "user-1", .password: "test-pass"]
+        let controller = PanelController(appState: state)
+        let name = NSPasteboard.Name("qv-test-\(UUID().uuidString)")
+        addTeardownBlock { @MainActor in NSPasteboard(name: name).releaseGlobally() }
+        let actions = ItemActions(
+            appState: state, model: controller.content,
+            clipboard: Clipboard(pasteboard: NSPasteboard(name: name), clock: ManualClock()),
+            reprompt: reprompt, largeType: largeType,
+            openURL: { _ in false },
+            closePanel: { [weak controller] in controller?.hide() },
+            restorePanel: { [weak controller] in controller?.auxiliaryWindowDidClose(lostKey: false) },
+            showCopied: {})
+        controller.onHide = { [weak actions] in actions?.panelDidHide() }
+        return (vault, state, controller, actions)
+    }
+
+    /// Never on screen without the keyboard.
+    @MainActor
+    private func isDefined(_ controller: PanelController) -> Bool {
+        !controller.isVisible || controller.panel.isKeyWindow
+    }
+
+    /// Waits without holding the main actor, so the actions' tasks can run.
+    @MainActor
+    private func eventually(
+        _ timeout: TimeInterval = 1, file: StaticString = #filePath, line: UInt = #line,
+        _ condition: () -> Bool
+    ) async {
+        let end = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < end {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition(), file: file, line: line)
+    }
+
+    @MainActor
+    func testAccountsChangeWhileLargeTypeOpenRestoresOrHidesPanel() async {
+        let largeType = WindowLargeType()
+        let (vault, state, controller, actions) = makeWiredPanel(largeType: largeType)
+        defer { controller.hide() }
+        controller.show()
+        await eventually { controller.panel.isKeyWindow }
+
+        // A change without a lock (another account is added): the panel gets the keyboard.
+        await actions.showLargeType(field: .password)
+        await eventually { largeType.window?.isKeyWindow == true }
+        XCTAssertTrue(controller.isVisible)
+        vault.accountList.append(FakeVault.account("a2", email: "b@example.com", unlocked: true))
+        state.refreshAccounts()
+        XCTAssertFalse(largeType.isOpen)
+        await eventually { controller.panel.isKeyWindow }
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertTrue(isDefined(controller))
+
+        // A lock: the panel hides.
+        await actions.showLargeType(field: .password)
+        await eventually { largeType.window?.isKeyWindow == true }
+        state.lockAll()
+        XCTAssertFalse(largeType.isOpen)
+        await eventually { !controller.isVisible }
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(isDefined(controller))
+    }
+
+    @MainActor
+    func testAccountsChangeWhilePromptOpenRestoresOrHidesPanel() async {
+        let reprompt = WindowReprompt()
+        let (vault, state, controller, actions) = makeWiredPanel(reprompt: reprompt)
+        defer {
+            reprompt.cancel()
+            controller.hide()
+        }
+        vault.repromptItems = [ItemRef(accountId: "a1", cipherId: "1")]
+        controller.show()
+        await eventually { controller.panel.isKeyWindow }
+
+        // A change without a lock: the prompt closes (no copy) and the panel gets the keyboard.
+        let first = Task { await actions.copy(field: .password) }
+        await eventually { reprompt.window?.isKeyWindow == true }
+        XCTAssertTrue(controller.isVisible)
+        vault.accountList.append(FakeVault.account("a2", email: "b@example.com", unlocked: true))
+        state.refreshAccounts()
+        await first.value
+        XCTAssertFalse(reprompt.isOpen)
+        await eventually { controller.panel.isKeyWindow }
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertTrue(isDefined(controller))
+        XCTAssertTrue(vault.recordedUses.isEmpty)
+
+        // A lock: the prompt closes and the panel hides.
+        let second = Task { await actions.copy(field: .password) }
+        await eventually { reprompt.window?.isKeyWindow == true }
+        state.lockAll()
+        await second.value
+        XCTAssertFalse(reprompt.isOpen)
+        await eventually { !controller.isVisible }
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(isDefined(controller))
+        XCTAssertTrue(vault.recordedUses.isEmpty)
     }
 
     @MainActor
@@ -377,5 +496,50 @@ final class PanelControllerTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         XCTAssertTrue(controller.panel.isKeyWindow)
         XCTAssertEqual(NSWorkspace.shared.frontmostApplication?.processIdentifier, frontBefore)
+    }
+}
+
+/// A non-activating window that takes the keyboard, like an own window of the app.
+@MainActor
+private func makeOwnWindow() -> NSPanel {
+    let window = NSPanel(
+        contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+        styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.makeKeyAndOrderFront(nil)
+    return window
+}
+
+/// A large type presenter with a real key window (no value is drawn).
+@MainActor
+final class WindowLargeType: LargeTypePresenting {
+    private(set) var window: NSPanel?
+    var isOpen: Bool { window != nil }
+    func show(_ value: String) { window = makeOwnWindow() }
+    func close() {
+        window?.orderOut(nil)
+        window = nil
+    }
+}
+
+/// A reprompt presenter with a real key window. It waits until it is cancelled.
+@MainActor
+final class WindowReprompt: RepromptPresenting {
+    private(set) var window: NSPanel?
+    private var continuation: CheckedContinuation<Bool, Never>?
+    var isOpen: Bool { window != nil }
+
+    func confirm(accountId: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            window = makeOwnWindow()
+        }
+    }
+
+    func cancel() {
+        window?.orderOut(nil)
+        window = nil
+        continuation?.resume(returning: false)
+        continuation = nil
     }
 }

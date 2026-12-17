@@ -2,6 +2,10 @@ import AppKit
 
 /// Touch ID for the master password reprompt (R5). Task 9 provides the real one. A `true`
 /// answer means the core has the reprompt grant (the verifier calls `vault.verifyUserKey`).
+///
+/// Cancellation: `RepromptPrompt.cancel()` cancels the task that runs `verify`. The
+/// verifier must observe it (for example `LAContext.invalidate()` in a cancellation
+/// handler) and return `false` soon.
 protocol BiometricVerifier {
     @MainActor func verify(account: String) async -> Bool
 }
@@ -18,6 +22,8 @@ struct NoBiometricVerifier: BiometricVerifier {}
 /// may call the core again.
 @MainActor
 protocol RepromptPresenting: AnyObject {
+    /// True while a Touch ID check runs or the password window is open.
+    var isOpen: Bool { get }
     func confirm(accountId: String) async -> Bool
     /// Closes an open prompt (the panel hides, an account locks). The open `confirm` returns
     /// false.
@@ -26,34 +32,51 @@ protocol RepromptPresenting: AnyObject {
 
 /// The master password reprompt: Touch ID first when `Settings.touchIDEnabled`, then the
 /// master password (`askPassword`, which checks it with `vault.verifyPassword`). Cancel
-/// gives `false` and does nothing else.
+/// gives `false` and does nothing else. `cancel()` also stops a running Touch ID check:
+/// the password is then not asked.
 @MainActor
 final class RepromptPrompt: RepromptPresenting {
     private let settings: @MainActor () -> Settings
     private let biometric: any BiometricVerifier
     private let askPassword: @MainActor (String) async -> Bool
     private let cancelPassword: @MainActor () -> Void
+    private let isPasswordOpen: @MainActor () -> Bool
+    private var biometricTask: Task<Bool, Never>?
 
     init(
         settings: @escaping @MainActor () -> Settings,
         biometric: any BiometricVerifier = NoBiometricVerifier(),
         askPassword: @escaping @MainActor (String) async -> Bool,
-        cancelPassword: @escaping @MainActor () -> Void = {}
+        cancelPassword: @escaping @MainActor () -> Void = {},
+        isPasswordOpen: @escaping @MainActor () -> Bool = { false }
     ) {
+        self.isPasswordOpen = isPasswordOpen
         self.settings = settings
         self.biometric = biometric
         self.askPassword = askPassword
         self.cancelPassword = cancelPassword
     }
 
+    var isOpen: Bool { biometricTask != nil || isPasswordOpen() }
+
     func confirm(accountId: String) async -> Bool {
-        if settings().touchIDEnabled, await biometric.verify(account: accountId) {
-            return true
+        if settings().touchIDEnabled {
+            biometricTask?.cancel()
+            let biometric = self.biometric
+            let task = Task { @MainActor in await biometric.verify(account: accountId) }
+            biometricTask = task
+            let verified = await task.value
+            if biometricTask == task { biometricTask = nil }
+            // `cancel()` ran during the check: stop, do not ask for the password.
+            if task.isCancelled { return false }
+            if verified { return true }
         }
         return await askPassword(accountId)
     }
 
     func cancel() {
+        biometricTask?.cancel()
+        biometricTask = nil
         cancelPassword()
     }
 }
@@ -68,6 +91,10 @@ final class RepromptPrompt: RepromptPresenting {
 /// - `onClose` tells the panel why the window closed (R11): `lostKey` true when another
 ///   window took the keyboard.
 /// - The password is never logged. The field is emptied after each try.
+/// - A cancel during a running password check closes the window and `ask` returns false at
+///   once. The check itself is not stopped: when the password was right, the core still
+///   records the grant. That is harmless: the user did type the right password, and the
+///   grant only lets a later action skip the prompt for a few minutes.
 @MainActor
 final class RepromptWindowController {
     var onClose: (_ lostKey: Bool) -> Void = { _ in }
@@ -75,6 +102,8 @@ final class RepromptWindowController {
     private var window: RepromptWindow?
     private weak var parent: NSWindow?
     private var continuation: CheckedContinuation<Bool, Never>?
+
+    var isOpen: Bool { window != nil }
 
     func ask(
         email: String, parent: NSWindow?,
@@ -132,11 +161,14 @@ final class RepromptWindowController {
     private func finish(granted: Bool, lostKey: Bool?) {
         guard let window else { return }
         self.window = nil
+        // A dismiss gives the panel the keyboard before the window closes (no moment without
+        // a key window). The window's resign-key callback finds `window` nil.
+        if lostKey == false { onClose(false) }
         parent?.removeChildWindow(window)
         window.teardown()
         continuation?.resume(returning: granted)
         continuation = nil
-        if let lostKey { onClose(lostKey) }
+        if lostKey == true { onClose(true) }
     }
 }
 

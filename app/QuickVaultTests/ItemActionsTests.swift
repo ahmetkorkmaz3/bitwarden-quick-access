@@ -9,6 +9,7 @@ final class FakeReprompt: RepromptPresenting {
     var answer: (String) -> Bool
     private(set) var accountIds: [String] = []
     private(set) var cancelCalls = 0
+    var isOpen: Bool { false }
 
     init(answer: @escaping (String) -> Bool) { self.answer = answer }
 
@@ -24,8 +25,15 @@ final class FakeReprompt: RepromptPresenting {
 final class SpyLargeType: LargeTypePresenting {
     private(set) var shown: [String] = []
     private(set) var closeCalls = 0
-    func show(_ value: String) { shown.append(value) }
-    func close() { closeCalls += 1 }
+    private(set) var isOpen = false
+    func show(_ value: String) {
+        shown.append(value)
+        isOpen = true
+    }
+    func close() {
+        closeCalls += 1
+        isOpen = false
+    }
 }
 
 @MainActor
@@ -60,6 +68,7 @@ final class ItemActionsTests: XCTestCase {
     private var actions: ItemActions!
     private var openedURLs: [URL] = []
     private var closePanelCalls = 0
+    private var restorePanelCalls = 0
     private var copiedNotes = 0
 
     private func setUpActions(
@@ -92,6 +101,7 @@ final class ItemActionsTests: XCTestCase {
         largeType = SpyLargeType()
         openedURLs = []
         closePanelCalls = 0
+        restorePanelCalls = 0
         copiedNotes = 0
         actions = ItemActions(
             appState: state, model: model,
@@ -99,6 +109,7 @@ final class ItemActionsTests: XCTestCase {
             reprompt: reprompt, largeType: largeType,
             openURL: { [unowned self] url in openedURLs.append(url); return true },
             closePanel: { [unowned self] in closePanelCalls += 1 },
+            restorePanel: { [unowned self] in restorePanelCalls += 1 },
             showCopied: { [unowned self] in copiedNotes += 1 })
     }
 
@@ -289,6 +300,72 @@ final class ItemActionsTests: XCTestCase {
         XCTAssertEqual(reprompt.cancelCalls, 2)
     }
 
+    func testHooksUseTheItemOfTheKeyPress() async {
+        setUpActions()
+        let other = ItemRow(
+            item: ItemRef(accountId: "a1", cipherId: "c2"), accountLabel: "alice@example.com",
+            kind: .login, name: "Item 2", subtitle: "user-2", firstHost: nil,
+            favorite: false, reprompt: false, hasTotp: false)
+        vault.rows = [row, other]
+        vault.details[other.item] = vault.details[item].map {
+            ItemDetail(row: other, uris: [], fields: $0.fields, viewPassword: true)
+        }
+        vault.fieldValues[other.item] = [.username: "user-2", .password: "other-pass"]
+        model.refresh()
+        actions.connectHooks()
+
+        // The selection moves before the action's task runs: the first item is copied.
+        model.handle(.copyUsername)
+        model.select(1)
+        let copied = await waitUntil { self.pasteboard.string(forType: .string) != nil }
+        XCTAssertTrue(copied)
+        XCTAssertEqual(pasteboard.string(forType: .string), "user-1")
+        XCTAssertEqual(vault.recordedUses, [item])
+    }
+
+    func testLargeTypeSkipsWhenSelectionChangedDuringReprompt() async {
+        setUpActions()
+        let other = ItemRow(
+            item: ItemRef(accountId: "a1", cipherId: "c2"), accountLabel: "alice@example.com",
+            kind: .login, name: "Item 2", subtitle: nil, firstHost: nil,
+            favorite: false, reprompt: false, hasTotp: false)
+        vault.rows = [row, other]
+        vault.details[other.item] = ItemDetail(row: other, uris: [], fields: [], viewPassword: true)
+        model.refresh()
+        vault.repromptItems = [item]
+        reprompt.answer = { [unowned self] accountId in
+            vault.grant(accountId: accountId)
+            model.select(1)
+            return true
+        }
+
+        await actions.showLargeType(field: .password)
+        XCTAssertTrue(largeType.shown.isEmpty)
+    }
+
+    /// A lock while the large type shows: the windows close and the panel hides. Another
+    /// change of the accounts (an unlock): the panel takes the keyboard back. Nothing
+    /// happens to the panel when no window was open.
+    func testAccountsChangeClosesWindowsAndHidesOrRestoresPanel() async {
+        setUpActions()
+        await actions.showLargeType(field: .password)
+        XCTAssertTrue(largeType.isOpen)
+        vault.accountList.append(FakeVault.account("a2", email: "bob@example.com", unlocked: true))
+        state.refreshAccounts()
+        XCTAssertFalse(largeType.isOpen)
+        XCTAssertEqual([restorePanelCalls, closePanelCalls], [1, 0])
+
+        await actions.showLargeType(field: .password)
+        state.lockAll()
+        XCTAssertFalse(largeType.isOpen)
+        XCTAssertEqual([restorePanelCalls, closePanelCalls], [1, 1])
+
+        // No window open: no panel change.
+        vault.accountList.removeLast()
+        state.refreshAccounts()
+        XCTAssertEqual([restorePanelCalls, closePanelCalls], [1, 1])
+    }
+
     // MARK: Reprompt prompt (R5)
 
     func testRepromptTriesTouchIDFirst() async {
@@ -325,6 +402,28 @@ final class ItemActionsTests: XCTestCase {
         XCTAssertEqual(asked, 1)
     }
 
+    func testCancelStopsTouchIDCheck() async {
+        var settings = Settings()
+        settings.touchIDEnabled = true
+        let biometric = WaitingBiometric()
+        var asked = 0
+        let prompt = RepromptPrompt(
+            settings: { settings }, biometric: biometric,
+            askPassword: { _ in asked += 1; return true })
+
+        let confirm = Task { await prompt.confirm(accountId: "a1") }
+        let started = await waitUntil { biometric.started }
+        XCTAssertTrue(started)
+        XCTAssertTrue(prompt.isOpen)
+
+        prompt.cancel()
+        let granted = await confirm.value
+        XCTAssertFalse(granted)
+        XCTAssertTrue(biometric.sawCancel)
+        XCTAssertEqual(asked, 0)
+        XCTAssertFalse(prompt.isOpen)
+    }
+
     func testDefaultBiometricVerifierRefuses() async {
         let verified = await NoBiometricVerifier().verify(account: "a1")
         XCTAssertFalse(verified)
@@ -337,5 +436,21 @@ final class ItemActionsTests: XCTestCase {
             try? await Task.sleep(for: .milliseconds(10))
         }
         return true
+    }
+}
+
+/// A Touch ID check that waits until its task is cancelled.
+@MainActor
+final class WaitingBiometric: BiometricVerifier {
+    private(set) var started = false
+    private(set) var sawCancel = false
+
+    func verify(account: String) async -> Bool {
+        started = true
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        sawCancel = true
+        return false
     }
 }

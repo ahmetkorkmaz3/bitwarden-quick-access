@@ -76,7 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             },
-            cancelPassword: { promptWindow.cancel() })
+            cancelPassword: { promptWindow.cancel() },
+            isPasswordOpen: { promptWindow.isOpen })
 
         let largeType = LargeTypeController()
         largeType.onClose = { [weak panel] lostKey in panel?.auxiliaryWindowDidClose(lostKey: lostKey) }
@@ -86,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             appState: state, model: panel.content, clipboard: clipboard,
             reprompt: reprompt, largeType: largeType,
             closePanel: { [weak panel] in panel?.hide() },
+            restorePanel: { [weak panel] in panel?.auxiliaryWindowDidClose(lostKey: false) },
             showCopied: { [weak panel] in
                 guard let panel else { return }
                 hud.show(near: panel.panel.frame)

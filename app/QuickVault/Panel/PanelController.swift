@@ -44,8 +44,7 @@ final class PanelController {
     /// keyboard (the reprompt or large type window) keeps it. The new key window is known
     /// only on the next turn of the run loop.
     private func panelDidResignKey() {
-        // The panel itself does not count: it just gave the keyboard away.
-        hideOnNextTurnUnlessOwnWindowIsKey(panelCounts: false)
+        hideOnNextTurnUnlessOwnWindowIsKey()
     }
 
     /// An own window (reprompt, large type) closed (R11).
@@ -56,22 +55,24 @@ final class PanelController {
     func auxiliaryWindowDidClose(lostKey: Bool) {
         guard isVisible else { return }
         if lostKey {
-            hideOnNextTurnUnlessOwnWindowIsKey(panelCounts: true)
+            hideOnNextTurnUnlessOwnWindowIsKey()
         } else {
             panel.makeKeyAndOrderFront(nil)
             if let field = content.searchField { panel.makeFirstResponder(field) }
         }
     }
 
-    private func hideOnNextTurnUnlessOwnWindowIsKey(panelCounts: Bool) {
+    /// Hides the panel on the next turn when no window of this app is key. The panel counts:
+    /// when it took the keyboard back meanwhile (an own window closed and gave it back), a
+    /// late check must not hide it (Task 6 rereview Minor 2).
+    private func hideOnNextTurnUnlessOwnWindowIsKey() {
         let showsBefore = showCount
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             // A show after the resign wins (the menu's "Open QuickVault").
             guard self.showCount == showsBefore else { return }
-            // Another window of this app (or the panel, when `panelCounts`) has the
-            // keyboard: keep the panel.
-            if let key = self.keyWindowProvider(), panelCounts || key !== self.panel { return }
+            // The panel or another window of this app has the keyboard: keep the panel.
+            if self.keyWindowProvider() != nil { return }
             self.hide()
         }
     }

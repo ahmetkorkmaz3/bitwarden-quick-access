@@ -69,6 +69,34 @@ final class ClipboardTests: XCTestCase {
         XCTAssertNil(pasteboard.string(forType: .string))
     }
 
+    /// A pending clear holds a process activity (no App Nap delay). It ends when the clear
+    /// runs, when a new copy replaces it and at quit.
+    func testPendingClearHoldsActivity() {
+        let pasteboard = NSPasteboard(name: .init("qv-test-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        let clock = ManualClock()
+        let activities = SpyActivities()
+        let clipboard = Clipboard(pasteboard: pasteboard, clock: clock, activities: activities)
+
+        clipboard.copy(value, clearAfter: .seconds(30))
+        XCTAssertEqual([activities.begun, activities.ended], [1, 0])
+        clipboard.copy(value, clearAfter: .seconds(30))
+        XCTAssertEqual([activities.begun, activities.ended], [2, 1])
+        clock.advance(by: .seconds(30))
+        XCTAssertEqual([activities.begun, activities.ended], [2, 2])
+
+        // The content changed: the clear does nothing, but the activity still ends.
+        clipboard.copy(value, clearAfter: .seconds(30))
+        pasteboard.clearContents()
+        clock.advance(by: .seconds(30))
+        XCTAssertEqual([activities.begun, activities.ended], [3, 3])
+
+        clipboard.copy(value, clearAfter: .seconds(30))
+        clipboard.clearPendingNow()
+        XCTAssertEqual([activities.begun, activities.ended], [4, 4])
+        XCTAssertEqual(activities.reasons.first, "Clear the copied value from the clipboard")
+    }
+
     func testPendingClearRunsOnQuit() {
         let (pasteboard, clock, clipboard) = makeClipboard()
         defer { pasteboard.releaseGlobally() }
@@ -85,4 +113,19 @@ final class ClipboardTests: XCTestCase {
         clipboard.clearPendingNow()
         XCTAssertEqual(pasteboard.string(forType: .string), "other text")
     }
+}
+
+@MainActor
+final class SpyActivities: ActivityProvider {
+    private(set) var begun = 0
+    private(set) var ended = 0
+    private(set) var reasons: [String] = []
+
+    func begin(reason: String) -> any NSObjectProtocol {
+        begun += 1
+        reasons.append(reason)
+        return NSObject()
+    }
+
+    func end(_ activity: any NSObjectProtocol) { ended += 1 }
 }

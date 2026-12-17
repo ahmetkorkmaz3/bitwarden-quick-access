@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 /// Shows a value in large type and closes it.
 @MainActor
 protocol LargeTypePresenting: AnyObject {
+    var isOpen: Bool { get }
     func show(_ value: String)
     /// Closes the window without a callback (the panel hides, an account locks).
     func close()
@@ -15,6 +16,8 @@ protocol LargeTypePresenting: AnyObject {
 final class LargeTypeController: LargeTypePresenting {
     var onClose: (_ lostKey: Bool) -> Void = { _ in }
     private var window: LargeTypeWindow?
+
+    var isOpen: Bool { window != nil }
 
     func show(_ value: String) {
         close()
@@ -30,10 +33,15 @@ final class LargeTypeController: LargeTypePresenting {
         window.teardown()
     }
 
+    /// A dismiss gives the panel the keyboard before the window closes (no moment without
+    /// a key window). A lost key reports after the close.
     private func finish(lostKey: Bool) {
-        guard window != nil else { return }
-        close()
-        onClose(lostKey)
+        guard let window else { return }
+        self.window = nil
+        // The window's resign-key callback finds `window` nil and does nothing.
+        if !lostKey { onClose(false) }
+        window.teardown()
+        if lostKey { onClose(true) }
     }
 }
 
