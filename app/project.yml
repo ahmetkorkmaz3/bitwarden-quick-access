@@ -35,11 +35,10 @@ settings:
       ONLY_ACTIVE_ARCH: NO
 
 aggregateTargets:
-  # The pre-build step of QuickVaultCore: builds the Rust core, the xcframework and the
-  # Swift bindings. It is its own aggregate target and not a script phase of
-  # QuickVaultCore: Xcode copies a linked xcframework (ProcessXCFramework) before the
-  # target's own script phases run, so a script phase there would link the previous
-  # library and race with the script's `rm -rf` of the xcframework.
+  # The pre-build step of QuickVaultCore: builds the Rust core and the Swift bindings.
+  # It is its own aggregate target and not a script phase of QuickVaultCore: Xcode
+  # resolves the linked library before the target's own script phases run, so a script
+  # phase there could link the previous library.
   RustCore:
     buildScripts:
       - name: Build Rust core
@@ -67,10 +66,8 @@ targets:
       - path: QuickVaultCore/Generated
     dependencies:
       - target: RustCore
-      # The universal static library that build-core.sh also wraps in
-      # build/QuickVaultFFI.xcframework. The framework links the .a directly: a linked
-      # xcframework is copied (ProcessXCFramework) before any script of the build runs,
-      # also before the RustCore target, so the link would use the previous library.
+      # The universal static library that build-core.sh builds. The framework links the
+      # .a directly, after the RustCore target.
       - framework: ../build/libquickvault_ffi.a
         embed: false
     settings:

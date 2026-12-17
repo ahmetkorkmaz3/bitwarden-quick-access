@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Weekly run. It finds a break against the newest Vaultwarden behavior.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    services:
+      vaultwarden:
+        image: vaultwarden/server:1.37.5
+        ports:
+          - 8099:80
+        # Same settings as scripts/vaultwarden-up.sh.
+        env:
+          SIGNUPS_ALLOWED: "true"
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          LOGIN_RATELIMIT_MAX_BURST: "1000"
+          LOGIN_RATELIMIT_SECONDS: "1"
+          UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000"
+          UNAUTHENTICATED_RATELIMIT_SECONDS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Rust toolchain
+        run: rustup show
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Wait for Vaultwarden
+        run: |
+          for _ in $(seq 1 30); do
+            if curl -fs http://127.0.0.1:8099/alive >/dev/null; then
+              echo "Vaultwarden is up."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Vaultwarden did not become ready within 30 s." >&2
+          exit 1
+      - name: Test
+        env:
+          QV_VAULTWARDEN_URL: http://127.0.0.1:8099
+        run: cargo test --workspace --release
+
+  app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select Xcode 27
+        run: |
+          xcode=""
+          for candidate in /Applications/Xcode_27*.app; do
+            [ -d "$candidate" ] && xcode="$candidate"
+          done
+          if [ -z "$xcode" ]; then
+            echo "Xcode 27 not found on the runner" >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+      - name: Install the Rust toolchain and the Apple targets
+        run: rustup show
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build the Rust core
+        run: scripts/build-core.sh release
+      - name: Test the app
+        working-directory: app
+        run: |
+          xcodegen generate
+          xcodebuild -project QuickVault.xcodeproj -scheme QuickVault -destination 'platform=macOS' test

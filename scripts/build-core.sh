@@ -4,7 +4,6 @@
 #   2. build/libquickvault_ffi.a (universal, lipo)
 #   3. the Swift bindings in app/QuickVaultCore/Generated/quickvault_ffi.swift
 #   4. the C header and module.modulemap (module quickvault_ffiFFI) in build/include/
-#   5. build/QuickVaultFFI.xcframework
 #
 # Usage: scripts/build-core.sh [debug|release|Debug|Release]   (default: debug)
 # The capitalized forms are Xcode's $CONFIGURATION values.
@@ -65,12 +64,5 @@ mkdir -p "$INCLUDE"
 mv "$GENERATED/quickvault_ffiFFI.h" "$INCLUDE/"
 mv "$GENERATED/quickvault_ffiFFI.modulemap" "$INCLUDE/module.modulemap"
 
-# 5. The XCFramework (the old one is removed first; xcodebuild refuses to overwrite).
-rm -rf "$BUILD/QuickVaultFFI.xcframework"
-xcodebuild -create-xcframework \
-  -library "$BUILD/$LIB.a" \
-  -headers "$INCLUDE" \
-  -output "$BUILD/QuickVaultFFI.xcframework" >/dev/null
-
-echo "built $BUILD/QuickVaultFFI.xcframework ($PROFILE_DIR)"
+echo "built $BUILD/$LIB.a ($PROFILE_DIR)"
 echo "swift $GENERATED/quickvault_ffi.swift"
