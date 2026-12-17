@@ -202,7 +202,7 @@ final class SearchModelTests: XCTestCase {
         XCTAssertFalse(model.isCopyable(password))
         XCTAssertEqual(model.displayValue(for: password), "Hidden by your organization")
 
-        // ⌘C does not copy it. Enter copies the username instead.
+        // ⇧⌘C does not copy it. Enter copies the username instead.
         XCTAssertTrue(model.handle(.copyPrimary))
         XCTAssertEqual(copies, [])
         model.performDefaultAction()
@@ -244,6 +244,10 @@ final class SearchModelTests: XCTestCase {
         XCTAssertEqual(copies, [.password, .username])
         model.focusList()
         XCTAssertEqual(model.focus, .list)
+
+        // A note has no username: ⌘C copies its main value, as in 1Password.
+        XCTAssertTrue(model.handle(.copyUsername))
+        XCTAssertEqual(copies, [.password, .username, .notes])
     }
 
     func testMultipleAccountsShowAccountLabel() {
@@ -653,8 +657,8 @@ final class SearchModelTests: XCTestCase {
 
 
     func testShortcutMapping() {
-        XCTAssertEqual(PanelShortcut(characters: "c", modifiers: [.command]), .copyPrimary)
-        XCTAssertEqual(PanelShortcut(characters: "C", modifiers: [.command, .shift]), .copyUsername)
+        XCTAssertEqual(PanelShortcut(characters: "c", modifiers: [.command]), .copyUsername)
+        XCTAssertEqual(PanelShortcut(characters: "C", modifiers: [.command, .shift]), .copyPrimary)
         XCTAssertEqual(PanelShortcut(characters: "c", modifiers: [.command, .option]), .copyTOTP)
         XCTAssertEqual(PanelShortcut(characters: "l", modifiers: [.command]), .largeType)
         XCTAssertEqual(PanelShortcut(characters: "o", modifiers: [.command]), .openURL)
@@ -877,7 +881,7 @@ extension SearchModelTests {
     func testRowHintInFillModeSaysFill() {
         let (model, _, _, _) = makeFillModel(target: Self.fillTarget)
         XCTAssertEqual(model.rowHint, "↩ " + String(localized: "Fill"))
-        XCTAssertEqual(Array(model.actions.prefix(4)).map(\.keys), ["↩", "⌘↩", "⌥↩", "⌘C"])
+        XCTAssertEqual(Array(model.actions.prefix(4)).map(\.keys), ["↩", "⌘↩", "⌥↩", "⇧⌘C"])
         XCTAssertEqual(model.actions[3].title, String(localized: "Copy password"))
 
         // No TOTP: no code action.

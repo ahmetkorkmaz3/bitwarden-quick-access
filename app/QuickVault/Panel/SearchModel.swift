@@ -22,9 +22,9 @@ enum PanelFocus: Equatable {
 /// The shortcuts of the panel: the ⌘ keys (`SearchPanel.performKeyEquivalent`) and ⌘↩, ⌥↩
 /// (`SearchPanel.sendEvent`).
 enum PanelShortcut: Equatable {
-    /// ⌘C: the password or the main secret field.
+    /// ⇧⌘C: the password or the main secret field.
     case copyPrimary
-    /// ⇧⌘C
+    /// ⌘C: the username, or the main field when the item has no username (as in 1Password).
     case copyUsername
     /// ⌥⌘C
     case copyTOTP
@@ -52,8 +52,8 @@ enum PanelShortcut: Equatable {
     init?(characters: String, modifiers: NSEvent.ModifierFlags) {
         let flags = modifiers.intersection([.command, .shift, .option, .control])
         switch (characters.lowercased(), flags) {
-        case ("c", [.command]): self = .copyPrimary
-        case ("c", [.command, .shift]): self = .copyUsername
+        case ("c", [.command]): self = .copyUsername
+        case ("c", [.command, .shift]): self = .copyPrimary
         case ("c", [.command, .option]): self = .copyTOTP
         case ("l", [.command]): self = .largeType
         case ("o", [.command]): self = .openURL
@@ -773,6 +773,8 @@ final class SearchModel: ObservableObject {
             if let field = primaryField { copy(field, of: row) }
         case .copyUsername:
             if let field = detail?.fields.first(where: { $0.field == .username }) {
+                copy(field, of: row)
+            } else if let field = primaryField {
                 copy(field, of: row)
             }
         case .copyTOTP:

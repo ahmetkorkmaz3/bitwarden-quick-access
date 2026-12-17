@@ -42,8 +42,8 @@ extension PanelShortcut: CaseIterable {
     /// The keys of the shortcut, as the panel shows them.
     var keys: String {
         switch self {
-        case .copyPrimary: "⌘C"
-        case .copyUsername: "⇧⌘C"
+        case .copyPrimary: "⇧⌘C"
+        case .copyUsername: "⌘C"
         case .copyTOTP: "⌥⌘C"
         case .largeType: "⌘L"
         case .openURL: "⌘O"
@@ -64,8 +64,8 @@ extension SearchModel {
         ShortcutEntry(keys: "↩", title: String(localized: "Fill, copy or show details")),
         ShortcutEntry(keys: "⌘↩", title: String(localized: "Fill and submit")),
         ShortcutEntry(keys: "⌥↩", title: String(localized: "Fill code")),
-        ShortcutEntry(keys: "⌘C", title: String(localized: "Copy password or main value")),
-        ShortcutEntry(keys: "⇧⌘C", title: String(localized: "Copy username")),
+        ShortcutEntry(keys: "⌘C", title: String(localized: "Copy username or main value")),
+        ShortcutEntry(keys: "⇧⌘C", title: String(localized: "Copy password or main value")),
         ShortcutEntry(keys: "⌥⌘C", title: String(localized: "Copy code")),
         ShortcutEntry(keys: "⌘I", title: String(localized: "Show details")),
         ShortcutEntry(keys: "⌘R", title: String(localized: "Show or hide value")),
@@ -99,15 +99,18 @@ extension SearchModel {
             result.append(PanelAction(
                 kind: .showDetails, title: String(localized: "Show details"), keys: "↩"))
         }
+        let username = detail.fields.first(where: { $0.field == .username })
         if let primary = primaryField, isCopyable(primary), primary.field != defaultField?.field {
+            // Without a username, ⌘C copies the main field too: the menu shows the shorter key.
             result.append(PanelAction(
-                kind: .copyPrimary, title: Self.copyTitle(primary.field), keys: "⌘C"))
+                kind: .copyPrimary, title: Self.copyTitle(primary.field),
+                keys: username == nil ? "⌘C" : "⇧⌘C"))
         }
-        if let username = detail.fields.first(where: { $0.field == .username }), isCopyable(username),
+        if let username, isCopyable(username),
            defaultField?.field != .username
         {
             result.append(PanelAction(
-                kind: .copyUsername, title: String(localized: "Copy username"), keys: "⇧⌘C"))
+                kind: .copyUsername, title: String(localized: "Copy username"), keys: "⌘C"))
         }
         if row.hasTotp {
             result.append(PanelAction(kind: .copyTOTP, title: String(localized: "Copy code"), keys: "⌥⌘C"))

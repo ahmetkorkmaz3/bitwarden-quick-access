@@ -68,7 +68,7 @@ final class PanelActionsTests: XCTestCase {
         ])
         XCTAssertEqual(s.model.actions.first?.title, String(localized: "Copy password"))
         XCTAssertEqual(s.model.actions.first?.keys, "↩")
-        XCTAssertEqual(s.model.actions.map(\.keys), ["↩", "⇧⌘C", "⌥⌘C", "⌘I", "⌘L", "⌘O"])
+        XCTAssertEqual(s.model.actions.map(\.keys), ["↩", "⌘C", "⌥⌘C", "⌘I", "⌘L", "⌘O"])
     }
 
     func testLoginActionsWithTarget() {

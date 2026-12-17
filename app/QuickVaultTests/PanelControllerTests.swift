@@ -579,7 +579,7 @@ final class PanelControllerTests: XCTestCase {
             windowNumber: controller.panel.windowNumber, context: nil,
             characters: "C", charactersIgnoringModifiers: "C", isARepeat: false, keyCode: 8))
         XCTAssertTrue(controller.panel.performKeyEquivalent(with: event))
-        XCTAssertEqual(copies, [.username])
+        XCTAssertEqual(copies, [.password])
     }
 
     @MainActor
@@ -643,7 +643,7 @@ final class PanelControllerTests: XCTestCase {
         editor.setSelectedRange(NSRange(location: 4, length: 0))
         XCTAssertTrue(panel.performKeyEquivalent(with: try commandKey("c", keyCode: 8, panel)))
         XCTAssertEqual(commands(), [.copy])
-        XCTAssertEqual(copies(), [.password])
+        XCTAssertEqual(copies(), [.username])
     }
 
     @MainActor
@@ -659,11 +659,11 @@ final class PanelControllerTests: XCTestCase {
             with: try commandKey("Z", keyCode: 6, panel, modifiers: [.command, .shift])))
         XCTAssertEqual(commands(), [.paste, .cut, .selectAll, .undo, .redo])
         XCTAssertEqual(copies(), [])
-        // ⇧⌘C is not an edit command: it still copies the username.
+        // ⇧⌘C is not an edit command: it still copies the password.
         XCTAssertTrue(panel.performKeyEquivalent(
             with: try commandKey("C", keyCode: 8, panel, modifiers: [.command, .shift])))
         XCTAssertEqual(commands(), [.paste, .cut, .selectAll, .undo, .redo])
-        XCTAssertEqual(copies(), [.username])
+        XCTAssertEqual(copies(), [.password])
     }
 
     @MainActor
