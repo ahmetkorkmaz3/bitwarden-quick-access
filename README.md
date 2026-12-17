@@ -1,6 +1,6 @@
 # QuickVault: Quick Access for Bitwarden on macOS
 
-QuickVault is an open-source Quick Access app for Bitwarden vaults on macOS.
+QuickVault is a Quick Access app for Bitwarden vaults on macOS. The source code is under GPL-3.0.
 It is not affiliated with or endorsed by Bitwarden, Inc.
 
 QuickVault opens a search panel with a global shortcut. You find an item, then you fill it into the front app or copy it.
@@ -28,6 +28,8 @@ The vault locks after 15 minutes by default.
 ## Install
 
 Requirements: macOS 14 or later. QuickVault runs on Apple Silicon and Intel.
+
+Note: The repository is private today. The downloads and the Homebrew tap work after the repository is public. Until then, only people with access can use them.
 
 ### DMG
 

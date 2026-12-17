@@ -78,8 +78,9 @@ The release can exist while the cask step fails. A new run then fails at `gh rel
 Or delete the release and the tag, then make the tag again:
 
 1. Run `gh release delete vX.Y.Z --cleanup-tag`.
-2. Fix the cause of the failure.
-3. Do the steps of "Make a release" again.
+2. Run `git tag -d vX.Y.Z`.
+3. Fix the cause of the failure.
+4. Do the steps of "Make a release" again.
 
 ## If you lose the certificate
 
