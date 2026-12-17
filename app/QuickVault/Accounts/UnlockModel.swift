@@ -8,6 +8,11 @@ import QuickVaultCore
 /// - `sessionExpired`: the login window opens for a new session (`resumeSession`, R3).
 /// - `keyRotated`: the message and "Remove and add again".
 /// - The typed password is emptied on each submit and on `close()`. Nothing is logged.
+/// - Lock races (R19): each await reads `AppState.lockGeneration` before it. When a lock
+///   came during the await, or the window closed, nothing follows: no Touch ID enrollment,
+///   no `onUnlocked` (so the panel does not show), and an account that opened anyway is
+///   locked again. The account list is always read again after the await, so the timers
+///   match the vault.
 @MainActor
 final class UnlockModel: ObservableObject {
     /// The locked accounts the window offers.
@@ -33,6 +38,7 @@ final class UnlockModel: ObservableObject {
 
     private let appState: AppState
     private let touchID: any TouchIDUnlocking
+    private var closed = false
 
     /// `account` nil: the window lists every locked account (the panel's hint, R15).
     init(appState: AppState, touchID: any TouchIDUnlocking, account: AccountView?) {
@@ -69,10 +75,17 @@ final class UnlockModel: ObservableObject {
         isBusy = true
         error = nil
         defer { isBusy = false }
+        let generation = appState.lockGeneration
         do {
             try await appState.vault.unlockPassword(accountId: account.id, password: password)
         } catch {
+            appState.refreshAccounts()
+            guard isCurrent(generation) else { return }
             handle(error, account: account)
+            return
+        }
+        guard isCurrent(generation) else {
+            relock(account)
             return
         }
         if appState.settings.touchIDEnabled {
@@ -85,8 +98,15 @@ final class UnlockModel: ObservableObject {
         guard let account = selectedAccount, canUseTouchID else { return }
         isBusy = true
         error = nil
-        let outcome = await touchID.unlock(account: account.id)
+        let generation = appState.lockGeneration
+        let outcome = await touchID.unlock(account: account.id) { [weak self] in
+            self?.isCurrent(generation) ?? false
+        }
         isBusy = false
+        guard isCurrent(generation) else {
+            if outcome == .unlocked { relock(account) } else { appState.refreshAccounts() }
+            return
+        }
         switch outcome {
         case .unlocked:
             didUnlock(account)
@@ -104,12 +124,27 @@ final class UnlockModel: ObservableObject {
         onRemoveAndAddAgain(account)
     }
 
-    /// The window closes: the typed password goes.
+    /// The window closes: the typed password goes, and a running unlock does not go on.
     func close() {
+        closed = true
         password = ""
     }
 
     // MARK: Internals
+
+    /// No lock came since `generation` and the window is open.
+    private func isCurrent(_ generation: UInt64) -> Bool {
+        !closed && appState.lockGeneration == generation
+    }
+
+    /// The unlock lost a race with a lock event but the vault opened (the core checks this
+    /// too, R19): lock it again and read the accounts.
+    private func relock(_ account: AccountView) {
+        appState.refreshAccounts()
+        if appState.accounts.contains(where: { $0.id == account.id && $0.unlocked }) {
+            appState.lock(accountId: account.id)
+        }
+    }
 
     private func didUnlock(_ account: AccountView) {
         // An unlock does not end a session warning: only a sync or a new session does.

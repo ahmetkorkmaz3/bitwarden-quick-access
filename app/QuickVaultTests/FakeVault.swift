@@ -130,8 +130,21 @@ final class FakeVault: VaultAPI {
     var unlockPasswordError: UserFacingError?
     private(set) var unlockPasswordCalls: [String] = []
 
+    /// True: `unlockPassword` waits until `releaseUnlock()` (the KDF runs).
+    var holdUnlock = false
+    private var unlockWaiter: CheckedContinuation<Void, Never>?
+    var isUnlockHeld: Bool { unlockWaiter != nil }
+
+    func releaseUnlock() {
+        unlockWaiter?.resume()
+        unlockWaiter = nil
+    }
+
     func unlockPassword(accountId: String, password: String) async throws(UserFacingError) {
         unlockPasswordCalls.append(accountId)
+        if holdUnlock {
+            await withCheckedContinuation { unlockWaiter = $0 }
+        }
         if let unlockPasswordError { throw unlockPasswordError }
         guard let expected = unlockPasswords[accountId], expected == password else {
             throw .invalidCredentials

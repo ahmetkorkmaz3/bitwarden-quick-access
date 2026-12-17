@@ -184,4 +184,105 @@ final class SyncSchedulerTests: XCTestCase {
         await scheduler.waitUntilIdle()
         XCTAssertEqual(vault.syncedAccountIds, ["a1"])
     }
+
+    // MARK: Fix round 1
+
+    func testLockedSyncIsSilent() async {
+        setUpScheduler(unlocked: true)
+        vault.syncError = .locked
+
+        scheduler.syncNow()
+        await scheduler.waitUntilIdle()
+
+        XCTAssertEqual(state.syncStatus, .idle, "No \"Sync failed\"")
+        XCTAssertNil(state.lastError)
+        let menu = StatusItemController(appState: state).makeMenu()
+        XCTAssertNil(menu.items.first { $0.identifier?.rawValue == "syncFailed" })
+    }
+
+    func testLockDuringSyncLeavesNoValues() async {
+        setUpScheduler(unlocked: true)
+        let ref = ItemRef(accountId: "a1", cipherId: "c1")
+        let row = ItemRow(
+            item: ref, accountLabel: "alice@example.test", kind: .login, name: "Example",
+            subtitle: "user", firstHost: nil, favorite: false, reprompt: false, hasTotp: false)
+        vault.rows = [row]
+        vault.details[ref] = ItemDetail(
+            row: row, uris: [],
+            fields: [
+                FieldView(field: .username, label: "Username", sensitivity: .plain, copyable: true),
+                FieldView(field: .password, label: "Password", sensitivity: .password, copyable: true),
+            ],
+            viewPassword: true)
+        vault.fieldValues[ref] = [.username: "user", .password: "test-secret"]
+        let model = SearchModel(appState: state)
+        model.refresh()
+        model.revealed[.password] = "test-secret"
+        let monitor = LockMonitor(
+            appState: state, searchModel: model, clock: clock,
+            workspaceCenter: NotificationCenter(), distributedCenter: NotificationCenter())
+        monitor.start()
+        defer { monitor.stop() }
+
+        // A sync with changes runs while the lock event comes.
+        vault.holdSyncs = true
+        vault.syncReport = SyncReport(changed: true, items: 1, skipped: 0, failedOrgs: 0)
+        scheduler.syncNow()
+        while vault.heldSyncCount == 0 { await Task.yield() }
+        monitor.lockAll()
+        vault.releaseSyncs()
+        await scheduler.waitUntilIdle()
+
+        XCTAssertFalse(state.anyUnlocked)
+        XCTAssertTrue(model.revealed.isEmpty)
+        XCTAssertTrue(model.plainValues.isEmpty)
+        XCTAssertNil(model.detail)
+        XCTAssertEqual(model.state, .allLocked(state.accounts))
+        XCTAssertFalse(scheduler.isTimerScheduled)
+
+        // The same with a sync that the core ends with `locked`.
+        vault.holdSyncs = false
+        vault.syncReport = SyncReport(changed: false, items: 0, skipped: 0, failedOrgs: 0)
+        vault.accountList[0].unlocked = true
+        state.refreshAccounts()
+        await scheduler.waitUntilIdle()
+        vault.holdSyncs = true
+        vault.syncError = .locked
+        scheduler.syncNow()
+        while vault.heldSyncCount == 0 { await Task.yield() }
+        monitor.lockAll()
+        vault.releaseSyncs()
+        await scheduler.waitUntilIdle()
+        XCTAssertFalse(state.anyUnlocked)
+        XCTAssertNil(model.detail)
+        if case .failed = state.syncStatus { XCTFail("A lock during a sync is not a sync failure") }
+    }
+
+    func testNewAccountSyncsOnlyOnce() async {
+        setUpScheduler(unlocked: false)
+        // `finish` adds a new account, unlocked and synced by the core.
+        vault.accountList.append(FakeVault.account("new", email: "new@example.test", unlocked: true))
+        state.refreshAccounts()
+        await scheduler.waitUntilIdle()
+        XCTAssertEqual(vault.syncedAccountIds, [], "The core's first sync is enough")
+        XCTAssertTrue(scheduler.isTimerScheduled)
+
+        // A later unlock of a known account syncs it.
+        unlockA1()
+        await scheduler.waitUntilIdle()
+        XCTAssertEqual(vault.syncedAccountIds, ["a1"])
+    }
+
+    func testResumeSyncsOnlyThatAccount() async {
+        setUpScheduler(unlocked: true)
+        vault.accountList.append(FakeVault.account("a2", email: "bob@example.test", unlocked: true))
+        state.refreshAccounts()
+        await scheduler.waitUntilIdle()
+        let before = vault.syncedAccountIds.count
+
+        state.onSyncAccount("a2")
+        await scheduler.waitUntilIdle()
+
+        XCTAssertEqual(Array(vault.syncedAccountIds.dropFirst(before)), ["a2"])
+    }
 }

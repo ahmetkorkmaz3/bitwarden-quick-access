@@ -46,7 +46,7 @@ final class AccountWindows {
         closeLogin()
         closeUnlock()
         hidePanel()
-        let model = LoginModel(vault: appState.vault, resume: resume, openURL: openURL)
+        let model = LoginModel(appState: appState, resume: resume, openURL: openURL)
         model.onFinished = { [weak self] accountId in self?.loginFinished(accountId: accountId, resumed: resume != nil) }
         let title = resume == nil ? String(localized: "Add Account") : String(localized: "Sign In Again")
         let window = AccountWindowController(title: title, rootView: LoginView(model: model))
@@ -54,6 +54,9 @@ final class AccountWindows {
             model?.close()
             if self?.login?.model === model { self?.login = nil }
             self?.windowDidClose()
+        }
+        model.onClose = { [weak self, weak model] in
+            if let self, self.login?.model === model { self.closeLogin() }
         }
         login = (window, model)
         window.show()
@@ -64,8 +67,9 @@ final class AccountWindows {
         appState.clearAccountWarnings(accountId)
         // The login used the master password: Touch ID can be set up now.
         if appState.settings.touchIDEnabled { touchID.enroll(account: accountId) }
-        // A new session: sync now so the vault is current (a new account synced in `finish`).
-        if resumed { appState.onSyncNow() }
+        // A new session: sync that account now. A new account synced in `finish` (the core
+        // needs that first sync to make the account), so it does not sync again.
+        if resumed { appState.onSyncAccount(accountId) }
         closeLogin()
     }
 
@@ -79,9 +83,12 @@ final class AccountWindows {
         hidePanel()
         let model = UnlockModel(appState: appState, touchID: touchID, account: account)
         guard model.selectedAccount != nil else { return }
+        let generation = appState.lockGeneration
         model.onUnlocked = { [weak self] _ in
-            self?.closeUnlock()
-            if reopenPanel { self?.showPanel() }
+            guard let self else { return }
+            closeUnlock()
+            // A lock since the window opened (R19): the panel stays hidden.
+            if reopenPanel, appState.lockGeneration == generation { showPanel() }
         }
         model.onSessionExpired = { [weak self] account in
             self?.closeUnlock()

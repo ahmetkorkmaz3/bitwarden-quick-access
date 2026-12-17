@@ -8,6 +8,16 @@ struct LoginView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             content
+            if model.needsRestart {
+                Label(LoginModel.restartMessage, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+                    .accessibilityLabel(LoginModel.restartMessage)
+                HStack {
+                    Spacer()
+                    Button("Start again", action: model.startAgain)
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
             if let error = model.error {
                 Label(error.message, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.red)
@@ -21,6 +31,12 @@ struct LoginView: View {
 
     @ViewBuilder
     private var content: some View {
+        // An ended login shows only the message and "Start again".
+        if !model.needsRestart { screenContent }
+    }
+
+    @ViewBuilder
+    private var screenContent: some View {
         switch model.screen {
         case .server: serverScreen
         case .credentials: credentialsScreen
@@ -28,7 +44,14 @@ struct LoginView: View {
         case .twoFactor: twoFactorScreen
         case .newDeviceCode: newDeviceScreen
         case .masterPassword: masterPasswordScreen
-        case .done: Text("Signed in.")
+        case .done:
+            if model.error == nil { Text("Signed in.") }
+        case .unavailable:
+            HStack {
+                Spacer()
+                Button("Close", action: model.requestClose)
+                    .keyboardShortcut(.defaultAction)
+            }
         }
     }
 

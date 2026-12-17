@@ -23,8 +23,13 @@ final class FakeTouchID: TouchIDUnlocking {
         return true
     }
 
-    func unlock(account: String) async -> BiometricUnlock.Outcome {
+    /// Runs during the prompt (before `stillValid` is checked).
+    var duringPrompt: () -> Void = {}
+
+    func unlock(account: String, stillValid: @escaping @MainActor () -> Bool) async -> BiometricUnlock.Outcome {
         unlockCalls.append(account)
+        duringPrompt()
+        guard stillValid() else { return .cancelled }
         if unlockOutcome == .unlocked { onUnlock(account) }
         return unlockOutcome
     }
@@ -168,5 +173,75 @@ final class UnlockModelTests: XCTestCase {
 
         XCTAssertNil(model.error)
         XCTAssertTrue(unlocked.isEmpty)
+    }
+
+    // MARK: Fix round 1 (R19)
+
+    func testLockDuringUnlockDoesNotEnrollOrShowPanel() async {
+        let model = makeModel(account: alice)
+        vault.holdUnlock = true
+        model.password = "test-password"
+
+        let task = Task { await model.unlock() }
+        while !vault.isUnlockHeld { await Task.yield() }
+        state.lockAll()
+        // The fake vault opens anyway (as a core without the R19 check would).
+        vault.releaseUnlock()
+        await task.value
+
+        XCTAssertTrue(unlocked.isEmpty, "No onUnlocked: the panel does not show")
+        XCTAssertTrue(touchID.enrolled.isEmpty, "No Touch ID enrollment")
+        XCTAssertFalse(state.anyUnlocked, "The account is locked again")
+        XCTAssertFalse(vault.accountList.contains(where: \.unlocked))
+        XCTAssertNil(model.error)
+    }
+
+    func testLockDuringUnlockWithLockedResultIsSilent() async {
+        let model = makeModel(account: alice)
+        vault.holdUnlock = true
+        vault.unlockPasswordError = .locked
+        model.password = "test-password"
+
+        let task = Task { await model.unlock() }
+        while !vault.isUnlockHeld { await Task.yield() }
+        state.lockAll()
+        vault.releaseUnlock()
+        await task.value
+
+        XCTAssertNil(model.error)
+        XCTAssertTrue(unlocked.isEmpty)
+        XCTAssertFalse(state.anyUnlocked)
+    }
+
+    func testClosedWindowUnlockDoesNotContinue() async {
+        let model = makeModel(account: alice)
+        vault.holdUnlock = true
+        model.password = "test-password"
+
+        let task = Task { await model.unlock() }
+        while !vault.isUnlockHeld { await Task.yield() }
+        model.close()
+        vault.releaseUnlock()
+        await task.value
+
+        XCTAssertTrue(unlocked.isEmpty)
+        XCTAssertTrue(touchID.enrolled.isEmpty)
+        XCTAssertFalse(state.anyUnlocked, "A closed window leaves the account locked")
+    }
+
+    func testLockDuringTouchIDPromptKeepsLocked() async {
+        touchID.entries = ["a1"]
+        touchID.onUnlock = { [unowned self] id in
+            vault.acceptedUserKeys[id] = []
+            try? vault.unlockUserKey(accountId: id, key: Data())
+        }
+        touchID.duringPrompt = { [unowned self] in state.lockAll() }
+        let model = makeModel(account: alice)
+
+        await model.unlockWithTouchID()
+
+        XCTAssertTrue(unlocked.isEmpty)
+        XCTAssertFalse(state.anyUnlocked)
+        XCTAssertTrue(vault.unlockUserKeyCalls.isEmpty, "The key does not open the vault")
     }
 }

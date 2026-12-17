@@ -26,6 +26,9 @@ protocol LoginAPI: AnyObject {
     func submitMasterPassword(password: String) async throws(UserFacingError) -> LoginStep
     /// Adds the new account (unlocked) and returns its id. Only after `.done`.
     func finish() async throws(UserFacingError) -> String
+    /// The step of the last call. `nil` before a start and after the core ended the login
+    /// (the round cap, `finish`).
+    func step() async -> LoginStep?
 }
 
 /// The real `LoginAPI`: wraps the core `Login`. The core runs the network calls on its
@@ -90,6 +93,8 @@ final class CoreLogin: LoginAPI {
     func finish() async throws(UserFacingError) -> String {
         try await mapped { try await login.finish() }
     }
+
+    func step() async -> LoginStep? { await login.step() }
 
     private func mapped<T>(_ body: () async throws -> T) async throws(UserFacingError) -> T {
         do {

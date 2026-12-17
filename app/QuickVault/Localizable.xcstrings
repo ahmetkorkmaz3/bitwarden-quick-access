@@ -2313,6 +2313,23 @@
         }
       }
     },
+    "Start again" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start again"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Baştan başla"
+          }
+        }
+      }
+    },
     "State / Province" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2547,6 +2564,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Unvan"
+          }
+        }
+      }
+    },
+    "Too many attempts. Start again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Too many attempts. Start again."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Çok fazla deneme yapıldı. Baştan başlayın."
           }
         }
       }

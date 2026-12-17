@@ -19,7 +19,9 @@ protocol TouchIDUnlocking: AnyObject {
     func hasEntry(account: String) -> Bool
     @discardableResult
     func enroll(account: String) -> Bool
-    func unlock(account: String) async -> BiometricUnlock.Outcome
+    /// `stillValid` runs after the Touch ID prompt, before the key opens the vault. False
+    /// (a lock event came during the prompt): nothing opens, the result is `.cancelled`.
+    func unlock(account: String, stillValid: @escaping @MainActor () -> Bool) async -> BiometricUnlock.Outcome
     func remove(account: String)
 }
 
@@ -109,10 +111,15 @@ final class BiometricUnlock: BiometricVerifier, TouchIDUnlocking {
 
     // MARK: Use
 
-    /// Unlocks a locked account with Touch ID (`vault.unlockUserKey`).
+    /// Unlocks a locked account with Touch ID (`vault.unlockUserKey`). A lock event during
+    /// the prompt (`stillValid` false) keeps the account locked (R19).
     func unlock(account: String) async -> Outcome {
+        await unlock(account: account, stillValid: { true })
+    }
+
+    func unlock(account: String, stillValid: @escaping @MainActor () -> Bool) async -> Outcome {
         let reason = String(localized: "unlock your vault")
-        return await use(account: account, reason: reason) { vault, key throws(UserFacingError) in
+        return await use(account: account, reason: reason, stillValid: stillValid) { vault, key throws(UserFacingError) in
             try vault.unlockUserKey(accountId: account, key: key)
         }
     }
@@ -132,6 +139,7 @@ final class BiometricUnlock: BiometricVerifier, TouchIDUnlocking {
     /// no second prompt (ruling R18): the first use does the work.
     private func use(
         account: String, reason: String,
+        stillValid: @MainActor () -> Bool = { true },
         call: @MainActor (any VaultAPI, Data) throws(UserFacingError) -> Void
     ) async -> Outcome {
         guard let entry = liveEntry(account: account) else { return .passwordRequired }
@@ -152,7 +160,7 @@ final class BiometricUnlock: BiometricVerifier, TouchIDUnlocking {
         }
         // Cancelled while the prompt was open, or the entry changed meanwhile (removed,
         // replaced, Touch ID turned off): do not use the key.
-        if Task.isCancelled { return .cancelled }
+        if Task.isCancelled || !stillValid() { return .cancelled }
         guard isCurrent(account: account, entry: entry), settings().touchIDEnabled else {
             return .passwordRequired
         }

@@ -11,6 +11,11 @@ import QuickVaultCore
 ///   fields while they are used: each submit and `close()` empties them. Nothing here is
 ///   logged.
 /// - The errors are the fixed `UserFacingError` messages.
+/// - Lock races (R19): `finish` reads `AppState.lockGeneration` before its await. A lock
+///   during it, or a closed window, stops the flow (no `onFinished`); the account list is
+///   read again in every case, because the core may have added the account (locked).
+/// - A login the core ended (the round cap) cannot go on: `needsRestart` offers "Start
+///   again" with a new login.
 @MainActor
 final class LoginModel: ObservableObject {
     enum ServerOption: Hashable, CaseIterable {
@@ -31,6 +36,8 @@ final class LoginModel: ObservableObject {
         /// API key and SSO logins: the master password, to decrypt.
         case masterPassword
         case done
+        /// The resume login could not be made: the error and a Close button.
+        case unavailable
     }
 
     // MARK: Fields
@@ -62,58 +69,52 @@ final class LoginModel: ObservableObject {
     @Published private(set) var emailSentByServer = false
     @Published private(set) var selfHostedWebauthn = false
     /// Duo or WebAuthn: the browser opened; the "Paste the address" field shows.
-    @Published private(set) var awaitingPaste = false
-    @Published private(set) var error: UserFacingError?
-    @Published private(set) var isBusy = false
+    @Published var awaitingPaste = false
+    @Published var error: UserFacingError?
+    @Published var isBusy = false
+    /// The core ended the login (for example after too many two-step rounds). Only "Start
+    /// again" goes on.
+    @Published private(set) var needsRestart = false
+
+    /// The fixed message of `needsRestart`.
+    static var restartMessage: String { String(localized: "Too many attempts. Start again.") }
 
     /// The account of a resume (`nil`: a new account).
     let resumeAccount: AccountView?
 
     /// The login finished: the new account's id, or the resumed account's id.
     var onFinished: (String) -> Void = { _ in }
+    /// The Close button (`unavailable`).
+    var onClose: () -> Void = {}
 
-    private let vault: any VaultAPI
-    private let openURL: (URL) -> Void
-    private var login: (any LoginAPI)?
+    private let appState: AppState
+    private var vault: any VaultAPI { appState.vault }
+    /// Internal for the two-step extension only.
+    let openURL: (URL) -> Void
+    /// The current core login. Internal for the two-step extension only.
+    var login: (any LoginAPI)?
     /// The server of the current login (a new account), to start over after an error.
     private var serverChoice: ServerChoice?
     private var ssoCancelled = false
-    private var closed = false
+    /// The window closed: later results are ignored. Internal for the extension only.
+    private(set) var closed = false
 
-    init(vault: any VaultAPI, resume: AccountView? = nil, openURL: @escaping (URL) -> Void) {
-        self.vault = vault
+    init(appState: AppState, resume: AccountView? = nil, openURL: @escaping (URL) -> Void) {
+        self.appState = appState
         self.resumeAccount = resume
         self.openURL = openURL
         screen = .server
         if let resume {
             email = resume.email
             do {
-                login = try vault.makeResumeLogin(accountId: resume.id)
+                login = try appState.vault.makeResumeLogin(accountId: resume.id)
                 screen = .credentials
             } catch {
                 self.error = error
+                screen = .unavailable
             }
         }
     }
-
-    // MARK: Two-step options
-
-    /// The selected provider takes a typed code (authenticator, e-mail, YubiKey OTP).
-    var needsCode: Bool {
-        switch selectedProvider {
-        case .duo, .organizationDuo, .webAuthn, nil: false
-        default: true
-        }
-    }
-
-    /// The selected provider opens a browser page (Duo, WebAuthn).
-    var usesBrowser: Bool { selectedProvider != nil && !needsCode }
-
-    var canResendEmail: Bool { selectedProvider == .email }
-
-    var needsWebauthnConsent: Bool { selectedProvider == .webAuthn && selfHostedWebauthn }
-
-    var canOpenInBrowser: Bool { usesBrowser && (!needsWebauthnConsent || webauthnConsent) && !isBusy }
 
     // MARK: Steps
 
@@ -203,60 +204,6 @@ final class LoginModel: ObservableObject {
         login?.cancelSso()
     }
 
-    func submitTwoFactor() async {
-        guard let login, let provider = selectedProvider, needsCode else { return }
-        let token = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        code = ""
-        guard !token.isEmpty else { return }
-        await run { try await login.submitTwoFactor(provider: provider, token: token) }
-    }
-
-    /// "Send code again" (e-mail).
-    func sendEmailCodeAgain() async {
-        guard let login, canResendEmail, !isBusy else { return }
-        isBusy = true
-        defer { isBusy = false }
-        do {
-            try await login.sendEmailCode()
-            error = nil
-        } catch {
-            self.error = error
-        }
-    }
-
-    /// "Open in browser" (Duo, WebAuthn). Self-hosted WebAuthn needs the consent first.
-    func openInBrowser() async {
-        guard let login, let provider = selectedProvider, canOpenInBrowser else { return }
-        isBusy = true
-        defer { isBusy = false }
-        do {
-            let address: String = switch provider {
-            case .webAuthn: try await login.webauthnUrl()
-            default: try await login.duoUrl(provider: provider)
-            }
-            guard !closed else { return }
-            guard let url = URL(string: address) else { throw UserFacingError.other }
-            openURL(url)
-            error = nil
-            awaitingPaste = true
-        } catch {
-            self.error = UserFacingError(any: error)
-        }
-    }
-
-    /// "Paste the address" (Duo, WebAuthn): the address the page returned to.
-    func submitPastedAddress() async {
-        guard let login, let provider = selectedProvider, usesBrowser else { return }
-        let pasted = pastedAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        pastedAddress = ""
-        guard !pasted.isEmpty else { return }
-        if provider == .webAuthn {
-            await run { try await login.submitWebauthnResult(pasted: pasted) }
-        } else {
-            await run { try await login.submitDuoResult(pasted: pasted) }
-        }
-    }
-
     func submitNewDeviceCode() async {
         guard let login, screen == .newDeviceCode else { return }
         let value = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -273,6 +220,40 @@ final class LoginModel: ObservableObject {
         await run { try await login.submitMasterPassword(password: value) }
     }
 
+    /// "Start again" after the core ended the login: a new login on the same server (in
+    /// resume mode a new one for the account), back to the credentials.
+    func startAgain() {
+        guard needsRestart || login == nil, !isBusy else { return }
+        clearSecrets()
+        needsRestart = false
+        error = nil
+        providers = []
+        selectedProvider = nil
+        awaitingPaste = false
+        webauthnConsent = false
+        do {
+            if let resumeAccount {
+                login = try vault.makeResumeLogin(accountId: resumeAccount.id)
+            } else if let serverChoice {
+                login = try vault.makeLogin(server: serverChoice)
+            } else {
+                login = nil
+                screen = .server
+                return
+            }
+            screen = .credentials
+        } catch {
+            login = nil
+            self.error = error
+            screen = resumeAccount == nil ? .server : .unavailable
+        }
+    }
+
+    /// The Close button of `unavailable`.
+    func requestClose() {
+        onClose()
+    }
+
     /// The window closes: a pending SSO stops, the secrets go, later results are ignored.
     func close() {
         if screen == .waitingForBrowser || isBusy { cancelBrowserWait() }
@@ -283,15 +264,26 @@ final class LoginModel: ObservableObject {
     // MARK: Internals
 
     /// Runs one step call; a step goes to `apply`, an error to `error`.
-    private func run(_ call: () async throws -> LoginStep) async {
+    func run(_ call: () async throws -> LoginStep) async {
         isBusy = true
         error = nil
         let step: LoginStep
         do {
             step = try await call()
         } catch {
+            let error = UserFacingError(any: error)
+            // An unexpected error after the start may mean the core ended the login.
+            var ended = false
+            if error == .other, screen != .credentials { ended = await loginEnded() }
             isBusy = false
-            if !closed { self.error = UserFacingError(any: error) }
+            guard !closed else { return }
+            if ended {
+                login = nil
+                needsRestart = true
+                self.error = nil
+            } else {
+                self.error = error
+            }
             return
         }
         isBusy = false
@@ -319,10 +311,17 @@ final class LoginModel: ObservableObject {
         }
     }
 
+    /// True when the login has no step any more (the core ended it).
+    private func loginEnded() async -> Bool {
+        guard let login else { return true }
+        return await login.step() == nil
+    }
+
     private func finish() async {
         guard let login else { return }
         isBusy = true
         defer { isBusy = false }
+        let generation = appState.lockGeneration
         do {
             let accountId: String
             if let resumeAccount {
@@ -331,12 +330,23 @@ final class LoginModel: ObservableObject {
             } else {
                 accountId = try await login.finish()
             }
-            guard !closed else { return }
+            // The core added (or resumed) the account: read the list in every case.
+            appState.refreshAccounts()
             self.login = nil
+            guard !closed else { return }
+            guard appState.lockGeneration == generation else {
+                // A lock came during the login: the core added the account locked. The
+                // window shows that the vault is locked; nothing opens.
+                clearSecrets()
+                error = .locked
+                screen = .done
+                return
+            }
             clearSecrets()
             screen = .done
             onFinished(accountId)
         } catch {
+            appState.refreshAccounts()
             guard !closed else { return }
             self.error = error
             // The core login is used up: start over from the credentials with a new one.

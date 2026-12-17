@@ -40,6 +40,10 @@ final class AppState: ObservableObject {
     /// Sends when the vault content changed without an account change (a sync with
     /// `changed == true`): the panel reloads the selected item (ruling R17).
     let vaultChanges = PassthroughSubject<Void, Never>()
+    /// Bumped by every lock the app makes (a lock event, "Lock All", a lock of one account,
+    /// an idle lock). Code that awaits an unlock or a login reads it before the await: a
+    /// different value after it means a lock won the race, so nothing may open (R19).
+    private(set) var lockGeneration: UInt64 = 0
 
     /// Opens the search panel (the menu's "Open QuickVault").
     var onOpenPanel: () -> Void = {}
@@ -57,6 +61,8 @@ final class AppState: ObservableObject {
     var onLockAll: () -> Void = {}
     /// The menu's "Sync Now". `SyncScheduler` replaces it.
     var onSyncNow: () -> Void = {}
+    /// Syncs one account (a resumed session). `SyncScheduler` replaces it.
+    var onSyncAccount: (String) -> Void = { _ in }
     /// "Sign in again" for an account with an ended session (Task 10's login window).
     var onSignInAgain: (AccountView) -> Void = { _ in }
     /// "Remove and add again" for an account with a changed key.
@@ -72,6 +78,11 @@ final class AppState: ObservableObject {
             guard let self else { return }
             Task { await self.syncNow() }
         }
+    }
+
+    /// A lock happened (see `lockGeneration`).
+    func noteLock() {
+        lockGeneration &+= 1
     }
 
     // MARK: Account flags
@@ -173,12 +184,14 @@ final class AppState: ObservableObject {
     }
 
     func lockAll() {
+        noteLock()
         vault.lockAll()
         refreshAccounts()
     }
 
     /// Locks one account. A failure is kept in `lastError`.
     func lock(accountId: String) {
+        noteLock()
         do {
             try vault.lock(accountId: accountId)
         } catch {

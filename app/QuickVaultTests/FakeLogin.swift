@@ -38,11 +38,28 @@ final class FakeLogin: LoginAPI {
     /// `waitSso` waits until `cancelSso` or `completeSso()`.
     private var ssoWaiter: CheckedContinuation<Void, Never>?
     private var ssoCancelled = false
+    /// The core ended the login (the round cap): `step()` is `nil`.
+    var ended = false
+    private var lastStep: LoginStep?
+    /// True: `finish` waits until `releaseFinish()`.
+    var holdFinish = false
+    private var finishWaiter: CheckedContinuation<Void, Never>?
+    var isFinishHeld: Bool { finishWaiter != nil }
+    /// Runs in `finish` before it returns (the fake vault lists the account).
+    var onFinish: () -> Void = {}
+
+    func releaseFinish() {
+        finishWaiter?.resume()
+        finishWaiter = nil
+    }
+
+    func step() async -> LoginStep? { ended ? nil : lastStep }
 
     private func nextStep(_ call: Call) throws(UserFacingError) -> LoginStep {
         calls.append(call)
         try failIfSet()
-        return steps.isEmpty ? .done : steps.removeFirst()
+        lastStep = steps.isEmpty ? .done : steps.removeFirst()
+        return lastStep!
     }
 
     private func failIfSet() throws(UserFacingError) {
@@ -130,8 +147,12 @@ final class FakeLogin: LoginAPI {
 
     func finish() async throws(UserFacingError) -> String {
         calls.append(.finish)
+        if holdFinish {
+            await withCheckedContinuation { finishWaiter = $0 }
+        }
         try failIfSet()
         if let finishError { throw finishError }
+        onFinish()
         return accountId
     }
 }

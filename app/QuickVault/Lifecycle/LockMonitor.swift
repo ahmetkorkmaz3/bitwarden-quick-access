@@ -79,6 +79,7 @@ final class LockMonitor {
     /// One idle check (`vault.tick()`).
     func tick() {
         let timedOut = appState.vault.tick()
+        if !timedOut.isEmpty { appState.noteLock() }
         for entry in timedOut where entry.logOut {
             appState.markSessionExpired(entry.accountId)
             onLoggedOut(entry.accountId)

@@ -12,6 +12,9 @@ import QuickVaultCore
 ///   it (menu: a warning with "Remove and add again"). An unexpected error (`.other`) locks
 ///   the account (spec 9).
 /// - A sync with `changed == true` tells the panel to reload (R17).
+/// - `locked` (a lock event came during the sync) is silent: no "Sync failed".
+/// - A new account (one that was not listed before) does not sync on its unlock: the
+///   core's `finish` synced it to make it. A later unlock syncs it as usual.
 @MainActor
 final class SyncScheduler {
     static let interval: Duration = .seconds(300)
@@ -24,6 +27,10 @@ final class SyncScheduler {
     private var roundErrors: [UserFacingError] = []
     private var timer: (any ScheduledAction)?
     private var unlockedIds: Set<String> = []
+    private var knownIds: Set<String> = []
+    /// The status before the running round: a round with only silent results keeps it.
+    private var statusBeforeRound: SyncStatus = .idle
+    private var roundSucceeded = false
     private var accountsSubscription: AnyCancellable?
 
     init(appState: AppState, clock: any ClockProtocol, now: @escaping () -> Date = { Date() }) {
@@ -38,8 +45,10 @@ final class SyncScheduler {
     /// now do not sync (no unlock happened).
     func start() {
         unlockedIds = Set(appState.accounts.filter(\.unlocked).map(\.id))
+        knownIds = Set(appState.accounts.map(\.id))
         updateTimer()
         appState.onSyncNow = { [weak self] in self?.syncNow() }
+        appState.onSyncAccount = { [weak self] id in self?.sync(accountId: id) }
         // `@Published` sends the new value before it is stored: use the value.
         accountsSubscription = appState.$accounts
             .dropFirst()
@@ -64,6 +73,10 @@ final class SyncScheduler {
     /// Syncs one account, unless its sync runs already.
     func sync(accountId: String) {
         guard running[accountId] == nil else { return }
+        if running.isEmpty {
+            statusBeforeRound = appState.syncStatus
+            roundSucceeded = false
+        }
         if appState.syncStatus != .syncing { appState.syncStatus = .syncing }
         running[accountId] = Task { [weak self] in
             let result: Result<SyncReport, UserFacingError>
@@ -90,8 +103,12 @@ final class SyncScheduler {
         running[accountId] = nil
         switch result {
         case .success(let report):
+            roundSucceeded = true
             appState.clearAccountWarnings(accountId)
             if report.changed { appState.vaultDidChange() }
+        case .failure(.locked):
+            // A lock event came during the sync: nothing failed for the user.
+            break
         case .failure(let error):
             roundErrors.append(error)
             switch error {
@@ -110,8 +127,10 @@ final class SyncScheduler {
         if let failure = roundErrors.first {
             appState.syncStatus = .failed(failure)
             appState.lastError = failure
-        } else {
+        } else if roundSucceeded {
             appState.syncStatus = .synced(now())
+        } else {
+            appState.syncStatus = statusBeforeRound == .syncing ? .idle : statusBeforeRound
         }
         roundErrors = []
         appState.refreshAccounts()
@@ -119,8 +138,10 @@ final class SyncScheduler {
 
     private func accountsChanged(_ accounts: [AccountView]) {
         let open = Set(accounts.filter(\.unlocked).map(\.id))
-        let newlyUnlocked = open.subtracting(unlockedIds)
+        // An account that was not listed before is new: `finish` synced it already.
+        let newlyUnlocked = open.subtracting(unlockedIds).intersection(knownIds)
         unlockedIds = open
+        knownIds = Set(accounts.map(\.id))
         // Keep the account order of the list.
         for account in accounts where newlyUnlocked.contains(account.id) {
             sync(accountId: account.id)

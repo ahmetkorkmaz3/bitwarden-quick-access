@@ -8,6 +8,7 @@ import XCTest
 @MainActor
 final class LoginModelTests: XCTestCase {
     private var vault: FakeVault!
+    private var state: AppState!
     private var login: FakeLogin!
     private var opened: [URL] = []
     private var finished: [String] = []
@@ -16,13 +17,15 @@ final class LoginModelTests: XCTestCase {
         vault = FakeVault()
         login = FakeLogin()
         vault.login = login
+        state = AppState(vault: vault, settings: Settings())
+        state.refreshAccounts()
         opened = []
         finished = []
     }
 
     private func makeModel(resume: AccountView? = nil) -> LoginModel {
         let model = LoginModel(
-            vault: vault, resume: resume, openURL: { [unowned self] in opened.append($0) })
+            appState: state, resume: resume, openURL: { [unowned self] in opened.append($0) })
         model.onFinished = { [unowned self] in finished.append($0) }
         return model
     }
@@ -292,5 +295,133 @@ final class LoginModelTests: XCTestCase {
         XCTAssertEqual(model.code, "")
         XCTAssertEqual(model.pastedAddress, "")
         XCTAssertEqual(model.masterPassword, "")
+    }
+
+    // MARK: Fix round 1 (R19 and the round cap)
+
+    private let newAccount = FakeVault.account("new-account", email: "user@example.test", unlocked: false)
+
+    /// The fake core adds the account at `finish`: unlocked, or locked after a lock event.
+    private func listAccountAtFinish(unlocked: Bool) {
+        login.onFinish = { [unowned self] in
+            var account = newAccount
+            account.unlocked = unlocked
+            vault.accountList.append(account)
+        }
+    }
+
+    func testLockDuringLoginFinishRefreshesAccounts() async {
+        let model = modelAtCredentials()
+        login.holdFinish = true
+        // The core sees the lock too (R19): the account is added locked.
+        listAccountAtFinish(unlocked: false)
+
+        let task = Task { await startPasswordLogin(model) }
+        while !login.isFinishHeld { await Task.yield() }
+        state.lockAll()
+        login.releaseFinish()
+        await task.value
+
+        XCTAssertTrue(finished.isEmpty, "No onFinished: no Touch ID enrollment, no panel")
+        XCTAssertEqual(state.accounts.map(\.id), ["new-account"], "The list is read again")
+        XCTAssertFalse(state.accounts[0].unlocked)
+        XCTAssertEqual(model.error, .locked)
+        XCTAssertEqual(model.password, "")
+    }
+
+    func testClosedWindowLoginStillRefreshesAccounts() async {
+        let model = modelAtCredentials()
+        login.holdFinish = true
+        listAccountAtFinish(unlocked: true)
+
+        let task = Task { await startPasswordLogin(model) }
+        while !login.isFinishHeld { await Task.yield() }
+        model.close()
+        login.releaseFinish()
+        await task.value
+
+        XCTAssertTrue(finished.isEmpty)
+        XCTAssertEqual(state.accounts.map(\.id), ["new-account"], "The timers see the added account")
+        XCTAssertTrue(state.anyUnlocked)
+    }
+
+    func testRoundCapOffersStartAgain() async {
+        let model = modelAtCredentials()
+        login.steps = [twoFactor([.authenticator])]
+        await startPasswordLogin(model)
+        XCTAssertEqual(model.screen, .twoFactor)
+
+        // The core ends the login after too many rounds: `.other`, and no step any more.
+        login.nextError = .other
+        login.ended = true
+        model.code = "000000"
+        await model.submitTwoFactor()
+
+        XCTAssertTrue(model.needsRestart)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(LoginModel.restartMessage, String(localized: "Too many attempts. Start again."))
+        // The used-up login is not called again.
+        let calls = login.calls.count
+        model.code = "111111"
+        await model.submitTwoFactor()
+        XCTAssertEqual(login.calls.count, calls)
+
+        let fresh = FakeLogin()
+        vault.login = fresh
+        model.startAgain()
+
+        XCTAssertFalse(model.needsRestart)
+        XCTAssertEqual(model.screen, .credentials)
+        XCTAssertEqual(vault.madeLogins, [.us, .us], "A new login on the same server")
+        model.email = "user@example.test"
+        model.password = "test-password"
+        await model.start()
+        XCTAssertEqual(fresh.calls.first, .startPassword(email: "user@example.test", password: "test-password"))
+        XCTAssertEqual(finished, ["new-account"])
+    }
+
+    func testRoundCapInResumeMakesNewAccountLogin() async {
+        let account = FakeVault.account("a1", email: "user@example.test", unlocked: true)
+        let model = makeModel(resume: account)
+        login.steps = [.needsNewDeviceCode]
+        model.password = "test-password"
+        await model.start()
+        login.nextError = .other
+        login.ended = true
+        model.code = "123456"
+        await model.submitNewDeviceCode()
+        XCTAssertTrue(model.needsRestart)
+
+        model.startAgain()
+
+        XCTAssertEqual(vault.resumeLoginAccounts, ["a1", "a1"])
+        XCTAssertEqual(model.screen, .credentials)
+    }
+
+    func testOtherErrorWithLiveLoginIsAnError() async {
+        let model = modelAtCredentials()
+        login.steps = [twoFactor([.authenticator])]
+        await startPasswordLogin(model)
+        login.nextError = .other
+        model.code = "000000"
+        await model.submitTwoFactor()
+
+        XCTAssertFalse(model.needsRestart, "The login still has its step")
+        XCTAssertEqual(model.error, .other)
+    }
+
+    func testResumeLoginUnavailableShowsClose() {
+        vault.makeLoginError = .unknownAccount
+        let account = FakeVault.account("a1", email: "user@example.test", unlocked: true)
+        let model = makeModel(resume: account)
+        var closes = 0
+        model.onClose = { closes += 1 }
+
+        XCTAssertEqual(model.screen, .unavailable)
+        XCTAssertEqual(model.error, .unknownAccount)
+        model.continueFromServer()
+        XCTAssertEqual(model.screen, .unavailable, "No dead Continue")
+        model.requestClose()
+        XCTAssertEqual(closes, 1)
     }
 }
