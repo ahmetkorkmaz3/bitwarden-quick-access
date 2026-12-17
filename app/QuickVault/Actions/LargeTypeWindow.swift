@@ -167,9 +167,9 @@ final class LargeTypeWindow: NSPanel {
         return result
     }
 
-    static let digitColor = NSColor.systemBlue
+    static let digitColor = NSColor(named: "Brand") ?? .systemBlue
     static let letterColor = NSColor.labelColor
-    static let symbolColor = NSColor.systemOrange
+    static let symbolColor = NSColor(named: "Warning") ?? .systemOrange
 
     /// The text in a monospaced font. Digits, letters and other characters have different
     /// colors, so 0 and O or 1 and l differ.

@@ -234,7 +234,7 @@ final class RepromptWindow: NSPanel {
         passwordField.placeholderString = String(localized: "Master password")
         passwordField.setAccessibilityLabel(String(localized: "Master password"))
 
-        errorLabel.textColor = .systemRed
+        errorLabel.textColor = NSColor(named: "Danger") ?? .systemRed
         errorLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         errorLabel.isHidden = true
 

@@ -35,7 +35,7 @@ struct HotKeyRecorder: View {
             if let message {
                 Text(message)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Theme.danger)
             }
         }
         .onDisappear(perform: stopRecording)
