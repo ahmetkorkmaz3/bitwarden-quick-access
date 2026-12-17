@@ -296,7 +296,13 @@ impl SearchIndex {
             }
             for (u, su) in e.summary.uris.iter().enumerate() {
                 let uri = &su.uri;
-                let bundle = bundle_key(uri);
+                let never = su.match_type == Some(UriMatchType::Never);
+                // A `Never` URI matches nothing, also not by bundle id.
+                let bundle = if never {
+                    String::new()
+                } else {
+                    bundle_key(uri)
+                };
                 if !bundle.is_empty() {
                     let v = self.bundle_map.entry(bundle).or_default();
                     if v.last() != Some(&i) {
@@ -874,6 +880,30 @@ mod tests {
         let h = ix.search("", Some(&c), &UsageStats::new(), 0, 10);
         let matched: HashSet<ItemId> = h.iter().filter(|h| h.context_match).map(|h| h.id).collect();
         assert_eq!(matched, HashSet::from([id(1), id(2), id(4)]));
+    }
+
+    #[test]
+    fn context_bundle_id_skips_never_uri() {
+        let mut never = item(1, "Mail Never", &["macapp://com.example.mail"]);
+        never.uris[0].match_type = Some(UriMatchType::Never);
+        let mut mixed = item(
+            2,
+            "Mail Mixed",
+            &["macapp://com.example.mail", "com.example.mail"],
+        );
+        mixed.uris[0].match_type = Some(UriMatchType::Never);
+        let ix = SearchIndex::build(vec![
+            never,
+            mixed,
+            item(3, "Mail Default", &["macapp://com.example.mail"]),
+        ]);
+        let c = Context {
+            app_bundle_id: Some("com.example.mail".into()),
+            ..Default::default()
+        };
+        let h = ix.search("", Some(&c), &UsageStats::new(), 0, 10);
+        let matched: HashSet<ItemId> = h.iter().filter(|h| h.context_match).map(|h| h.id).collect();
+        assert_eq!(matched, HashSet::from([id(2), id(3)]));
     }
 
     #[test]
