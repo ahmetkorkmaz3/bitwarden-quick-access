@@ -83,9 +83,9 @@ final class SettingsModelTests: XCTestCase {
     /// A private center: the tests post `didResignActive` without touching the app.
     private let notifications = NotificationCenter()
 
-    private func makeModel() -> SettingsModel {
+    private func makeModel(updater: (any AppUpdating)? = nil) -> SettingsModel {
         SettingsModel(
-            appState: state, touchID: touchID, loginItem: loginItem,
+            appState: state, touchID: touchID, loginItem: loginItem, updater: updater,
             biometryAvailable: { [unowned self] in biometryAvailable },
             save: { [unowned self] in saved.append($0) },
             confirmRemove: { [unowned self] account, message in
@@ -96,6 +96,28 @@ final class SettingsModelTests: XCTestCase {
     }
 
     // MARK: Brief tests
+
+    func testAutomaticUpdateToggleReadsAndWritesUpdater() {
+        let updater = FakeUpdater()
+        updater.automaticallyChecks = true
+        let model = makeModel(updater: updater)
+        XCTAssertTrue(model.canChangeUpdateSettings)
+        XCTAssertTrue(model.automaticallyChecksForUpdates)
+
+        model.setAutomaticallyChecksForUpdates(false)
+        XCTAssertFalse(updater.automaticallyChecks)
+        XCTAssertFalse(model.automaticallyChecksForUpdates)
+        model.setAutomaticallyChecksForUpdates(true)
+        XCTAssertTrue(updater.automaticallyChecks)
+    }
+
+    func testAutomaticUpdateToggleIsOffWithoutUpdater() {
+        let model = makeModel()
+        XCTAssertFalse(model.canChangeUpdateSettings)
+        XCTAssertFalse(model.automaticallyChecksForUpdates)
+        model.setAutomaticallyChecksForUpdates(true)
+        XCTAssertFalse(model.automaticallyChecksForUpdates)
+    }
 
     func testTimeoutChangeCallsVault() {
         let model = makeModel()

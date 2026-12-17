@@ -13,14 +13,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     static let unlockedSymbol = "lock.open.fill"
 
     private let appState: AppState
+    /// `nil` while the app has no updater (no signing key): the menu item stays off.
+    private let updater: (any AppUpdating)?
     private var statusItem: NSStatusItem?
     private var cancellables = Set<AnyCancellable>()
 
     /// The SF Symbol the icon shows now.
     private(set) var iconSymbolName = StatusItemController.lockedSymbol
 
-    init(appState: AppState) {
+    init(appState: AppState, updater: (any AppUpdating)? = nil) {
         self.appState = appState
+        self.updater = updater
         super.init()
         updateIcon(anyUnlocked: appState.anyUnlocked)
         // `@Published` sends the new value before it is stored: use the value, not the state.
@@ -115,6 +118,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         menu.addItem(command("addAccount", String(localized: "Add Account…"), #selector(addAccount(_:))))
+        let check = command(
+            "checkForUpdates", String(localized: "Check for Updates…"), #selector(checkForUpdates(_:)))
+        check.isEnabled = updater?.canCheckForUpdates ?? false
+        menu.addItem(check)
         let settings = command("settings", String(localized: "Settings…"), #selector(openSettings(_:)))
         settings.keyEquivalent = ","
         menu.addItem(settings)
@@ -234,6 +241,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func addAccount(_ sender: NSMenuItem) { appState.onAddAccount() }
+
+    @objc private func checkForUpdates(_ sender: NSMenuItem) { updater?.checkForUpdates() }
 
     @objc private func openSettings(_ sender: NSMenuItem) { appState.onOpenSettings() }
 

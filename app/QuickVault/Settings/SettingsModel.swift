@@ -72,6 +72,8 @@ final class SettingsModel: ObservableObject {
     private let appState: AppState
     private let touchID: any TouchIDEntries
     private let loginItem: any LoginItemService
+    /// `nil` while the app has no updater (no signing key): the update toggle stays off.
+    private let updater: (any AppUpdating)?
     private let biometryAvailable: @MainActor () -> Bool
     private let save: (Settings) -> Void
     private let confirmRemove: (AccountView, String) -> Bool
@@ -82,6 +84,7 @@ final class SettingsModel: ObservableObject {
         appState: AppState,
         touchID: any TouchIDEntries,
         loginItem: any LoginItemService,
+        updater: (any AppUpdating)? = nil,
         biometryAvailable: @escaping @MainActor () -> Bool = SettingsModel.systemHasBiometry,
         save: @escaping (Settings) -> Void,
         confirmRemove: @escaping (AccountView, String) -> Bool,
@@ -90,6 +93,7 @@ final class SettingsModel: ObservableObject {
         self.appState = appState
         self.touchID = touchID
         self.loginItem = loginItem
+        self.updater = updater
         self.biometryAvailable = biometryAvailable
         self.save = save
         self.confirmRemove = confirmRemove
@@ -174,6 +178,20 @@ final class SettingsModel: ObservableObject {
         }
         startAtLogin = loginItem.isEnabled
         update { $0.startAtLogin = loginItem.isEnabled }
+    }
+
+    // MARK: Updates
+
+    /// True when the app has an updater. Without one the toggle is off.
+    var canChangeUpdateSettings: Bool { updater != nil }
+
+    /// The updater keeps this value (Sparkle saves it in the app's defaults).
+    var automaticallyChecksForUpdates: Bool { updater?.automaticallyChecks ?? false }
+
+    func setAutomaticallyChecksForUpdates(_ enabled: Bool) {
+        guard let updater else { return }
+        updater.automaticallyChecks = enabled
+        objectWillChange.send()
     }
 
     // MARK: Security

@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var accountWindows: AccountWindows?
     private var lockMonitor: LockMonitor?
     private var syncScheduler: SyncScheduler?
+    /// `nil` while `SUPublicEDKey` is empty. Never created under XCTest.
+    private var updater: (any AppUpdating)?
     private var settingsWindow: SettingsWindowController?
     /// Shared by the account windows and the settings window: the app gives the focus back
     /// only when none of them (and not the panel) is on screen.
@@ -40,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let state = AppState(vault: vault, settings: settings)
         state.refreshAccounts()
         appState = state
+        updater = AppUpdaterFactory.make(isRunningUnitTests: Self.isRunningUnitTests)
 
         // The panel is made now and kept hidden, so the shortcut only has to show it.
         let panel = PanelController(appState: state)
@@ -58,7 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A failure leaves the app running: the menu shows it and still opens the panel.
         state.registerHotkey()
 
-        let controller = StatusItemController(appState: state)
+        let controller = StatusItemController(appState: state, updater: updater)
         controller.install()
         statusItemController = controller
 
@@ -186,10 +189,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The settings window (Task 11): the menu's "Settings…" opens it.
     private func installSettings(state: AppState, panel: PanelController, biometric: BiometricUnlock) {
         let loginItem = MainAppLoginItem()
+        let updater = self.updater
         // No cycle: the state holds the window weakly (`onOpenSettings`).
         let window = SettingsWindowController(activation: windowActivation) {
             SettingsModel(
-                appState: state, touchID: biometric, loginItem: loginItem,
+                appState: state, touchID: biometric, loginItem: loginItem, updater: updater,
                 save: { $0.save(to: .standard) },
                 confirmRemove: { account, message in
                     SettingsWindowController.confirmRemove(account: account, message: message)

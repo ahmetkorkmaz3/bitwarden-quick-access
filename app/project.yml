@@ -34,6 +34,11 @@ settings:
       ARCHS: "arm64 x86_64"
       ONLY_ACTIVE_ARCH: NO
 
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.11.0
+
 aggregateTargets:
   # The pre-build step of QuickVaultCore: builds the Rust core and the Swift bindings.
   # It is its own aggregate target and not a script phase of QuickVaultCore: Xcode
@@ -90,9 +95,13 @@ targets:
     dependencies:
       - target: QuickVaultCore
         embed: true
+      - package: Sparkle
     settings:
       base:
         PRODUCT_NAME: QuickVault
+        # Sparkle. An empty key switches the updater off (Task 7 sets the real key).
+        QV_FEED_URL: "https://github.com/ahmetkorkmaz3/bitwarden-quick-access/releases/latest/download/appcast.xml"
+        QV_SPARKLE_PUBLIC_KEY: ""
         PRODUCT_BUNDLE_IDENTIFIER: org.quickvault.QuickVault
         INFOPLIST_FILE: QuickVault/Info.plist
         GENERATE_INFOPLIST_FILE: NO

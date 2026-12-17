@@ -116,6 +116,13 @@ private struct GeneralSettingsView: View {
                         .accessibilityLabel(error)
                 }
             }
+            Toggle(
+                "Check for updates automatically",
+                isOn: Binding(
+                    get: { model.automaticallyChecksForUpdates },
+                    set: { model.setAutomaticallyChecksForUpdates($0) }))
+                .disabled(!model.canChangeUpdateSettings)
+                .accessibilityLabel(Text("Check for updates automatically"))
             Text("QuickVault uses the language of your Mac.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

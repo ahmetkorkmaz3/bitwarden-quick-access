@@ -5,10 +5,12 @@ import XCTest
 
 final class StatusMenuTests: XCTestCase {
     @MainActor
-    private func makeController(_ vault: FakeVault) -> (AppState, StatusItemController) {
+    private func makeController(
+        _ vault: FakeVault, updater: (any AppUpdating)? = nil
+    ) -> (AppState, StatusItemController) {
         let state = AppState(vault: vault, settings: Settings())
         state.refreshAccounts()
-        return (state, StatusItemController(appState: state))
+        return (state, StatusItemController(appState: state, updater: updater))
     }
 
     @MainActor
@@ -42,10 +44,37 @@ final class StatusMenuTests: XCTestCase {
 
         // The fixed items, in the order of the brief.
         let fixed = menu.items.compactMap { $0.identifier?.rawValue }.filter { !$0.hasPrefix("account.") }
-        XCTAssertEqual(fixed, ["openPanel", "lockAll", "syncNow", "addAccount", "settings", "quit"])
+        XCTAssertEqual(fixed, ["openPanel", "lockAll", "syncNow", "addAccount", "checkForUpdates", "settings", "quit"])
         for menuItem in menu.items where !menuItem.isSeparatorItem {
             XCTAssertFalse(menuItem.accessibilityLabel()?.isEmpty ?? true, "no label: \(menuItem.title)")
         }
+    }
+
+    @MainActor
+    func testCheckForUpdatesItemCallsUpdater() throws {
+        let updater = FakeUpdater()
+        let (_, controller) = makeController(FakeVault(), updater: updater)
+        let menu = controller.makeMenu()
+        let check = try XCTUnwrap(item(menu, "checkForUpdates"))
+        let settings = try XCTUnwrap(item(menu, "settings"))
+        XCTAssertLessThan(menu.index(of: check), menu.index(of: settings))
+        XCTAssertEqual(check.title, String(localized: "Check for Updates…"))
+        XCTAssertFalse(check.accessibilityLabel()?.isEmpty ?? true)
+        XCTAssertTrue(check.isEnabled)
+
+        menu.performActionForItem(at: menu.index(of: check))
+        XCTAssertEqual(updater.checkCount, 1)
+
+        updater.canCheckForUpdates = false
+        let busy = try XCTUnwrap(item(controller.makeMenu(), "checkForUpdates"))
+        XCTAssertFalse(busy.isEnabled)
+    }
+
+    @MainActor
+    func testCheckForUpdatesItemIsOffWithoutUpdater() throws {
+        let (_, controller) = makeController(FakeVault())
+        let check = try XCTUnwrap(item(controller.makeMenu(), "checkForUpdates"))
+        XCTAssertFalse(check.isEnabled)
     }
 
     @MainActor

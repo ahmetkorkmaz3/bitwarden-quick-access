@@ -31,6 +31,12 @@
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>SUFeedURL</key>
+	<string>$(QV_FEED_URL)</string>
+	<key>SUPublicEDKey</key>
+	<string>$(QV_SPARKLE_PUBLIC_KEY)</string>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
 	<key>NSHumanReadableCopyright</key>
 	<string>GPL-3.0</string>
 </dict>
