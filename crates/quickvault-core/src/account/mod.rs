@@ -11,7 +11,7 @@ mod test_support;
 
 pub use account::{Account, ItemCounts, SyncOutcome};
 pub use login::{LoginDone, LoginFlow, LoginStep};
-pub use manager::{AccountInfo, AccountManager, UnlockParams};
+pub use manager::{AccountInfo, AccountManager, PageMatch, UnlockParams};
 pub use policy::{max_vault_timeout, timeout_action, TimeoutAction};
 pub use sync_job::{SyncDone, SyncJob};
 

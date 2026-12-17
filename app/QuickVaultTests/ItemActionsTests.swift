@@ -58,7 +58,7 @@ final class ItemActionsTests: XCTestCase {
     private let row = ItemRow(
         item: ItemRef(accountId: "a1", cipherId: "c1"), accountLabel: "alice@example.com",
         kind: .login, name: "Item 1", subtitle: "user-1", firstHost: "example.com",
-        favorite: false, reprompt: false, hasTotp: true)
+        favorite: false, reprompt: false, hasTotp: true, contextMatch: false)
     private var item: ItemRef { row.item }
 
     private var vault: FakeVault!
@@ -308,7 +308,7 @@ final class ItemActionsTests: XCTestCase {
         let other = ItemRow(
             item: ItemRef(accountId: "a1", cipherId: "c2"), accountLabel: "alice@example.com",
             kind: .login, name: "Item 2", subtitle: "user-2", firstHost: nil,
-            favorite: false, reprompt: false, hasTotp: false)
+            favorite: false, reprompt: false, hasTotp: false, contextMatch: false)
         vault.rows = [row, other]
         vault.details[other.item] = vault.details[item].map {
             ItemDetail(row: other, uris: [], fields: $0.fields, viewPassword: true)
@@ -331,7 +331,7 @@ final class ItemActionsTests: XCTestCase {
         let other = ItemRow(
             item: ItemRef(accountId: "a1", cipherId: "c2"), accountLabel: "alice@example.com",
             kind: .login, name: "Item 2", subtitle: nil, firstHost: nil,
-            favorite: false, reprompt: false, hasTotp: false)
+            favorite: false, reprompt: false, hasTotp: false, contextMatch: false)
         vault.rows = [row, other]
         vault.details[other.item] = ItemDetail(row: other, uris: [], fields: [], viewPassword: true)
         model.refresh()

@@ -149,7 +149,7 @@ final class SyncSchedulerTests: XCTestCase {
         func row(_ name: String) -> ItemRow {
             ItemRow(
                 item: ref, accountLabel: "alice@example.test", kind: .login, name: name,
-                subtitle: "user", firstHost: nil, favorite: false, reprompt: false, hasTotp: false)
+                subtitle: "user", firstHost: nil, favorite: false, reprompt: false, hasTotp: false, contextMatch: false)
         }
         func detail(_ name: String) -> ItemDetail {
             ItemDetail(
@@ -205,7 +205,7 @@ final class SyncSchedulerTests: XCTestCase {
         let ref = ItemRef(accountId: "a1", cipherId: "c1")
         let row = ItemRow(
             item: ref, accountLabel: "alice@example.test", kind: .login, name: "Example",
-            subtitle: "user", firstHost: nil, favorite: false, reprompt: false, hasTotp: false)
+            subtitle: "user", firstHost: nil, favorite: false, reprompt: false, hasTotp: false, contextMatch: false)
         vault.rows = [row]
         vault.details[ref] = ItemDetail(
             row: row, uris: [],

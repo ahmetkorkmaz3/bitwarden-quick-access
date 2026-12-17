@@ -68,10 +68,34 @@ final class FakeVault: VaultAPI {
     /// When set, `search` returns its rows instead of `rows`.
     var searchHandler: ((String, UInt32) -> [ItemRow])?
 
-    func search(query: String, limit: UInt32) -> [ItemRow] {
+    /// The cipher ids of the items that match the search context. `search` puts their rows
+    /// first and sets `contextMatch`.
+    var contextMatches: Set<String> = []
+    /// The contexts `search` received, in order.
+    private(set) var searchContexts: [SearchContext?] = []
+    /// What `pageMatches` returns (for an unlocked account).
+    var pageMatchResult: PageMatch = .noMatch
+    private(set) var pageMatchRequests: [(item: ItemRef, pageURL: String)] = []
+
+    func search(query: String, context: SearchContext?, limit: UInt32) -> [ItemRow] {
         searchQueries.append(query)
+        searchContexts.append(context)
         if let searchHandler { return searchHandler(query, limit) }
-        return Array(rows.prefix(Int(limit)))
+        let marked = rows.map { row -> ItemRow in
+            var row = row
+            row.contextMatch = contextMatches.contains(row.item.cipherId)
+            return row
+        }
+        let ordered = marked.filter(\.contextMatch) + marked.filter { !$0.contextMatch }
+        return Array(ordered.prefix(Int(limit)))
+    }
+
+    func pageMatches(_ ref: ItemRef, pageURL: String) throws(UserFacingError) -> PageMatch {
+        pageMatchRequests.append((ref, pageURL))
+        if let account = accountList.first(where: { $0.id == ref.accountId }), !account.unlocked {
+            throw .locked
+        }
+        return pageMatchResult
     }
 
     func item(_ ref: ItemRef) throws(UserFacingError) -> ItemDetail {

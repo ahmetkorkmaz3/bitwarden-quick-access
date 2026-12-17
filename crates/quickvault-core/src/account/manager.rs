@@ -16,11 +16,26 @@ use crate::crypto::{Kdf, MasterKey, SymmetricKey};
 use crate::device::DeviceIdentity;
 use crate::store::AccountStore;
 use crate::vault::decrypt::{FieldRef, ItemId, ItemSummary, RepromptGrant, RevealPurpose};
+use crate::vault::model::UriMatchType;
 use crate::vault::search::{Context, SearchHit, SearchIndex, UsageStats};
+use crate::vault::uri_match::uri_matches;
 use crate::{Error, Result};
 
 /// The lock timeout when the user has not chosen one.
 const DEFAULT_TIMEOUT_MINUTES: u32 = 15;
+
+/// Whether an item belongs to a web page (see `AccountManager::page_matches`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageMatch {
+    /// A login URI of the item matches the page.
+    Matches,
+    /// The item has login URIs, none matches (or the page URL carries userinfo).
+    NoMatch,
+    /// The item has no login URI to compare.
+    NoUris,
+    /// The page text is not a URL.
+    BadUrl,
+}
 
 /// What a UI shows about one account.
 #[derive(Clone, PartialEq, Eq)]
@@ -246,6 +261,28 @@ impl AccountManager {
             .find(|s| s.id == id)
             .cloned()
             .ok_or(Error::UnknownItem)
+    }
+
+    /// Does one of the login URIs of the item match the page? Same rule as the context
+    /// match of `search`: the per-URI match type, `Domain` when it has none. `Locked` when the
+    /// account is locked, `UnknownItem` for an id that is not in the index.
+    pub fn page_matches(&self, id: ItemId, page_url: &str) -> Result<PageMatch> {
+        let item = self.item(id)?;
+        let Ok(page) = url::Url::parse(page_url.trim()) else {
+            return Ok(PageMatch::BadUrl);
+        };
+        if item.uris.is_empty() {
+            return Ok(PageMatch::NoUris);
+        }
+        let hit = item
+            .uris
+            .iter()
+            .any(|u| uri_matches(&u.uri, u.match_type, UriMatchType::Domain, &page));
+        Ok(if hit {
+            PageMatch::Matches
+        } else {
+            PageMatch::NoMatch
+        })
     }
 
     /// How the stored items of an account split up. `Locked` when locked.
@@ -1649,6 +1686,83 @@ mod tests {
         assert!(matches!(
             copy_password(&m, b.item(REPROMPT)),
             Err(Error::RepromptRequired)
+        ));
+    }
+
+    /// (cipher id, name, login URIs as (uri, numeric match type)).
+    type UriItem<'a> = (u128, &'a str, &'a [(&'a str, Option<u8>)]);
+
+    /// Replaces the ciphers of a seeded account with `items` that carry login URIs
+    /// (`match` is the numeric Bitwarden match type).
+    fn seed_uris(store: &AccountStore, s: &Seed, items: &[UriItem]) {
+        let plain: Vec<(u128, &str)> = items.iter().map(|(i, n, _)| (*i, *n)).collect();
+        let mut v: Value = serde_json::from_str(&s.vault(&plain)).unwrap();
+        for (c, (_, _, uris)) in v["ciphers"].as_array_mut().unwrap().iter_mut().zip(items) {
+            c["login"]["uris"] = uris
+                .iter()
+                .map(|(u, m)| json!({ "uri": enc(&s.key, u), "match": m }))
+                .collect();
+        }
+        store.save_vault(s.id(), &v.to_string(), &s.key).unwrap();
+    }
+
+    fn page_fixture(f: &Fixture) -> (AccountManager, Seed) {
+        let store = f.store();
+        let a = seed(&store, "a@example.test", 1, Region::Us, &[(1, "x")], None);
+        seed_uris(
+            &store,
+            &a,
+            &[
+                (1, "Domain", &[("https://accounts.example.com/login", None)]),
+                (2, "Never", &[("https://example.com", Some(5))]),
+                (3, "None", &[]),
+            ],
+        );
+        (f.manager(), a)
+    }
+
+    #[test]
+    fn page_matches_domain() {
+        let f = Fixture::new();
+        let (mut m, a) = page_fixture(&f);
+        unlock(&mut m, &f.store(), &a);
+        assert_eq!(
+            m.page_matches(a.item(1), "https://www.example.com/x")
+                .unwrap(),
+            PageMatch::Matches
+        );
+        assert_eq!(
+            m.page_matches(a.item(1), "https://example.org").unwrap(),
+            PageMatch::NoMatch
+        );
+    }
+
+    #[test]
+    fn page_matches_never_and_no_uris() {
+        let f = Fixture::new();
+        let (mut m, a) = page_fixture(&f);
+        unlock(&mut m, &f.store(), &a);
+        let page = "https://example.com/";
+        assert_eq!(m.page_matches(a.item(2), page).unwrap(), PageMatch::NoMatch);
+        assert_eq!(m.page_matches(a.item(3), page).unwrap(), PageMatch::NoUris);
+        assert_eq!(
+            m.page_matches(a.item(1), "not a url").unwrap(),
+            PageMatch::BadUrl
+        );
+        assert_eq!(
+            m.page_matches(a.item(1), "https://u:p@example.com")
+                .unwrap(),
+            PageMatch::NoMatch
+        );
+    }
+
+    #[test]
+    fn page_matches_locked_account() {
+        let f = Fixture::new();
+        let (m, a) = page_fixture(&f);
+        assert!(matches!(
+            m.page_matches(a.item(1), "https://example.com"),
+            Err(Error::Locked)
         ));
     }
 

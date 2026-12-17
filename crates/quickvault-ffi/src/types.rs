@@ -1,12 +1,13 @@
 //! The records and enums the Swift side sees, and their conversions from the core types.
 
-use quickvault_core::account::{AccountInfo, SyncOutcome};
+use quickvault_core::account::{AccountInfo, PageMatch as CorePageMatch, SyncOutcome};
 use quickvault_core::api::identity::TwoFactorProvider as CoreProvider;
 use quickvault_core::api::Region;
 use quickvault_core::vault::decrypt::{
     sensitivity, FieldRef, FieldSensitivity, ItemId, ItemSummary, RevealPurpose, SummaryKind,
 };
 use quickvault_core::vault::model::{FieldKind, IdentityFieldName};
+use quickvault_core::vault::search::Context;
 use url::Url;
 use uuid::Uuid;
 
@@ -147,6 +148,8 @@ pub struct ItemRow {
     pub favorite: bool,
     pub reprompt: bool,
     pub has_totp: bool,
+    /// The item matches the search context (page or app).
+    pub context_match: bool,
 }
 
 impl std::fmt::Debug for ItemRow {
@@ -182,6 +185,51 @@ pub(crate) fn row(s: &ItemSummary, account_label: String) -> ItemRow {
         favorite: s.favorite,
         reprompt: s.reprompt,
         has_totp: s.has_totp,
+        context_match: false,
+    }
+}
+
+/// Where the user is: a page URL text, or an app. Every part is optional.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SearchContext {
+    pub url: Option<String>,
+    pub app_bundle_id: Option<String>,
+    pub app_name: Option<String>,
+}
+
+impl std::fmt::Debug for SearchContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchContext").finish_non_exhaustive()
+    }
+}
+
+impl From<SearchContext> for Context {
+    fn from(c: SearchContext) -> Context {
+        Context {
+            url: c.url.and_then(|u| Url::parse(u.trim()).ok()),
+            app_bundle_id: c.app_bundle_id,
+            app_name: c.app_name,
+        }
+    }
+}
+
+/// Mirrors the core `PageMatch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PageMatch {
+    Matches,
+    NoMatch,
+    NoUris,
+    BadUrl,
+}
+
+impl From<CorePageMatch> for PageMatch {
+    fn from(m: CorePageMatch) -> PageMatch {
+        match m {
+            CorePageMatch::Matches => PageMatch::Matches,
+            CorePageMatch::NoMatch => PageMatch::NoMatch,
+            CorePageMatch::NoUris => PageMatch::NoUris,
+            CorePageMatch::BadUrl => PageMatch::BadUrl,
+        }
     }
 }
 

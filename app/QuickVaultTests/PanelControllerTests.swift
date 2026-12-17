@@ -229,7 +229,7 @@ final class PanelControllerTests: XCTestCase {
             ItemRow(
                 item: ItemRef(accountId: "a1", cipherId: $0), accountLabel: "a@example.com",
                 kind: .login, name: "Item \($0)", subtitle: nil, firstHost: nil,
-                favorite: false, reprompt: false, hasTotp: false)
+                favorite: false, reprompt: false, hasTotp: false, contextMatch: false)
         }
         for row in vault.rows {
             vault.details[row.item] = ItemDetail(

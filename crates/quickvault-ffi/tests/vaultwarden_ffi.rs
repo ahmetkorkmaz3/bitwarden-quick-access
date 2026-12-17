@@ -39,7 +39,7 @@ async fn login_then_search_then_reveal() {
     assert!(accounts[0].unlocked);
     assert_eq!(accounts[0].server_label, base.host_str().unwrap());
 
-    let rows = vault.search("QV Bridge".into(), 10);
+    let rows = vault.search("QV Bridge".into(), None, 10);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].item.account_id, id);
     assert_eq!(rows[0].first_host.as_deref(), Some("example.test"));

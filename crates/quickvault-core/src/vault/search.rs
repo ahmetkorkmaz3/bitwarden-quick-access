@@ -218,6 +218,8 @@ pub struct SearchIndex {
     complex_uris: Vec<(u32, u32)>,
     /// First word of a name -> entry indexes (app-name context).
     name_word_map: HashMap<String, Vec<u32>>,
+    /// Folded bundle id taken from an app URI (`macapp://com.example.mail`) -> entry indexes.
+    bundle_map: HashMap<String, Vec<u32>>,
 }
 
 fn words(s: &str) -> Vec<String> {
@@ -237,6 +239,22 @@ fn parse_item_uri(uri: &str) -> Option<Url> {
     } else {
         Url::parse(&format!("https://{uri}")).ok()
     }
+}
+
+/// The bundle id an app URI stands for: a leading `macapp://` or `iosapp://` removed,
+/// trimmed, folded. A URI with any other scheme (a web URL) gives an empty key.
+fn bundle_key(uri: &str) -> String {
+    let uri = uri.trim();
+    let lower = uri.to_ascii_lowercase();
+    let rest = match ["macapp://", "iosapp://"]
+        .iter()
+        .find(|p| lower.starts_with(**p))
+    {
+        Some(p) => &uri[p.len()..],
+        None if uri.contains("://") => return String::new(),
+        None => uri,
+    };
+    fold(rest.trim())
 }
 
 impl Drop for SearchIndex {
@@ -261,6 +279,9 @@ impl SearchIndex {
         for (mut k, _) in self.name_word_map.drain() {
             k.zeroize();
         }
+        for (mut k, _) in self.bundle_map.drain() {
+            k.zeroize();
+        }
         self.complex_uris.clear();
         self.by_id.clear();
     }
@@ -275,6 +296,13 @@ impl SearchIndex {
             }
             for (u, su) in e.summary.uris.iter().enumerate() {
                 let uri = &su.uri;
+                let bundle = bundle_key(uri);
+                if !bundle.is_empty() {
+                    let v = self.bundle_map.entry(bundle).or_default();
+                    if v.last() != Some(&i) {
+                        v.push(i);
+                    }
+                }
                 match su.match_type.unwrap_or(UriMatchType::Domain) {
                     UriMatchType::Never => {}
                     UriMatchType::Domain => {
@@ -354,8 +382,23 @@ impl SearchIndex {
                     out.insert(i);
                 }
             }
-        } else if let Some(app) = ctx.app_name.as_deref() {
-            let app = fold(app);
+        } else {
+            if let Some(bundle) = ctx.app_bundle_id.as_deref() {
+                let bundle = fold(bundle.trim());
+                if let Some(v) = self.bundle_map.get(&bundle).filter(|_| !bundle.is_empty()) {
+                    out.extend(v.iter().copied());
+                }
+            }
+            if let Some(app) = ctx.app_name.as_deref() {
+                self.app_name_matches(app, &mut out);
+            }
+        }
+        out
+    }
+
+    fn app_name_matches(&self, app: &str, out: &mut HashSet<u32>) {
+        let app = fold(app);
+        {
             let app = app.trim();
             if let Some(first) = words(app).first() {
                 if let Some(cands) = self.name_word_map.get(first) {
@@ -375,7 +418,6 @@ impl SearchIndex {
                 }
             }
         }
-        out
     }
 
     pub fn search(
@@ -815,6 +857,39 @@ mod tests {
         let h = ix.search("", Some(&c), &UsageStats::new(), 0, 10);
         assert_eq!(h[0].id, id(1));
         assert!(h[0].context_match && !h[1].context_match);
+    }
+
+    #[test]
+    fn context_bundle_id_matches_app_uri() {
+        let ix = SearchIndex::build(vec![
+            item(1, "Mail A", &["macapp://com.example.mail"]),
+            item(2, "Mail B", &["com.example.mail"]),
+            item(3, "Mail C", &["https://mail.example.com"]),
+            item(4, "Mail D", &["  IOSAPP://Com.Example.MAIL "]),
+        ]);
+        let c = Context {
+            app_bundle_id: Some("COM.example.Mail".into()),
+            ..Default::default()
+        };
+        let h = ix.search("", Some(&c), &UsageStats::new(), 0, 10);
+        let matched: HashSet<ItemId> = h.iter().filter(|h| h.context_match).map(|h| h.id).collect();
+        assert_eq!(matched, HashSet::from([id(1), id(2), id(4)]));
+    }
+
+    #[test]
+    fn context_url_wins_over_app() {
+        let ix = SearchIndex::build(vec![
+            item(1, "App", &["macapp://com.example.mail"]),
+            item(2, "Web", &["https://example.com"]),
+        ]);
+        let c = Context {
+            url: Some(Url::parse("https://example.com/").unwrap()),
+            app_bundle_id: Some("com.example.mail".into()),
+            ..Default::default()
+        };
+        let h = ix.search("", Some(&c), &UsageStats::new(), 0, 10);
+        let matched: Vec<ItemId> = h.iter().filter(|h| h.context_match).map(|h| h.id).collect();
+        assert_eq!(matched, vec![id(2)]);
     }
 
     #[test]

@@ -27,7 +27,7 @@ final class VaultServiceTests: XCTestCase {
             XCTAssertEqual(mode & 0o777, 0o700, url.lastPathComponent)
         }
         XCTAssertEqual(service.accounts(), [])
-        XCTAssertEqual(service.search(query: "", limit: 50), [])
+        XCTAssertEqual(service.search(query: "", context: nil, limit: 50), [])
     }
 
     func testDefaultStoreDirectory() {

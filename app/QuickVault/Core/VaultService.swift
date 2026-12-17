@@ -42,8 +42,12 @@ final class VaultService: VaultAPI {
 
     func accounts() -> [AccountView] { vault.accounts() }
 
-    func search(query: String, limit: UInt32) -> [ItemRow] {
-        vault.search(query: query, limit: limit)
+    func search(query: String, context: SearchContext?, limit: UInt32) -> [ItemRow] {
+        vault.search(query: query, context: context, limit: limit)
+    }
+
+    func pageMatches(_ ref: ItemRef, pageURL: String) throws(UserFacingError) -> PageMatch {
+        try Self.mapped { try vault.pageMatches(item: ref, pageUrl: pageURL) }
     }
 
     func item(_ ref: ItemRef) throws(UserFacingError) -> ItemDetail {

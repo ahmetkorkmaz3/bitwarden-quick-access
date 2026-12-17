@@ -197,7 +197,7 @@ final class SearchModel: ObservableObject {
     func vaultDidChange() {
         let item = selectedRow?.item
         if state == .ready {
-            rows = appState.vault.search(query: query, limit: Self.searchLimit)
+            rows = appState.vault.search(query: query, context: nil, limit: Self.searchLimit)
         }
         let index = item.flatMap { item in rows.firstIndex { $0.item == item } } ?? 0
         select(index, reload: true)
@@ -264,7 +264,7 @@ final class SearchModel: ObservableObject {
     /// always goes back to the list (R16): Enter and the arrows act on the new results.
     private func runSearch(reload: Bool = false) {
         if state == .ready {
-            rows = appState.vault.search(query: query, limit: Self.searchLimit)
+            rows = appState.vault.search(query: query, context: nil, limit: Self.searchLimit)
         } else if !rows.isEmpty {
             rows = []
         }

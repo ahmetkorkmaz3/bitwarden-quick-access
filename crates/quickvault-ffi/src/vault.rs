@@ -17,8 +17,8 @@ use zeroize::Zeroizing;
 use crate::error::VaultError;
 use crate::login::Login;
 use crate::types::{
-    account_uuid, detail, row, AccountView, FieldKey, ItemDetail, ItemRef, ItemRow, Purpose,
-    SyncReport, TimedOut, TotpCode,
+    account_uuid, detail, row, AccountView, FieldKey, ItemDetail, ItemRef, ItemRow, PageMatch,
+    Purpose, SearchContext, SyncReport, TimedOut, TotpCode,
 };
 
 type SyncResult = Result<SyncReport, VaultError>;
@@ -310,18 +310,34 @@ impl Vault {
     }
 
     /// Searches the unlocked accounts. Locked accounts give no rows.
-    pub fn search(&self, query: String, limit: u32) -> Vec<ItemRow> {
+    /// Items that match `context` rank first and carry `context_match`. A `url` that does
+    /// not parse is the same as no `url`.
+    pub fn search(
+        &self,
+        query: String,
+        context: Option<SearchContext>,
+        limit: u32,
+    ) -> Vec<ItemRow> {
         let m = self.manager();
         let labels = Self::labels(&m);
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        m.search(&query, None, limit)
+        let ctx = context.map(Into::into);
+        m.search(&query, ctx.as_ref(), limit)
             .into_iter()
             .filter_map(|hit| {
                 let s = m.item(hit.id).ok()?;
                 let label = labels.get(&hit.id.account).cloned().unwrap_or_default();
-                Some(row(&s, label))
+                let mut r = row(&s, label);
+                r.context_match = hit.context_match;
+                Some(r)
             })
             .collect()
+    }
+
+    /// Does the item belong to the web page? `Locked` when its account is locked.
+    pub fn page_matches(&self, item: ItemRef, page_url: String) -> Result<PageMatch, VaultError> {
+        let id = item.to_id()?;
+        Ok(self.manager().page_matches(id, &page_url)?.into())
     }
 
     /// The detail view of one item.
@@ -695,7 +711,7 @@ pub(crate) mod tests {
         let root = dir.path().join("qv");
         let v = Vault::new(root.to_string_lossy().into_owned()).unwrap();
         assert!(v.accounts().is_empty());
-        assert!(v.search(String::new(), 10).is_empty());
+        assert!(v.search(String::new(), None, 10).is_empty());
         assert!(v.tick().is_empty());
         // The device identity is kept for the next start.
         assert!(root.join("device.json").is_file());
@@ -758,16 +774,56 @@ pub(crate) mod tests {
         assert_eq!(accounts[0].id, id.to_string());
         assert_eq!(accounts[0].server_label, "US");
         assert!(!accounts[0].unlocked);
-        assert!(v.search("Github".into(), 10).is_empty());
-        assert!(v.search(String::new(), 10).is_empty());
+        assert!(v.search("Github".into(), None, 10).is_empty());
+        assert!(v.search(String::new(), None, 10).is_empty());
         assert_eq!(v.item(github(id)), Err(VaultError::Locked));
         // Unlocked: the item is found; locked again: gone.
         v.unlock_password(id.to_string(), PASSWORD.into())
             .await
             .unwrap();
-        assert_eq!(v.search("Github".into(), 10).len(), 1);
+        assert_eq!(v.search("Github".into(), None, 10).len(), 1);
         v.lock(id.to_string()).unwrap();
-        assert!(v.search("Github".into(), 10).is_empty());
+        assert!(v.search("Github".into(), None, 10).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_context_and_page_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = seed(dir.path(), Region::Us);
+        let v = Vault::new(dir.path().to_string_lossy().into_owned()).unwrap();
+        assert_eq!(
+            v.page_matches(github(id), "https://github.com".into()),
+            Err(VaultError::Locked)
+        );
+        v.unlock_password(id.to_string(), PASSWORD.into())
+            .await
+            .unwrap();
+        let ctx = |url: &str| SearchContext {
+            url: Some(url.into()),
+            app_bundle_id: None,
+            app_name: None,
+        };
+        let rows = v.search(String::new(), Some(ctx("https://gist.github.com/x")), 10);
+        assert!(rows[0].context_match);
+        let rows = v.search(String::new(), Some(ctx("https://example.org")), 10);
+        assert!(!rows[0].context_match);
+        // A url that does not parse behaves like no url.
+        let rows = v.search(String::new(), Some(ctx("not a url")), 10);
+        assert!(rows.iter().all(|r| !r.context_match));
+        assert!(!v.search("Github".into(), None, 10)[0].context_match);
+
+        assert_eq!(
+            v.page_matches(github(id), "https://www.github.com/login".into()),
+            Ok(PageMatch::Matches)
+        );
+        assert_eq!(
+            v.page_matches(github(id), "https://example.org".into()),
+            Ok(PageMatch::NoMatch)
+        );
+        assert_eq!(
+            v.page_matches(github(id), "not a url".into()),
+            Ok(PageMatch::BadUrl)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -783,7 +839,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(v.accounts()[0].unlocked);
-        let rows = v.search("Github".into(), 10);
+        let rows = v.search("Github".into(), None, 10);
         assert_eq!(rows.len(), 1);
         let r = &rows[0];
         assert_eq!(r.item, github(id));
@@ -856,7 +912,7 @@ pub(crate) mod tests {
         v.verify_password(id.to_string(), PASSWORD.into())
             .await
             .unwrap();
-        assert_eq!(v.search("Github".into(), 10).len(), 1);
+        assert_eq!(v.search("Github".into(), None, 10).len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -872,7 +928,7 @@ pub(crate) mod tests {
         // The request is at the server, its answer is held back.
         wait_for_request(&seen, 1).await;
         let start = Instant::now();
-        let rows = v.search("Github".into(), 10);
+        let rows = v.search("Github".into(), None, 10);
         let took = start.elapsed();
         assert_eq!(rows.len(), 1);
         assert!(took < Duration::from_millis(50), "search took {took:?}");
@@ -882,7 +938,7 @@ pub(crate) mod tests {
             sync.await.unwrap(),
             Err(VaultError::Server { status: 500, .. })
         ));
-        assert_eq!(v.search("Github".into(), 10).len(), 1);
+        assert_eq!(v.search("Github".into(), None, 10).len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1055,7 +1111,7 @@ mod resume_tests {
             Err(VaultError::Locked)
         );
         assert!(!is_unlocked(&v, &id));
-        assert!(v.search(String::new(), 10).is_empty());
+        assert!(v.search(String::new(), None, 10).is_empty());
 
         // No lock in between: the next unlock works.
         v.unlock_password(id.clone(), PASSWORD.into())

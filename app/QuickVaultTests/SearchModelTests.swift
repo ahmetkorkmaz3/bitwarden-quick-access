@@ -22,7 +22,7 @@ final class SearchModelTests: XCTestCase {
         ItemRow(
             item: ItemRef(accountId: account, cipherId: id), accountLabel: "\(account)@example.com",
             kind: kind, name: name ?? "Item \(id)", subtitle: "user-\(id)", firstHost: nil,
-            favorite: false, reprompt: reprompt, hasTotp: totp)
+            favorite: false, reprompt: reprompt, hasTotp: totp, contextMatch: false)
     }
 
     private static func loginDetail(_ row: ItemRow, viewPassword: Bool = true) -> ItemDetail {

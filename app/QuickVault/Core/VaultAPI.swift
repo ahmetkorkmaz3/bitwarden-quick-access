@@ -16,8 +16,12 @@ protocol VaultAPI: AnyObject, Sendable {
     /// All accounts, locked or not.
     func accounts() -> [AccountView]
 
-    /// Searches the unlocked accounts. Locked accounts give no rows.
-    func search(query: String, limit: UInt32) -> [ItemRow]
+    /// Searches the unlocked accounts. Locked accounts give no rows. Items that match
+    /// `context` (a page or an app) rank first and have `contextMatch` set.
+    func search(query: String, context: SearchContext?, limit: UInt32) -> [ItemRow]
+
+    /// Does the item belong to the web page? Throws `locked` when its account is locked.
+    func pageMatches(_ ref: ItemRef, pageURL: String) throws(UserFacingError) -> PageMatch
 
     func item(_ ref: ItemRef) throws(UserFacingError) -> ItemDetail
     func reveal(_ ref: ItemRef, field: FieldKey, purpose: Purpose) throws(UserFacingError) -> String
